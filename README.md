@@ -6,20 +6,20 @@ VeloCommand brings the core workflows of Total Commander to macOS. It is written
 
 ## Key features
 
-- **Dual panes and tabs** — Switch panes with `Tab`, open or close tabs with `⌘T` and `⌘W`, and swap panes with `⌘U`. Each pane has its own tabs, history, and editable path bar.
-- **Volumes and navigation** — Jump to common folders and mounted volumes from the volume bar. Open bookmarks with `⌘D`, history with `⌥↓`, and directory trees with `⌘⇧T`. Use `⌘S` to focus the quick filter.
-- **Selection** — Toggle selection with `Space`, select or deselect by wildcard with `+` and `-`, invert with `*`, or select all with `⌘A`. Use `Shift`-click to select a range. Save selections to a file or restore the previous selection with `/`.
+- **Dual panes and tabs** — Drag the center divider to adjust the pane widths. Switch panes with `Tab`, open or close tabs with `⌘ T` and `⌘ W`, and swap panes with `⌘ U`. Each pane has its own tabs, history, and editable path bar.
+- **Volumes and navigation** — Jump to common folders and mounted volumes from the volume bar. Open bookmarks with `⌘ D`, history with `⌥ ↓`, and directory trees with `⌘ ⇧ T`. Use `⌘ S` to focus the quick filter.
+- **Selection** — Toggle selection with `Space`, select or deselect by wildcard with `+` and `-`, invert with `*`, or select all with `⌘ A`. Use `Shift`-click to select a range. Save selections to a file or restore the previous selection with `/`.
 - **File operations**
-  - **`F3` View** — Open images, text with automatic encoding detection, or a hexadecimal preview. `⌘Q` previews the focused item in the opposite pane.
-  - **`F4` Edit** — Open a file in the configured external editor. `⇧F4` creates a new file for editing.
-  - **`F5` Copy and `F6` Move** — Choose how to handle existing destination files, or queue a transfer in the background. `⇧F6` renames an item in place.
+  - **`F3` View** — Open images, text with automatic encoding detection, or a hexadecimal preview. `⌘ Q` previews the focused item in the opposite pane.
+  - **`F4` Edit** — Open a file in the configured external editor. `⇧ F4` creates a new file for editing.
+  - **`F5` Copy and `F6` Move** — Choose how to handle existing destination files, or queue a transfer in the background. `⇧ F6` renames an item in place.
   - **`F7` New folder** — Create nested paths such as `a/b/c` or multiple folders separated by `|`.
-  - **`Delete` or `F8`** — Move the selected files or folders to the macOS Trash. `⇧F8` permanently deletes them.
-- **Search and batch tools** — Find files by name, text, size, or modification date (`⌥F7` or `⇧⌘F`). Search inside ZIP, JAR, EPUB, and supported TAR archives, or open local results in a separate tab. Find duplicate files with SHA-256 verification (`⇧⌘D`). Rename multiple files with masks, counters, regular expressions, and a live preview (`⌘M`).
+  - **`Delete` or `F8`** — Move the selected files or folders to the macOS Trash. `⇧ F8` permanently deletes them.
+- **Search and batch tools** — Find files by name, text, size, or modification date (`⌥ F7` or `⇧ ⌘ F`). Search inside ZIP, JAR, EPUB, and supported TAR archives, or open local results in a separate tab. Find duplicate files with SHA-256 verification (`⇧ ⌘ D`). Rename multiple files with masks, counters, regular expressions, and a live preview (`⌘ M`).
 - **Compare and synchronize** — Compare text line by line, edit UTF-8 files and compare them again, or find the first differing byte in binary and large files. Compare folders recursively and choose the direction of synchronization.
-- **Archives and utilities** — Browse archives and preview entries with `F3`. Create ZIP, TAR, TAR.GZ, and 7-Zip archives with `⌥F5`. Extract archives with `⌥F9`. macOS archive tools also support browsing and extracting formats such as RAR, CAB, XAR, and CPIO. Split or join files, calculate CRC32, MD5, and SHA-256, edit permissions, and encode or decode UUE and Base64.
-- **Remote connections** — Open FTP, FTPS, or SFTP with `⌥F2`. Save connection profiles, browse remote folders, and transfer files. SFTP uses OpenSSH keys or an SSH agent and checks the server against `known_hosts`. Open SMB shares through Finder from the Commands menu.
-- **Views and preferences** — Use thumbnails (`⇧⌘F1`), the detailed list (`⇧⌘F2`), the brief list (`⇧⌘F3`), or a flat view of files in subfolders (`⇧⌘B`). Open Preferences with `⌘,` to configure columns, icons, transfer defaults, or connections. Choose from 12 themes and use the interface in English, Korean, Japanese, Simplified Chinese, or Traditional Chinese.
+- **Archives and utilities** — Browse archives and preview entries with `F3`. Create ZIP, TAR, TAR.GZ, and 7-Zip archives with `⌥ F5`. Extract archives with `⌥ F9`. macOS archive tools also support browsing and extracting formats such as RAR, CAB, XAR, and CPIO. Split or join files, calculate CRC32, MD5, and SHA-256, edit permissions, and encode or decode UUE and Base64.
+- **Remote connections** — Open FTP, FTPS, or SFTP with `⌥ F2`. Save connection profiles, browse remote folders, and transfer files. SFTP uses OpenSSH keys or an SSH agent and checks the server against `known_hosts`. Open SMB shares through Finder from the Commands menu.
+- **Views and preferences** — Use thumbnails (`⇧ ⌘ F1`), the detailed list (`⇧ ⌘ F2`), the brief list (`⇧ ⌘ F3`), or a flat view of files in subfolders (`⇧ ⌘ B`). Open Preferences with `⌘ ,` to configure columns, icons, transfer defaults, or connections. Choose from 12 themes and use the interface in English, Korean, Japanese, Simplified Chinese, or Traditional Chinese.
 
 ## Source layout
 

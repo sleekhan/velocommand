@@ -61,8 +61,8 @@ pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> Action {
                         ("Tab", "Switch active panel"),
                         ("F3", "View (Lister)"),
                         ("F5 / F6", "Copy / Move"),
-                        ("⌥F7", "Find Files"),
-                        ("⌘,", "Preferences"),
+                        ("⌥ F7", "Find Files"),
+                        ("⌘ ,", "Preferences"),
                     ] {
                         ui.label(RichText::new(key).monospace().color(palette.accent));
                         ui.label(t(label));

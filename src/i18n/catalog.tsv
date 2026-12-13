@@ -28,19 +28,19 @@ Auto-Rename	자동 이름 변경	自動で名前を変更	自动重命名	自動
 Auto-rename	자동 이름 변경	自動で名前を変更	自动重命名	自動重命名
 Automatic width	자동 너비	幅を自動調整	自动宽度	自動寬度
 Back	뒤로	戻る	返回	返回
-Back (⌘[)	뒤로 (⌘[)	戻る (⌘[)	返回 (⌘[)	返回 (⌘[)
+Back (⌘ [)	뒤로 (⌘ [)	戻る (⌘ [)	返回 (⌘ [)	返回 (⌘ [)
 Back to comparison	비교 화면으로	比較に戻る	返回比较	返回比較
 Background Transfers	백그라운드 전송	バックグラウンド転送	后台传输	背景傳輸
-Background Transfers (⌘⇧J)	백그라운드 전송 (⌘⇧J)	バックグラウンド転送 (⌘⇧J)	后台传输 (⌘⇧J)	背景傳輸 (⌘⇧J)
+Background Transfers (⌘ ⇧ J)	백그라운드 전송 (⌘ ⇧ J)	バックグラウンド転送 (⌘ ⇧ J)	后台传输 (⌘ ⇧ J)	背景傳輸 (⌘ ⇧ J)
 Background transfer finished	백그라운드 전송 완료	バックグラウンド転送が完了しました	后台传输已完成	背景傳輸已完成
 Background transfers in progress	백그라운드 전송 중	バックグラウンドで転送中	正在后台传输	正在背景傳輸
-Background transfers in progress (⌘⇧J)	백그라운드 전송 중 (⌘⇧J)	バックグラウンドで転送中 (⌘⇧J)	正在后台传输 (⌘⇧J)	正在背景傳輸 (⌘⇧J)
+Background transfers in progress (⌘ ⇧ J)	백그라운드 전송 중 (⌘ ⇧ J)	バックグラウンドで転送中 (⌘ ⇧ J)	正在后台传输 (⌘ ⇧ J)	正在背景傳輸 (⌘ ⇧ J)
 Blank uses the default macOS text editor	비우면 macOS 기본 텍스트 편집기를 사용합니다	空欄の場合は macOS の既定のテキストエディターを使用	留空时使用 macOS 默认文本编辑器	留空時使用 macOS 預設文本編輯器
 Branch View	하위 파일 펼쳐 보기	階層を展開	展开视图	展開視圖
 Branch View (All Files)	하위 파일 전체 펼쳐 보기	全階層のファイルを一覧表示	展开全部文件	展開全部檔案
-Branch View (⇧⌘B)	하위 파일 펼쳐 보기 (⇧⌘B)	階層を展開 (⇧⌘B)	展开视图 (⇧⌘B)	展開視圖 (⇧⌘B)
+Branch View (⇧ ⌘ B)	하위 파일 펼쳐 보기 (⇧ ⌘ B)	階層を展開 (⇧ ⌘ B)	展开视图 (⇧ ⌘ B)	展開視圖 (⇧ ⌘ B)
 Branch View: all files in subdirectories	하위 폴더 파일 전체 보기	サブフォルダーを含む全ファイルを表示	显示子文件夹中的全部文件	顯示子資料夾中的全部檔案
-Branch View: all files in subdirectories (⇧⌘B)	하위 폴더 파일 전체 보기 (⇧⌘B)	サブフォルダーを含む全ファイルを表示 (⇧⌘B)	显示子文件夹中的全部文件 (⇧⌘B)	顯示子資料夾中的全部檔案 (⇧⌘B)
+Branch View: all files in subdirectories (⇧ ⌘ B)	하위 폴더 파일 전체 보기 (⇧ ⌘ B)	サブフォルダーを含む全ファイルを表示 (⇧ ⌘ B)	显示子文件夹中的全部文件 (⇧ ⌘ B)	顯示子資料夾中的全部檔案 (⇧ ⌘ B)
 Branch view for selected folders	선택한 폴더만 펼쳐 보기	選択したフォルダーの配下を一覧表示	展开选中的文件夹	展開選取的資料夾
 Branch view is not available inside archives.	압축 파일 안에서는 하위 파일 펼쳐 보기를 사용할 수 없습니다.	書庫の中では階層を展開できません。	压缩包内无法使用展开视图。	壓縮包內無法使用展開視圖。
 Brief List View	간단히 보기	簡易一覧	简洁列表	簡潔列表
@@ -121,7 +121,7 @@ Delete	삭제	削除	删除	刪除
 Delete (F8)	삭제 (F8)	削除 (F8)	删除 (F8)	刪除 (F8)
 Delete (Trash)	휴지통으로 이동	ゴミ箱に移動	移到废纸篓	移到廢紙簍
 Delete Permanently	영구 삭제	完全に削除	永久删除	永久刪除
-Delete Permanently (⇧F8)	영구 삭제 (⇧F8)	完全に削除 (⇧F8)	永久删除 (⇧F8)	永久刪除 (⇧F8)
+Delete Permanently (⇧ F8)	영구 삭제 (⇧ F8)	完全に削除 (⇧ F8)	永久删除 (⇧ F8)	永久刪除 (⇧ F8)
 Delete preset	프리셋 삭제	プリセットを削除	删除预设	刪除預設
 Deleted {0}	{0}을(를) 삭제했습니다	{0} を削除しました	已删除 {0}	已刪除 {0}
 Delete…	삭제…	削除…	删除…	刪除…
@@ -132,18 +132,18 @@ Destination directory:	대상 폴더:	保存先フォルダー:	目标文件夹:
 Destination file	대상 파일	出力先ファイル	目标文件	目標檔案
 Destination file:	대상 파일:	出力先ファイル:	目标文件:	目標檔案:
 Detailed List View	자세히 보기	詳細一覧	详细列表	詳細列表
-Detailed List View (⇧⌘F2)	자세히 보기 (⇧⌘F2)	詳細一覧 (⇧⌘F2)	详细列表 (⇧⌘F2)	詳細列表 (⇧⌘F2)
+Detailed List View (⇧ ⌘ F2)	자세히 보기 (⇧ ⌘ F2)	詳細一覧 (⇧ ⌘ F2)	详细列表 (⇧ ⌘ F2)	詳細列表 (⇧ ⌘ F2)
 Digits	자릿수	桁数	位数	位數
 Digits:	자릿수:	桁数:	位数:	位數:
 Directory	폴더	フォルダー	文件夹	資料夾
 Directory History	폴더 방문 기록	フォルダー履歴	文件夹历史记录	資料夾歷史記錄
-Directory History (⌥↓)	폴더 방문 기록 (⌥↓)	フォルダー履歴 (⌥↓)	文件夹历史记录 (⌥↓)	資料夾歷史記錄 (⌥↓)
+Directory History (⌥ ↓)	폴더 방문 기록 (⌥ ↓)	フォルダー履歴 (⌥ ↓)	文件夹历史记录 (⌥ ↓)	資料夾歷史記錄 (⌥ ↓)
 Directory Hotlist	즐겨찾기 폴더	フォルダーのブックマーク	文件夹书签	資料夾書簽
 Directory Hotlist (Bookmarks)	즐겨찾기 폴더	フォルダーのブックマーク	文件夹书签	資料夾書簽
 Directory Hotlist (Bookmarks)...	즐겨찾기 폴더…	フォルダーのブックマーク…	文件夹书签…	資料夾書簽…
-Directory Hotlist (⌘D)	즐겨찾기 폴더 (⌘D)	フォルダーのブックマーク (⌘D)	文件夹书签 (⌘D)	資料夾書簽 (⌘D)
+Directory Hotlist (⌘ D)	즐겨찾기 폴더 (⌘ D)	フォルダーのブックマーク (⌘ D)	文件夹书签 (⌘ D)	資料夾書簽 (⌘ D)
 Directory Tree	디렉터리 트리	フォルダーツリー	文件夹树	資料夾樹
-Directory Tree (⌘⇧T)	디렉터리 트리 (⌘⇧T)	フォルダーツリー (⌘⇧T)	文件夹树 (⌘⇧T)	資料夾樹 (⌘⇧T)
+Directory Tree (⌘ ⇧ T)	디렉터리 트리 (⌘ ⇧ T)	フォルダーツリー (⌘ ⇧ T)	文件夹树 (⌘ ⇧ T)	資料夾樹 (⌘ ⇧ T)
 Directory not found: {0}	폴더를 찾을 수 없습니다: {0}	フォルダーが見つかりません：{0}	找不到文件夹：{0}	找不到資料夾：{0}
 Discard edits	편집 취소	編集を破棄	放弃编辑	放棄編輯
 Disconnect	연결 종료	切断	断开连接	斷開連接
@@ -167,7 +167,7 @@ Encode	인코딩	エンコード	编码	編碼
 Encode / Decode (UUE, Base64)	인코딩 / 디코딩 (UUE, Base64)	エンコード／デコード (UUE、Base64)	编码／解码（UUE、Base64）	編碼／解碼（UUE、Base64）
 Encode / Decode (UUE, Base64)...	인코딩 / 디코딩 (UUE, Base64)…	エンコード／デコード (UUE、Base64)…	编码／解码（UUE、Base64）…	編碼／解碼（UUE、Base64）…
 Encode / Decode UUE or Base64	UUE 또는 Base64 인코딩 / 디코딩	UUE または Base64 をエンコード／デコード	编码／解码 UUE 或 Base64	編碼／解碼 UUE 或 Base64
-Encode / Decode UUE or Base64 (⇧⌘E)	UUE 또는 Base64 인코딩 / 디코딩 (⇧⌘E)	UUE または Base64 をエンコード／デコード (⇧⌘E)	编码／解码 UUE 或 Base64 (⇧⌘E)	編碼／解碼 UUE 或 Base64 (⇧⌘E)
+Encode / Decode UUE or Base64 (⇧ ⌘ E)	UUE 또는 Base64 인코딩 / 디코딩 (⇧ ⌘ E)	UUE または Base64 をエンコード／デコード (⇧ ⌘ E)	编码／解码 UUE 或 Base64 (⇧ ⌘ E)	編碼／解碼 UUE 或 Base64 (⇧ ⌘ E)
 Enter a hostname before applying.	적용하려면 호스트 이름을 입력하세요.	適用する前にホスト名を入力してください。	应用前请输入主机名。	應用前請輸入主機名。
 Enter a port from 1 to 65535.	포트는 1부터 65535까지 입력할 수 있습니다.	1〜65535 のポート番号を入力してください。	请输入 1 至 65535 之间的端口号。	請輸入 1 至 65535 之間的端口號。
 Execute	실행	実行	执行	執行
@@ -187,9 +187,9 @@ F6 Move	F6 이동	F6 移動	F6 移动	F6 移動
 F7 MkDir	F7 새 폴더	F7 新規フォルダー	F7 新建文件夹	F7 新建資料夾
 F8 Delete	F8 삭제	F8 削除	F8 删除	F8 刪除
 FTP / FTPS / SFTP	FTP / FTPS / SFTP	FTP／FTPS／SFTP	FTP／FTPS／SFTP	FTP／FTPS／SFTP
-FTP / FTPS / SFTP (⌥F2)	FTP / FTPS / SFTP (⌥F2)	FTP／FTPS／SFTP (⌥F2)	FTP／FTPS／SFTP (⌥F2)	FTP／FTPS／SFTP (⌥F2)
+FTP / FTPS / SFTP (⌥ F2)	FTP / FTPS / SFTP (⌥ F2)	FTP／FTPS／SFTP (⌥ F2)	FTP／FTPS／SFTP (⌥ F2)	FTP／FTPS／SFTP (⌥ F2)
 FTP / FTPS / SFTP Connection	FTP / FTPS / SFTP 연결	FTP／FTPS／SFTP 接続	FTP／FTPS／SFTP 连接	FTP／FTPS／SFTP 連接
-FTP / FTPS / SFTP Connection (⌥F2)	FTP / FTPS / SFTP 연결 (⌥F2)	FTP／FTPS／SFTP 接続 (⌥F2)	FTP／FTPS／SFTP 连接 (⌥F2)	FTP／FTPS／SFTP 連接 (⌥F2)
+FTP / FTPS / SFTP Connection (⌥ F2)	FTP / FTPS / SFTP 연결 (⌥ F2)	FTP／FTPS／SFTP 接続 (⌥ F2)	FTP／FTPS／SFTP 连接 (⌥ F2)	FTP／FTPS／SFTP 連接 (⌥ F2)
 FTP / FTPS / SFTP Connection...	FTP / FTPS / SFTP 연결…	FTP／FTPS／SFTP 接続…	FTP／FTPS／SFTP 连接…	FTP／FTPS／SFTP 連接…
 FTPS (Explicit)	FTPS (명시적)	FTPS（明示的）	FTPS（显式）	FTPS（明確）
 FTPS (Implicit)	FTPS (암시적)	FTPS（暗黙的）	FTPS（隐式）	FTPS（隱含）
@@ -211,10 +211,10 @@ Filter matching lines...	일치하는 줄 필터링…	一致する行を絞り�
 Filter...	필터…	フィルター…	筛选…	篩選…
 Find	찾기	検索	查找	查找
 Find Duplicate Files	중복 파일 찾기	重複ファイルを検索	查找重复文件	查找重復檔案
-Find Duplicate Files (⇧⌘D)	중복 파일 찾기 (⇧⌘D)	重複ファイルを検索 (⇧⌘D)	查找重复文件 (⇧⌘D)	查找重復檔案 (⇧⌘D)
+Find Duplicate Files (⇧ ⌘ D)	중복 파일 찾기 (⇧ ⌘ D)	重複ファイルを検索 (⇧ ⌘ D)	查找重复文件 (⇧ ⌘ D)	查找重復檔案 (⇧ ⌘ D)
 Find Duplicate Files...	중복 파일 찾기…	重複ファイルを検索…	查找重复文件…	查找重復檔案…
 Find Files	파일 찾기	ファイルを検索	查找文件	查找檔案
-Find Files (⌥F7)	파일 찾기 (⌥F7)	ファイルを検索 (⌥F7)	查找文件 (⌥F7)	查找檔案 (⌥F7)
+Find Files (⌥ F7)	파일 찾기 (⌥ F7)	ファイルを検索 (⌥ F7)	查找文件 (⌥ F7)	查找檔案 (⌥ F7)
 Find Files...	파일 찾기…	ファイルを検索…	查找文件…	查找檔案…
 Find text inside files	파일 내용에서 텍스트 찾기	ファイル内のテキストを検索	搜索文件内容	搜索檔案內容
 Find text inside files:	파일 내용에서 텍스트 찾기:	ファイル内のテキストを検索:	搜索文件内容:	搜索檔案內容:
@@ -232,7 +232,7 @@ Follow macOS	macOS 설정 따르기	macOS の設定に従う	跟随 macOS 设置
 Font family	글꼴	フォント	字体	字體
 Font size	글꼴 크기	フォントサイズ	字号	字號
 Forward	앞으로	進む	前进	前進
-Forward (⌘])	앞으로 (⌘])	進む (⌘])	前进 (⌘])	前進 (⌘])
+Forward (⌘ ])	앞으로 (⌘ ])	進む (⌘ ])	前进 (⌘ ])	前進 (⌘ ])
 Free space: {0} / {1}	여유 공간: {0} / {1}	空き容量：{0} / {1}	可用空间：{0} / {1}	可用空間：{0} / {1}
 Full paths	전체 경로	フルパス	完整路径	完整路徑
 Go	이동	移動	转到	轉到
@@ -244,12 +244,12 @@ Help	도움말	ヘルプ	帮助	幫助
 Hidden	숨김 항목	隠し項目	隐藏项	隱藏項
 Hide tree	트리 숨기기	ツリーを隠す	隐藏文件夹树	隱藏資料夾樹
 History	방문 기록	履歴	历史记录	歷史記錄
-History (⌥↓)	방문 기록 (⌥↓)	履歴 (⌥↓)	历史记录 (⌥↓)	歷史記錄 (⌥↓)
+History (⌥ ↓)	방문 기록 (⌥ ↓)	履歴 (⌥ ↓)	历史记录 (⌥ ↓)	歷史記錄 (⌥ ↓)
 History...	방문 기록…	履歴…	历史记录…	歷史記錄…
 Home	홈	ホーム	个人文件夹	個人資料夾
 Host	호스트	ホスト	主机	主機
 Hotlist	즐겨찾기	ブックマーク	书签	書簽
-Hotlist (⌘D)	즐겨찾기 (⌘D)	ブックマーク (⌘D)	书签 (⌘D)	書簽 (⌘D)
+Hotlist (⌘ D)	즐겨찾기 (⌘ D)	ブックマーク (⌘ D)	书签 (⌘ D)	書簽 (⌘ D)
 If target exists	대상 파일이 있으면	同名のファイルがある場合	目标文件已存在时	目標檔案已存在時
 If target exists:	대상 파일이 있으면:	同名のファイルがある場合:	目标文件已存在时:	目標檔案已存在時:
 Image	이미지	画像	图像	圖像
@@ -287,21 +287,21 @@ Move to macOS Trash	macOS 휴지통으로 이동	macOS のゴミ箱へ移動	移
 Move {0} items to:	{0}개 항목을 이동할 위치:	{0} 項目の移動先：	将 {0} 项移动到：	將 {0} 項移動到：
 Move {0} selected items to the Trash?	선택한 {0}개 항목을 휴지통으로 이동할까요?	選択した {0} 項目をゴミ箱に移動しますか？	将选中的 {0} 项移到废纸篓？	將選取的 {0} 項移到廢紙簍？
 Multi-Rename Tool	일괄 이름 바꾸기	一括名前変更	批量重命名	批量重命名
-Multi-Rename Tool (⌘M)	일괄 이름 바꾸기 (⌘M)	一括名前変更 (⌘M)	批量重命名 (⌘M)	批量重命名 (⌘M)
+Multi-Rename Tool (⌘ M)	일괄 이름 바꾸기 (⌘ M)	一括名前変更 (⌘ M)	批量重命名 (⌘ M)	批量重命名 (⌘ M)
 Multi-Rename Tool...	일괄 이름 바꾸기…	一括名前変更…	批量重命名…	批量重命名…
 Name	이름	名前	名称	名稱
 Name Regex	이름 정규식	名前の正規表現	名称正则表达式	名稱正則表達式
 Name mask	이름 패턴	名前のパターン	名称模式	名稱模式
 Name mask:	이름 패턴:	名前のパターン:	名称模式:	名稱模式:
 New File	새 파일	新規ファイル	新建文件	新建檔案
-New File (⇧F4)	새 파일 (⇧F4)	新規ファイル (⇧F4)	新建文件 (⇧F4)	新建檔案 (⇧F4)
+New File (⇧ F4)	새 파일 (⇧ F4)	新規ファイル (⇧ F4)	新建文件 (⇧ F4)	新建檔案 (⇧ F4)
 New File...	새 파일…	新規ファイル…	新建文件…	新建檔案…
 New Folder	새 폴더	新規フォルダー	新建文件夹	新建資料夾
 New Folder (F7)	새 폴더 (F7)	新規フォルダー (F7)	新建文件夹 (F7)	新建資料夾 (F7)
 New Folder...	새 폴더…	新規フォルダー…	新建文件夹…	新建資料夾…
 New Name	새 이름	変更後の名前	新名称	新名稱
 New Tab	새 탭	新しいタブ	新建标签页	新建分頁
-New Tab (⌘T)	새 탭 (⌘T)	新しいタブ (⌘T)	新建标签页 (⌘T)	新建分頁 (⌘T)
+New Tab (⌘ T)	새 탭 (⌘ T)	新しいタブ (⌘ T)	新建标签页 (⌘ T)	新建分頁 (⌘ T)
 New name	새 이름	新しい名前	新名称	新名稱
 New name:	새 이름:	新しい名前:	新名称:	新名稱:
 No active transfers	진행 중인 전송이 없습니다	転送中の項目はありません	没有正在进行的传输	沒有正在進行的傳輸
@@ -336,7 +336,7 @@ Owner:	소유자:	所有者:	所有者:	所有者:
 PERMANENTLY DELETE	영구 삭제	完全に削除	永久删除	永久刪除
 Pack	압축하기	圧縮	压缩	壓縮
 Pack Archive	압축하기	書庫を作成	创建压缩包	創建壓縮包
-Pack Archive (⌥F5)	압축하기 (⌥F5)	書庫を作成 (⌥F5)	创建压缩包 (⌥F5)	創建壓縮包 (⌥F5)
+Pack Archive (⌥ F5)	압축하기 (⌥ F5)	書庫を作成 (⌥ F5)	创建压缩包 (⌥ F5)	創建壓縮包 (⌥ F5)
 Pack Archive...	압축하기…	書庫を作成…	创建压缩包…	創建壓縮包…
 Pack {0} items into an archive:	{0}개 항목을 압축할 위치:	{0} 項目を圧縮する保存先：	将 {0} 项压缩到：	將 {0} 項壓縮到：
 Packed {0} files → {1}	파일 {0}개 압축 → {1}	{0} ファイルを圧縮 → {1}	已将 {0} 个文件压缩至 {1}	已將 {0} 個檔案壓縮至 {1}
@@ -359,7 +359,7 @@ Presets:	프리셋:	プリセット:	预设:	預設:
 Print / Export File List	파일 목록 인쇄 / 내보내기	ファイル一覧を印刷／書き出す	打印／导出文件列表	打印／導出檔案列表
 Print / Export File List...	파일 목록 인쇄 / 내보내기…	ファイル一覧を印刷／書き出す…	打印／导出文件列表…	打印／導出檔案列表…
 Properties	속성	プロパティ	属性	屬性
-Properties (⌥Enter)	속성 (⌥Enter)	プロパティ (⌥Enter)	属性 (⌥Enter)	屬性 (⌥Enter)
+Properties (⌥ Enter)	속성 (⌥ Enter)	プロパティ (⌥ Enter)	属性 (⌥ Enter)	屬性 (⌥ Enter)
 Properties...	속성…	プロパティ…	属性…	屬性…
 Protocol	프로토콜	プロトコル	协议	協議
 Queued	대기 중	待機中	排队中	排隊中
@@ -367,21 +367,21 @@ Quick Filter	빠른 필터	クイックフィルター	快速筛选	快速篩選
 Quick View	빠른 미리보기	クイックビュー	快速预览	快速預覽
 Quick View Panel	빠른 미리보기 패널	クイックビューパネル	快速预览面板	快速預覽面板
 Quick View in Opposite Pane	반대쪽 패널에서 빠른 보기	反対側のパネルでクイックビュー	在另一面板快速预览	在另一面板快速預覽
-Quick View in Opposite Pane (⌘Q)	반대쪽 패널에서 빠른 보기 (⌘Q)	反対側のパネルでクイックビュー (⌘Q)	在另一面板快速预览 (⌘Q)	在另一面板快速預覽 (⌘Q)
+Quick View in Opposite Pane (⌘ Q)	반대쪽 패널에서 빠른 보기 (⌘ Q)	反対側のパネルでクイックビュー (⌘ Q)	在另一面板快速预览 (⌘ Q)	在另一面板快速預覽 (⌘ Q)
 Quit	종료	終了	退出	退出
 Read	읽기	読み取り	读取	讀取
 Refresh	새로고침	更新	刷新	重新整理
 Refresh both panels	두 패널 새로고침	両方のパネルを更新	刷新两个面板	重新整理兩個面板
-Refresh both panels (⌘R)	두 패널 새로고침 (⌘R)	両方のパネルを更新 (⌘R)	刷新两个面板 (⌘R)	重新整理兩個面板 (⌘R)
+Refresh both panels (⌘ R)	두 패널 새로고침 (⌘ R)	両方のパネルを更新 (⌘ R)	刷新两个面板 (⌘ R)	重新整理兩個面板 (⌘ R)
 Refresh tree	트리 새로고침	ツリーを更新	刷新文件夹树	重新整理資料夾樹
 Regex	정규식	正規表現	正则表达式	正則表達式
 Relative Path	상대 경로	相対パス	相对路径	相對路徑
 Remove	제거	削除	移除	移除
 Remove saved connection	저장된 연결 삭제	保存済みの接続を削除	删除已保存的连接	刪除已儲存的連接
 Rename	이름 변경	名前を変更	重命名	重命名
-Rename (⇧F6)	이름 변경 (⇧F6)	名前を変更 (⇧F6)	重命名 (⇧F6)	重命名 (⇧F6)
+Rename (⇧ F6)	이름 변경 (⇧ F6)	名前を変更 (⇧ F6)	重命名 (⇧ F6)	重命名 (⇧ F6)
 Rename In-Place	제자리 이름 바꾸기	その場で名前を変更	就地重命名	就地重命名
-Rename In-Place (⇧F6)	제자리 이름 바꾸기 (⇧F6)	その場で名前を変更 (⇧F6)	就地重命名 (⇧F6)	就地重命名 (⇧F6)
+Rename In-Place (⇧ F6)	제자리 이름 바꾸기 (⇧ F6)	その場で名前を変更 (⇧ F6)	就地重命名 (⇧ F6)	就地重命名 (⇧ F6)
 Rename In-Place...	제자리 이름 바꾸기…	その場で名前を変更…	就地重命名…	就地重命名…
 Rename mask	이름 변경 패턴	名前変更パターン	重命名模式	重命名模式
 Rename mask:	이름 변경 패턴:	名前変更パターン:	重命名模式:	重命名模式:
@@ -447,7 +447,7 @@ Shell command (e.g. git status, ls -la, cd /tmp)...	셸 명령 (예: git status,
 Show	보기	表示	视图	視圖
 Show F3–F8 button bar	F3–F8 기능 버튼 표시	F3–F8 ボタンを表示	显示 F3–F8 按钮栏	顯示 F3–F8 按鈕欄
 Show Hidden Files	숨김 파일 표시	隠しファイルを表示	显示隐藏文件	顯示隱藏檔案
-Show Hidden Files (⌘.)	숨김 파일 표시 (⌘.)	隠しファイルを表示 (⌘.)	显示隐藏文件 (⌘.)	顯示隱藏檔案 (⌘.)
+Show Hidden Files (⌘ .)	숨김 파일 표시 (⌘ .)	隠しファイルを表示 (⌘ .)	显示隐藏文件 (⌘ .)	顯示隱藏檔案 (⌘ .)
 Show command line	명령줄 표시	コマンドラインを表示	显示命令行	顯示命令行
 Show directory tree	디렉터리 트리 표시	フォルダーツリーを表示	显示文件夹树	顯示資料夾樹
 Show equal (=)	같은 항목 표시 (=)	同じ項目を表示 (=)	显示相同项（=）	顯示相同項（=）
@@ -472,7 +472,7 @@ Step:	증가값:	増分:	步长:	步長:
 Subdirs	하위 폴더	サブフォルダー	子文件夹	子資料夾
 Swap Panels (Left <-> Right)	좌우 패널 바꾸기	左右のパネルを入れ替え	交换左右面板	交換左右面板
 Swap left and right panels	좌우 패널 바꾸기	左右のパネルを入れ替え	交换左右面板	交換左右面板
-Swap left and right panels (⌘U)	좌우 패널 바꾸기 (⌘U)	左右のパネルを入れ替え (⌘U)	交换左右面板 (⌘U)	交換左右面板 (⌘U)
+Swap left and right panels (⌘ U)	좌우 패널 바꾸기 (⌘ U)	左右のパネルを入れ替え (⌘ U)	交换左右面板 (⌘ U)	交換左右面板 (⌘ U)
 Switch active panel	활성 패널 전환	アクティブなパネルを切り替える	切换活动面板	切換作用中的面板
 Symbolic link	심볼릭 링크	シンボリックリンク	符号链接	符號鏈接
 Synchronize	동기화	同期	同步	同步
@@ -492,7 +492,7 @@ The remote operation stopped unexpectedly.	원격 작업이 예기치 않게 중
 Theme	테마	テーマ	主题	主題
 Thumbnail size	썸네일 크기	サムネイルサイズ	缩略图大小	縮圖大小
 Thumbnails View	썸네일 보기	サムネイル表示	缩略图视图	縮圖視圖
-Thumbnails View (⇧⌘F1)	썸네일 보기 (⇧⌘F1)	サムネイル表示 (⇧⌘F1)	缩略图视图 (⇧⌘F1)	縮圖視圖 (⇧⌘F1)
+Thumbnails View (⇧ ⌘ F1)	썸네일 보기 (⇧ ⌘ F1)	サムネイル表示 (⇧ ⌘ F1)	缩略图视图 (⇧ ⌘ F1)	縮圖視圖 (⇧ ⌘ F1)
 Title	제목	タイトル	标题	標題
 Title Case	단어 첫 글자 대문자	単語の先頭を大文字	单词首字母大写	單詞首字母大寫
 Toggle Lock Tab	탭 잠금 전환	タブのロックを切り替える	切换标签页锁定	切換分頁鎖定
@@ -507,7 +507,7 @@ Unchanged	그대로	変更しない	保持原样	保持原樣
 Undo	실행 취소	取り消す	撤销	撤銷
 Undo Last	마지막 변경 취소	最後の変更を取り消す	撤销上次修改	撤銷上次修改
 Unpack Archive	압축 풀기	書庫を展開	解压缩	解壓縮
-Unpack Archive (⌥F9)	압축 풀기 (⌥F9)	書庫を展開 (⌥F9)	解压缩 (⌥F9)	解壓縮 (⌥F9)
+Unpack Archive (⌥ F9)	압축 풀기 (⌥ F9)	書庫を展開 (⌥ F9)	解压缩 (⌥ F9)	解壓縮 (⌥ F9)
 Unpack Archive...	압축 풀기…	書庫を展開…	解压缩…	解壓縮…
 Unselect All	모두 선택 해제	すべての選択を解除	取消全选	取消全選
 Unselect Group	그룹 선택 해제	グループの選択を解除	按模式取消选择	按模式取消選擇
