@@ -1135,7 +1135,13 @@ impl VeloCommandApp {
             } else if i.key_pressed(Key::Enter) {
                 activate = true;
             } else if !self.lister_open && (pressed_once(Key::Delete) || mac_delete) {
-                action_key = Some("F8");
+                let shift_delete = i.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                        if (*key == Key::Delete || (*key == Key::Backspace && mac_delete))
+                            && *modifiers == egui::Modifiers::SHIFT
+                ));
+                action_key = Some(if shift_delete { "SF8" } else { "F8" });
             } else if pressed_once(Key::Backspace) {
                 go_parent = true;
             } else if i.key_pressed(Key::Space) {
@@ -1372,7 +1378,7 @@ impl VeloCommandApp {
                     self.action_open_delete(ctx, false);
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⇧ F8)", self.t("Delete Permanently"))).clicked() {
+                if ui.button(format!("{} (⇧ Delete / ⇧ F8)", self.t("Delete Permanently"))).clicked() {
                     self.action_open_delete(ctx, true);
                     ui.close_menu();
                 }

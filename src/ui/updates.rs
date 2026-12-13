@@ -1,7 +1,7 @@
 use crate::i18n::{message, tr, Lang};
 use crate::storage::config::UpdateProxy;
 use crate::ui::dialogs::dialog_window;
-use egui::{Context, OpenUrl};
+use egui::Context;
 use semver::Version;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -211,9 +211,6 @@ impl UpdateCheck {
                                         }
                                     } else {
                                         ui.label(t("Automatic installation is unavailable."));
-                                    }
-                                    if ui.button(t("Download macOS DMG")).clicked() {
-                                        ctx.open_url(OpenUrl::new_tab(url.as_str()));
                                     }
                                 } else {
                                     ui.label(t("This release has no DMG for your Mac."));
