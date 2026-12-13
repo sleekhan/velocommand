@@ -2339,15 +2339,17 @@ impl VeloCommandApp {
                 ui.separator();
 
                 // 4. Listing status
+                let list_colors = palette_by_name("Classic Light");
                 if self.pane_mut(side).tab().listing_pending() {
+                    ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::WHITE);
                     let label = if self.pane_mut(side).tab().archive_ctx.is_some() {
                         "Reading archive…"
                     } else {
                         "Loading folder…"
                     };
                     ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak(self.t(label));
+                        ui.add(egui::Spinner::new().color(list_colors.muted_fg));
+                        ui.colored_label(list_colors.muted_fg, self.t(label));
                     });
                     return;
                 }
@@ -2376,10 +2378,11 @@ impl VeloCommandApp {
                 }
 
                 // 5. Virtualized File List
+                ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::WHITE);
                 let thumbs_mode =
                     self.pane_mut(side).tab().view_mode == PaneViewMode::Thumbnails;
                 if thumbs_mode {
-                    self.render_thumbnail_grid(ctx, ui, side);
+                    self.render_thumbnail_grid(ctx, ui, side, &list_colors);
                 } else {
                 let row_h = if brief { font_size + 4.0 } else { (font_size + 7.0).max(20.0) };
                 let list_h = ui.available_height().max(0.0);
@@ -2417,37 +2420,32 @@ impl VeloCommandApp {
                                 (e.clone(), vis_pos == tab.cursor, tab.selected.contains(&e.name))
                             };
 
-                            let bg = if is_cursor {
-                                if is_active {
-                                    pal.cursor_active_bg
-                                } else {
-                                    pal.cursor_inactive_bg
-                                }
-                            } else if vis_pos % 2 == 1 {
-                                pal.alt_row_bg
-                            } else {
-                                pal.panel_bg
-                            };
-
                             let fg = if is_selected {
-                                pal.selected_fg
+                                list_colors.selected_fg
                             } else if entry.is_parent || entry.is_dir {
-                                pal.dir_fg
+                                list_colors.dir_fg
                             } else if entry.is_symlink {
-                                pal.symlink_fg
+                                list_colors.symlink_fg
                             } else if entry.is_archive {
-                                pal.archive_fg
+                                list_colors.archive_fg
                             } else if entry.is_hidden {
-                                pal.hidden_fg
+                                list_colors.hidden_fg
                             } else {
-                                pal.file_fg
+                                list_colors.file_fg
                             };
 
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(w, row_h),
                                 Sense::click(),
                             );
-                            ui.painter().rect_filled(rect, 0.0, bg);
+                            if is_cursor {
+                                let bg = if is_active {
+                                    list_colors.cursor_active_bg
+                                } else {
+                                    list_colors.cursor_inactive_bg
+                                };
+                                ui.painter().rect_filled(rect, 0.0, bg);
+                            }
 
                             let display_name = if entry.is_dir && !entry.is_parent {
                                 format!("[{}]", display_filename(&entry.name))
@@ -2473,7 +2471,7 @@ impl VeloCommandApp {
                                             egui::pos2(name_x + icon_size / 2.0, name_rect.center().y),
                                             egui::Vec2::splat(icon_size),
                                         );
-                                        paint_icon(&painter, rect, icon, fg, pal.accent);
+                                        paint_icon(&painter, rect, icon, fg, list_colors.accent);
                                         name_x += icon_size + 5.0;
                                     }
                                     painter.text(
@@ -2508,7 +2506,7 @@ impl VeloCommandApp {
                                         [date_w, row_h],
                                         egui::Label::new(
                                             RichText::new(entry.display_modified())
-                                                .color(pal.muted_fg)
+                                                .color(list_colors.muted_fg)
                                                 .monospace()
                                                 .size(font_size - 1.0),
                                         )
@@ -2518,7 +2516,7 @@ impl VeloCommandApp {
                                         [attr_w, row_h],
                                         egui::Label::new(
                                             RichText::new(&entry.permissions_str)
-                                                .color(pal.muted_fg)
+                                                .color(list_colors.muted_fg)
                                                 .monospace()
                                                 .size(font_size - 1.5),
                                         )
@@ -2920,8 +2918,13 @@ impl VeloCommandApp {
         }
     }
 
-    fn render_thumbnail_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, side: PaneSide) {
-        let pal = self.palette.clone();
+    fn render_thumbnail_grid(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        side: PaneSide,
+        list_colors: &ThemePalette,
+    ) {
         let is_active = self.active_side == side;
         let font_size = self.config.font_size;
         let thumb = self.config.thumbnail_size.clamp(48.0, 256.0);
@@ -2977,7 +2980,7 @@ impl VeloCommandApp {
                                     });
                                 }
                                 let painter = ui.painter_at(rect);
-                                painter.rect_filled(rect, 3.0, pal.alt_row_bg);
+                                painter.rect_filled(rect, 3.0, list_colors.alt_row_bg);
                                 let inner = rect.shrink(3.0);
                                 let texture = if !entry.is_dir && !entry.is_parent && supports_thumbnail(&entry.extension) {
                                     self.thumbnails.texture(ctx, &entry.path)
@@ -3014,7 +3017,7 @@ impl VeloCommandApp {
                                         inner.center(),
                                         egui::vec2(thumb * 0.55, thumb * 0.55),
                                     );
-                                    paint_icon(&painter, icon_rect, kind, pal.file_fg, pal.accent);
+                                    paint_icon(&painter, icon_rect, kind, list_colors.file_fg, list_colors.accent);
                                 }
                                 if is_selected || cursor_vis == n {
                                     painter.rect_stroke(
@@ -3023,9 +3026,9 @@ impl VeloCommandApp {
                                         Stroke::new(
                                             if is_selected { 2.0 } else { 1.2_f32 },
                                             if is_selected || is_active {
-                                                pal.accent
+                                                list_colors.accent
                                             } else {
-                                                pal.muted_fg
+                                                list_colors.muted_fg
                                             },
                                         ),
                                     );
@@ -3036,7 +3039,7 @@ impl VeloCommandApp {
                                 } else {
                                     name.to_string()
                                 };
-                                let color = if is_selected { pal.accent } else { pal.file_fg };
+                                let color = if is_selected { list_colors.selected_fg } else { list_colors.file_fg };
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(label)
@@ -5512,6 +5515,73 @@ impl eframe::App for VeloCommandApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_views_keep_names_readable_on_white_with_a_dark_theme() {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["plain.txt", "selected.txt"] {
+            fs::write(fixture.path().join(name), b"sample").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut config: AppConfig = serde_json::from_str("{}").unwrap();
+        config.theme = "Commander Dark".to_string();
+        config.column_ext = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        let tab = app.left.tab_mut();
+        tab.navigate_to(fixture.path().to_path_buf(), false, true);
+        tab.focus_by_name("selected.txt");
+        tab.select_names(&["selected.txt".to_string()]);
+
+        let luminance = |color: Color32| {
+            let linear = egui::Rgba::from(color);
+            0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+        };
+        for mode in [
+            PaneViewMode::List,
+            PaneViewMode::Brief,
+            PaneViewMode::Thumbnails,
+        ] {
+            app.left.tab_mut().set_view_mode(mode);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_pane(ctx, ui, PaneSide::Left);
+                    });
+                },
+            );
+
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Rect(rect) if rect.fill == Color32::WHITE
+                    && rect.rect.contains(egui::pos2(400.0, 450.0))
+            )), "{mode:?} should show a white background below the file entries");
+
+            for filename in ["plain.txt", "selected.txt"] {
+                let (index, text) = output.shapes.iter().enumerate().find_map(|(index, shape)| {
+                    match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == filename => Some((index, text)),
+                        _ => None,
+                    }
+                }).unwrap_or_else(|| panic!("{mode:?} should display {filename}"));
+                let fg = text.galley.job.sections[0].format.color;
+                let center = text.galley.rect.translate(text.pos.to_vec2()).center();
+                let bg = output.shapes[..index].iter().rev().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill.is_opaque()
+                        && rect.rect.contains(center) && shape.clip_rect.contains(center) => Some(rect.fill),
+                    _ => None,
+                }).expect("file name should be drawn over a solid background");
+                let contrast = (luminance(bg) + 0.05) / (luminance(fg) + 0.05);
+                assert!(contrast >= 4.5, "{mode:?} {filename} contrast was {contrast}");
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]
