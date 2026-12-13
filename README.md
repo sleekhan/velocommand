@@ -69,6 +69,8 @@ For a manual build, enter a `version` such as `1.2.3` to set the app version and
 
 Choose **Help → Check for Updates…**, or use the same button in **About VeloCommand**. When a newer stable version is available, download the DMG for your Mac, quit VeloCommand, and replace the app in **Applications**.
 
+Set the update check proxy in **Preferences → Connections**. You can use the process environment, connect directly, or enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials. DMG links open in your browser.
+
 To publish an update, open **Actions → macOS build → Run workflow**, select `main`, enter a `version` such as `1.1.0`, and select `publish`. You can also run `gh workflow run macos-build.yml --ref main -f version=1.1.0 -f publish=true`. After both builds pass, the workflow creates `v1.1.0` at the built commit or reuses the tag if it already points to that commit. It then publishes both DMGs and their SHA-256 checksums to [GitHub Releases](https://github.com/sleekhan/velocommand/releases).
 
 ## Installation and Finder integration

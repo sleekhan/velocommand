@@ -1595,7 +1595,7 @@ impl VeloCommandApp {
 
             ui.menu_button(self.t("Help"), |ui| {
                 if ui.button(t("Check for Updates…")).clicked() {
-                    self.updates.start(ctx);
+                    self.updates.start(ctx, &self.config.update_proxy);
                     self.dialog = Some(ActiveDialog::Updates);
                     ui.close_menu();
                 }
@@ -4874,14 +4874,14 @@ impl VeloCommandApp {
                     super::about::Action::KeepOpen => {}
                     super::about::Action::Close => keep_open = false,
                     super::about::Action::CheckForUpdates => {
-                        self.updates.start(ctx);
+                        self.updates.start(ctx, &self.config.update_proxy);
                         dlg = ActiveDialog::Updates;
                     }
                 }
             }
 
             ActiveDialog::Updates => {
-                keep_open = self.updates.show(ctx, lang);
+                keep_open = self.updates.show(ctx, lang, &self.config.update_proxy);
             }
         }
 

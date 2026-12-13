@@ -1,4 +1,5 @@
 use crate::i18n::{message, tr, Lang};
+use crate::storage::config::UpdateProxy;
 use egui::{Context, OpenUrl};
 use semver::Version;
 use serde::Deserialize;
@@ -29,10 +30,13 @@ pub(super) enum Outcome {
 }
 
 impl UpdateCheck {
-    pub(super) fn start(&mut self, ctx: &Context) {
+    pub(super) fn start(&mut self, ctx: &Context, proxy: &UpdateProxy) {
         self.poll();
         if !matches!(self, Self::Checking(_)) {
-            *self = Self::Checking(super::startup::background(ctx, "update check", check));
+            let proxy = proxy.clone();
+            *self = Self::Checking(super::startup::background(ctx, "update check", move || {
+                check(&proxy)
+            }));
         }
     }
 
@@ -46,7 +50,7 @@ impl UpdateCheck {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &Context, lang: Lang) -> bool {
+    pub(super) fn show(&mut self, ctx: &Context, lang: Lang, proxy: &UpdateProxy) -> bool {
         self.poll();
         let t = |key| tr(lang, key);
         let mut open = true;
@@ -100,43 +104,63 @@ impl UpdateCheck {
                     }
                 }
                 ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close = ui.button(t("Close")).clicked();
-                    if matches!(self, Self::Finished(_)) {
-                        retry = ui.button(t("Check Again")).clicked();
-                    }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.button(t("Close")).clicked();
+                        if matches!(self, Self::Finished(_)) {
+                            retry = ui.button(t("Check Again")).clicked();
+                        }
+                    });
                 });
             });
         if retry {
-            self.start(ctx);
+            self.start(ctx, proxy);
         }
         open && !close
     }
 }
 
-fn check() -> Outcome {
-    let output = Command::new("/usr/bin/curl")
-        .args([
-            "--disable",
-            "--silent",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            "1048576",
-            "--header",
-            "Accept: application/vnd.github+json",
-            "--user-agent",
-            concat!("VeloCommand/", env!("CARGO_PKG_VERSION")),
-            "--write-out",
-            "\n%{http_code}",
-            LATEST_API,
-        ])
-        .output();
-    match output {
+fn update_command(proxy: &UpdateProxy) -> Option<Command> {
+    if !proxy.is_valid() {
+        return None;
+    }
+    let mut command = Command::new("/usr/bin/curl");
+    command.args([
+        "--disable",
+        "--silent",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "1048576",
+        "--header",
+        "Accept: application/vnd.github+json",
+        "--user-agent",
+        concat!("VeloCommand/", env!("CARGO_PKG_VERSION")),
+        "--write-out",
+        "\n%{http_code}",
+    ]);
+    match proxy {
+        UpdateProxy::Environment => {}
+        UpdateProxy::Direct => {
+            command.args(["--proxy", ""]);
+        }
+        UpdateProxy::Manual(address) => {
+            command.args(["--proxy", address.trim(), "--noproxy", ""]);
+        }
+    }
+    command.arg(LATEST_API);
+    Some(command)
+}
+
+fn check(proxy: &UpdateProxy) -> Outcome {
+    let Some(mut command) = update_command(proxy) else {
+        return Outcome::Failed;
+    };
+    match command.output() {
         Ok(output) if output.status.success() => {
             interpret_response(&output.stdout, CURRENT_VERSION, mac_arch())
         }
@@ -219,6 +243,88 @@ fn interpret_response(response: &[u8], current_version: &str, arch: Option<&str>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn update_and_about_windows_fit_their_content() {
+        fn height(ctx: &Context, id: &str, mut show: impl FnMut(&Context)) -> f32 {
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024.0, 700.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, &mut show);
+            }
+            ctx.memory(|memory| memory.area_rect(egui::Id::new(id)))
+                .unwrap()
+                .height()
+        }
+
+        let ctx = Context::default();
+        let mut update = UpdateCheck::Finished(Outcome::Available {
+            version: Version::new(2, 0, 0),
+            release_url: RELEASES.into(),
+            download_url: Some(RELEASES.into()),
+        });
+        let available = height(&ctx, "velocommand_software_update", |ctx| {
+            update.show(ctx, Lang::En, &UpdateProxy::Environment);
+        });
+        update = UpdateCheck::Finished(Outcome::UpToDate);
+        let up_to_date = height(&ctx, "velocommand_software_update", |ctx| {
+            update.show(ctx, Lang::En, &UpdateProxy::Environment);
+        });
+        let palette = super::super::theme::palette_by_name("Commander Dark");
+        let about = height(&ctx, "about_velocommand", |ctx| {
+            super::super::about::show(ctx, Lang::En, &palette);
+        });
+
+        assert!(
+            up_to_date < available && available < 220.0 && about < 350.0,
+            "up to date: {up_to_date}, available: {available}, about: {about}"
+        );
+    }
+
+    #[test]
+    fn uses_the_selected_proxy_mode_for_the_update_request() {
+        for (proxy, extra_args) in [
+            (UpdateProxy::Environment, vec![]),
+            (UpdateProxy::Direct, vec!["--proxy", ""]),
+            (
+                UpdateProxy::Manual(" http://proxy.example:8080 ".into()),
+                vec!["--proxy", "http://proxy.example:8080", "--noproxy", ""],
+            ),
+            (
+                UpdateProxy::Manual("socks5h://[::1]:1080".into()),
+                vec!["--proxy", "socks5h://[::1]:1080", "--noproxy", ""],
+            ),
+        ] {
+            let command = update_command(&proxy).unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            let options = args.split_last().unwrap();
+            assert_eq!(options.0, &LATEST_API);
+            assert!(options.1.ends_with(&extra_args));
+            if extra_args.is_empty() {
+                assert!(!args.contains(&"--proxy") && !args.contains(&"--noproxy"));
+            }
+        }
+
+        for address in [
+            "",
+            "proxy.example:8080",
+            "ftp://proxy.example:21",
+            "http://user:password@proxy.example:8080",
+            "https://proxy.example:0",
+            "http://proxy.example:65536",
+            "socks5h://proxy.example/path",
+        ] {
+            assert!(update_command(&UpdateProxy::Manual(address.into())).is_none());
+        }
+    }
 
     fn response(tag: &str, prerelease: bool) -> String {
         format!(

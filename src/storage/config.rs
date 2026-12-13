@@ -54,6 +54,39 @@ pub struct RemoteProfile {
     pub identity: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateProxy {
+    #[default]
+    Environment,
+    Direct,
+    Manual(String),
+}
+
+impl UpdateProxy {
+    pub fn is_valid(&self) -> bool {
+        let Self::Manual(address) = self else {
+            return true;
+        };
+        let address = address.trim();
+        let Some((_, authority)) = address.split_once("://") else {
+            return false;
+        };
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        if authority.contains(['/', '\\', '@', '?', '#'])
+            || address
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return false;
+        }
+        url::Url::parse(address).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                && url.has_host()
+                && url.port() != Some(0)
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -82,6 +115,7 @@ pub struct AppConfig {
     pub rename_presets: Vec<RenamePreset>,
     pub show_file_icons: bool,
     pub remote_profiles: Vec<RemoteProfile>,
+    pub update_proxy: UpdateProxy,
     pub column_ext: bool,
     pub column_size: bool,
     pub column_date: bool,
@@ -165,6 +199,7 @@ impl Default for AppConfig {
             rename_presets: Vec::new(),
             show_file_icons: true,
             remote_profiles: Vec::new(),
+            update_proxy: UpdateProxy::default(),
             column_ext: true,
             column_size: true,
             column_date: true,

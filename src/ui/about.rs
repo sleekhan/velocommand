@@ -70,9 +70,11 @@ pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> Action {
                     }
                 });
             ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.button(t("Close")).clicked();
-                check_for_updates = ui.button(t("Check for Updates…")).clicked();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.button(t("Close")).clicked();
+                    check_for_updates = ui.button(t("Check for Updates…")).clicked();
+                });
             });
         });
     if check_for_updates {

@@ -117,6 +117,8 @@ make test
 
 **도움말 → 업데이트 확인…**을 선택하거나 **VeloCommand 정보**에서 같은 버튼을 누르세요. 새 정식 버전이 있으면 Mac에 맞는 DMG를 내려받고, VeloCommand를 종료한 뒤 **응용 프로그램** 폴더의 앱을 교체하세요.
 
+**환경설정 → 연결**에서 업데이트 확인 프록시를 설정할 수 있습니다. 환경 변수 설정을 사용하거나, 프록시 없이 연결하거나, 인증 정보가 없는 HTTP, HTTPS 또는 SOCKS5 프록시 URL을 직접 입력하세요. DMG 다운로드 링크는 브라우저에서 열립니다.
+
 새 버전을 배포하려면 **Actions → macOS build → Run workflow**에서 `main`을 선택하고, `version`에 `1.1.0`처럼 입력한 뒤 `publish`를 체크하세요. CLI에서는 `gh workflow run macos-build.yml --ref main -f version=1.1.0 -f publish=true`를 실행하면 됩니다. 두 빌드가 통과하면 빌드한 커밋에 `v1.1.0` 태그를 만들거나 같은 커밋의 기존 태그를 재사용합니다. 두 DMG와 SHA-256 체크섬은 [GitHub Releases](https://github.com/sleekhan/velocommand/releases)에 게시됩니다.
 
 ## macOS Finder 연동 및 설치

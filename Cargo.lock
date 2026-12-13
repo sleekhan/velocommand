@@ -2500,6 +2500,7 @@ dependencies = [
  "similar",
  "tar",
  "tempfile",
+ "url",
  "walkdir",
  "zip",
 ]

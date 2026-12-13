@@ -1,6 +1,6 @@
 use crate::core::operations::OverwritePolicy;
 use crate::i18n::{tr, Lang};
-use crate::storage::config::{AppConfig, RemoteProfile, RemoteProtocol};
+use crate::storage::config::{AppConfig, RemoteProfile, RemoteProtocol, UpdateProxy};
 use crate::ui::fonts::monospace_font_names;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{palette_by_name, ThemePalette, THEME_NAMES};
@@ -85,7 +85,7 @@ impl Category {
                 default_background_transfer
             ),
             Self::Editor => fields!(external_editor, quick_view_at_startup),
-            Self::Connections => fields!(remote_profiles),
+            Self::Connections => fields!(remote_profiles, update_proxy),
         }
         changed
     }
@@ -133,10 +133,12 @@ impl SettingsWindow {
     }
 
     fn can_apply(&self) -> bool {
-        self.draft
-            .remote_profiles
-            .iter()
-            .all(|profile| !profile.host.trim().is_empty() && profile.port != 0)
+        self.draft.update_proxy.is_valid()
+            && self
+                .draft
+                .remote_profiles
+                .iter()
+                .all(|profile| !profile.host.trim().is_empty() && profile.port != 0)
     }
 
     pub fn show(
@@ -455,6 +457,44 @@ impl SettingsWindow {
 
     fn show_connections(&mut self, ui: &mut Ui, lang: Lang) {
         let t = |key| tr(lang, key);
+        let proxy = &mut self.draft.update_proxy;
+        let mode = match proxy {
+            UpdateProxy::Environment => "Use environment settings",
+            UpdateProxy::Direct => "No proxy",
+            UpdateProxy::Manual(_) => "Manual proxy",
+        };
+        ui.strong(t("Update check proxy"));
+        egui::ComboBox::from_id_salt("settings_update_proxy")
+            .selected_text(t(mode))
+            .show_ui(ui, |ui| {
+                for (name, value) in [
+                    ("Use environment settings", UpdateProxy::Environment),
+                    ("No proxy", UpdateProxy::Direct),
+                    ("Manual proxy", UpdateProxy::Manual(String::new())),
+                ] {
+                    if ui.selectable_label(name == mode, t(name)).clicked() && name != mode {
+                        *proxy = value;
+                    }
+                }
+            });
+        if let UpdateProxy::Manual(address) = proxy {
+            ui.horizontal(|ui| {
+                ui.label(t("Proxy URL"));
+                ui.add(
+                    egui::TextEdit::singleline(address)
+                        .desired_width(275.0)
+                        .hint_text("http://proxy.example:8080"),
+                );
+            });
+            if !proxy.is_valid() {
+                ui.colored_label(
+                    Color32::from_rgb(248, 113, 113),
+                    t("Enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials."),
+                );
+            }
+        }
+        ui.separator();
+
         let profiles = &mut self.draft.remote_profiles;
         ui.horizontal_wrapped(|ui| {
             let current = self.selected_profile.and_then(|i| profiles.get(i));
@@ -559,6 +599,7 @@ mod tests {
         let mut window = SettingsWindow::new(&config);
         window.draft.show_hidden = true;
         window.draft.default_overwrite_policy = OverwritePolicy::Skip;
+        window.draft.update_proxy = UpdateProxy::Manual("http://proxy.example:8080".into());
         config.left_active_tab = 3;
         config.theme = "Midnight Blue".into();
 
@@ -573,6 +614,7 @@ mod tests {
         let serialized = serde_json::to_string(&config).unwrap();
         let restored: AppConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored.default_overwrite_policy, OverwritePolicy::Skip);
+        assert_eq!(restored.update_proxy, window.draft.update_proxy);
     }
 
     #[test]
@@ -623,6 +665,7 @@ mod tests {
         let mut config: AppConfig =
             serde_json::from_str(r#"{"show_hidden":true,"font_size":18.0}"#).unwrap();
         assert!(config.show_command_line && config.show_function_keys);
+        assert_eq!(config.update_proxy, UpdateProxy::Environment);
         let mut window = SettingsWindow::new(&config);
         Category::FileList.copy(&window.default_settings, None, &mut window.draft);
         assert!(config.show_hidden);

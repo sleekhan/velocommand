@@ -560,3 +560,9 @@ View release on GitHub	GitHub에서 릴리스 보기	GitHub でリリースを�
 View releases on GitHub	GitHub에서 릴리스 목록 보기	GitHub でリリース一覧を表示	在 GitHub 上查看版本列表	在 GitHub 上檢視版本列表
 Could not check for updates.	업데이트를 확인할 수 없습니다.	アップデートを確認できませんでした。	无法检查更新。	無法檢查更新。
 Check Again	다시 확인	再確認	重新检查	重新檢查
+Update check proxy	업데이트 확인 프록시	アップデート確認用プロキシ	更新检查代理	更新檢查代理
+Use environment settings	환경 변수 설정 사용	環境変数の設定を使用	使用环境变量设置	使用環境變數設定
+No proxy	프록시 사용 안 함	プロキシなし	不使用代理	不使用代理
+Manual proxy	프록시 직접 지정	プロキシを手動で指定	手动设置代理	手動設定代理
+Proxy URL	프록시 URL	プロキシ URL	代理 URL	代理 URL
+Enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials.	인증 정보가 없는 HTTP, HTTPS 또는 SOCKS5 프록시 URL을 입력하세요.	認証情報を含まない HTTP、HTTPS、または SOCKS5 プロキシ URL を入力してください。	请输入不含身份验证信息的 HTTP、HTTPS 或 SOCKS5 代理 URL。	請輸入不含驗證資訊的 HTTP、HTTPS 或 SOCKS5 代理 URL。
