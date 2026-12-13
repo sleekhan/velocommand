@@ -24,7 +24,7 @@ use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
 use crate::ui::icons::{file_icon_kind, mini_icon_btn, paint_icon, toolbar_icon_btn, IconKind};
-use crate::ui::pane::{PaneSide, PaneState};
+use crate::ui::pane::{PaneSide, PaneState, TabState};
 use crate::ui::theme::{apply_theme, palette_by_name, ThemePalette, THEME_NAMES};
 use crate::ui::thumbnails::{supports_thumbnail, ThumbnailCache};
 use crate::ui::viewer::FileViewerState;
@@ -2003,6 +2003,8 @@ impl VeloCommandApp {
             .stroke(Stroke::new(1.0_f32, pal.border))
             .inner_margin(4.0)
             .show(ui, |ui| {
+                let content_width = ui.available_width();
+
                 // 1. Tab Bar
                 let mut switch_tab: Option<usize> = None;
                 let mut close_tab_idx: Option<usize> = None;
@@ -2176,8 +2178,7 @@ impl VeloCommandApp {
                     mark_dirty = true;
                 }
 
-                // 3. Quick Filter & Column Headers
-                let filter_hint = self.t("Filter...");
+                // 3. Column Headers
                 let col_name = self.t("Name");
                 let col_ext = self.t("Ext");
                 let col_size = self.t("Size");
@@ -2318,6 +2319,19 @@ impl VeloCommandApp {
                     ui.colored_label(Color32::from_rgb(248, 113, 113), err);
                 }
 
+                let want_filter_focus = self.focus_filter == Some(side);
+                render_pane_footer(
+                    ui,
+                    self.pane_mut(side).tab_mut(),
+                    lang,
+                    pal.muted_fg,
+                    content_width,
+                    want_filter_focus,
+                );
+                if want_filter_focus {
+                    self.focus_filter = None;
+                }
+
                 // 5. Virtualized File List
                 let thumbs_mode =
                     self.pane_mut(side).tab().view_mode == PaneViewMode::Thumbnails;
@@ -2325,8 +2339,7 @@ impl VeloCommandApp {
                     self.render_thumbnail_grid(ctx, ui, side);
                 } else {
                 let row_h = if brief { font_size + 4.0 } else { (font_size + 7.0).max(20.0) };
-                let footer_reserve = 50.0;
-                let list_h = (ui.available_height() - footer_reserve).max(100.0);
+                let list_h = ui.available_height().max(0.0);
 
                 let vis = self.pane_mut(side).tab().visible_indices();
                 let total_rows = vis.len();
@@ -2537,6 +2550,7 @@ impl VeloCommandApp {
                 }
 
                 if let Some((pos, modifiers, dbl)) = clicked_row {
+                    ctx.request_repaint();
                     self.active_side = side;
                     let tab = self.pane_mut(side).tab_mut();
                     let previous = tab.cursor;
@@ -2553,40 +2567,6 @@ impl VeloCommandApp {
                     }
                 }
 
-                }
-
-                // 6. Pane Footer (Quick Filter + Stats)
-                let want_filter_focus = self.focus_filter == Some(side);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let tab = self.pane_mut(side).tab_mut();
-                    let (dirs, files, total_bytes, sel_cnt, sel_bytes) = tab.stats();
-                    let filter_resp = ui.add(
-                        egui::TextEdit::singleline(&mut tab.filter_text)
-                            .desired_width(110.0)
-                            .hint_text(filter_hint),
-                    );
-                    if want_filter_focus {
-                        filter_resp.request_focus();
-                    }
-                    let clear = !tab.filter_text.is_empty() && ui.small_button("×").clicked();
-                    if clear {
-                        tab.filter_text.clear();
-                    }
-                    if clear || filter_resp.changed() {
-                        tab.update_filter_cursor();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let info = if sel_cnt > 0 {
-                            crate::i18n::message(lang, "Selected: {0} ({1}) · {2} folders, {3} files ({4})", &[&(sel_cnt).to_string(), &(format_size(sel_bytes)).to_string(), &(dirs).to_string(), &(files).to_string(), &(format_size(total_bytes)).to_string()])
-                        } else {
-                            crate::i18n::message(lang, "{0} folders, {1} files ({2})", &[&(dirs).to_string(), &(files).to_string(), &(format_size(total_bytes)).to_string()])
-                        };
-                        ui.label(RichText::new(info).small().color(pal.muted_fg));
-                    });
-                });
-                if want_filter_focus {
-                    self.focus_filter = None;
                 }
             });
 
@@ -2894,7 +2874,7 @@ impl VeloCommandApp {
         let cell_w = (thumb + 14.0).max(84.0);
         let cell_h = thumb + 30.0;
         let spacing = 8.0;
-        let height = (ui.available_height() - 52.0).max(120.0);
+        let height = ui.available_height().max(0.0);
 
         let tab = match side {
             PaneSide::Left => self.left.tab_mut(),
@@ -3007,6 +2987,7 @@ impl VeloCommandApp {
             });
 
         if let Some((n, modifiers)) = clicked {
+            ctx.request_repaint();
             self.active_side = side;
             let tab = self.pane_mut(side).tab_mut();
             let previous = tab.cursor;
@@ -5126,6 +5107,77 @@ impl VeloCommandApp {
     }
 }
 
+fn render_pane_footer(
+    ui: &mut egui::Ui,
+    tab: &mut TabState,
+    lang: Lang,
+    color: Color32,
+    content_width: f32,
+    focus_filter: bool,
+) {
+    let (dirs, files, total_bytes, selected, selected_bytes) = tab.stats();
+    let dirs = dirs.to_string();
+    let files = files.to_string();
+    let total_size = format_size(total_bytes);
+    let summary = if selected > 0 {
+        crate::i18n::message(
+            lang,
+            "Selected: {0} ({1}) · {2} folders, {3} files ({4})",
+            &[
+                &selected.to_string(),
+                &format_size(selected_bytes),
+                &dirs,
+                &files,
+                &total_size,
+            ],
+        )
+    } else {
+        crate::i18n::message(
+            lang,
+            "{0} folders, {1} files ({2})",
+            &[&dirs, &files, &total_size],
+        )
+    };
+    let summary = egui::WidgetText::from(RichText::new(summary).small().color(color)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        content_width,
+        egui::TextStyle::Small,
+    );
+    let top_padding = 4.0;
+    let filter_height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+    let height = top_padding + filter_height + ui.spacing().item_spacing.y + summary.size().y + 2.0;
+
+    egui::TopBottomPanel::bottom(ui.id().with("pane_footer"))
+        .frame(egui::Frame::none())
+        .exact_height(height)
+        .show_inside(ui, |ui| {
+            ui.add_space(top_padding);
+            ui.horizontal(|ui| {
+                let filter = ui.add(
+                    egui::TextEdit::singleline(&mut tab.filter_text)
+                        .desired_width(110.0)
+                        .hint_text(tr(lang, "Filter...")),
+                );
+                if focus_filter {
+                    filter.request_focus();
+                }
+                let clear = !tab.filter_text.is_empty() && ui.small_button("×").clicked();
+                if clear {
+                    tab.filter_text.clear();
+                }
+                if clear || filter.changed() {
+                    tab.update_filter_cursor();
+                }
+            });
+            ui.add(egui::Label::new(summary).selectable(false));
+        });
+}
+
 fn split_panes(
     ui: &mut egui::Ui,
     fraction: &mut f32,
@@ -5360,6 +5412,64 @@ impl eframe::App for VeloCommandApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_pane_footer_keeps_localized_counts_inside_the_pane() {
+        let fixture = tempfile::tempdir().unwrap();
+        for index in 0..11 {
+            fs::create_dir(fixture.path().join(format!("folder-{index}"))).unwrap();
+        }
+        fs::write(fixture.path().join("sample.txt"), b"sample").unwrap();
+        let mut tab = TabState::new(
+            fixture.path().to_path_buf(),
+            SortField::Name,
+            SortOrder::Ascending,
+            false,
+            false,
+            true,
+        );
+        tab.select_names(&["sample.txt".to_string()]);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(load_fonts(None, Lang::Ko));
+        let pane_rect =
+            egui::Rect::from_min_size(egui::pos2(30.0, 20.0), egui::vec2(190.0, 300.0));
+        let mut list_bottom = 0.0;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut pane = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(pane_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                pane.set_clip_rect(pane_rect);
+                render_pane_footer(
+                    &mut pane,
+                    &mut tab,
+                    Lang::Ko,
+                    Color32::WHITE,
+                    pane_rect.width(),
+                    false,
+                );
+                list_bottom = pane.available_rect_before_wrap().bottom();
+            });
+        });
+        let (clip, summary) = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains("폴더 11개, 파일 1개") => {
+                    Some((shape.clip_rect, text))
+                }
+                _ => None,
+            })
+            .expect("the footer should render the complete Korean summary");
+        let summary_rect = summary.galley.rect.translate(summary.pos.to_vec2());
+        assert!(summary.pos.y >= list_bottom);
+        assert!(pane_rect.contains_rect(summary_rect));
+        assert!(clip.contains_rect(summary_rect));
+        assert!(!summary.galley.elided);
+    }
 
     #[test]
     fn center_divider_resizes_panes_and_saves_the_ratio() {
