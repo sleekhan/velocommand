@@ -47,7 +47,25 @@ case "$BACKEND" in
             echo "The native backend requires macOS." >&2
             exit 2
         fi
-        MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}" cargo build --locked --release --target "$TARGET"
+        # Replace host paths embedded in packaged binaries, including dependency panic locations.
+        rust_path_config="$(python3 - "$ROOT_DIR" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+home = Path.home()
+paths = [
+    (home, "/build-home"),
+    (Path(os.environ.get("CARGO_HOME") or home / ".cargo"), "/cargo"),
+    (Path(sys.argv[1]), "/velocommand"),
+]
+flags = [f"--remap-path-prefix={path.resolve()}={replacement}" for path, replacement in paths]
+print("build.rustflags=" + json.dumps(flags, ensure_ascii=False))
+PY
+)"
+        MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}" \
+            cargo --config "$rust_path_config" build --locked --release --target "$TARGET"
         python3 scripts/make_icon.py "$STAGING/AppIcon.icns" "$STAGING/icon_preview.png" "$STAGING/app_icon_128.png"
         ;;
     docker)

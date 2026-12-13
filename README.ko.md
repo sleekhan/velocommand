@@ -109,7 +109,7 @@ make test
 
 ## GitHub Actions 빌드
 
-`main`에 푸시하거나 풀 리퀘스트를 열면 GitHub Actions가 Apple Silicon과 Intel에서 테스트하고 앱과 DMG를 빌드합니다. **Actions → macOS build → Artifacts**에서 아키텍처별 DMG와 SHA-256 파일을 내려받을 수 있습니다. **Run workflow**로 수동 실행할 수도 있습니다.
+`main` 브랜치나 `v*` 태그를 푸시하면 Apple Silicon과 Intel에서 테스트만 실행합니다. 풀 리퀘스트와 **Run workflow**를 통한 수동 실행은 앱과 DMG도 빌드합니다. 실행 결과의 **Artifacts**에서 아키텍처별 DMG와 SHA-256 파일을 내려받을 수 있습니다.
 
 수동 실행에서 `version`에 `1.2.3`처럼 입력하면 해당 실행의 앱 버전과 DMG 파일명에 반영됩니다. 비워 두면 `Cargo.toml`에 있는 버전을 사용합니다.
 
@@ -117,7 +117,7 @@ make test
 
 **도움말 → 업데이트 확인…**을 선택하거나 **VeloCommand 정보**에서 같은 버튼을 누르세요. 새 정식 버전이 있으면 Mac에 맞는 DMG를 내려받고, VeloCommand를 종료한 뒤 **응용 프로그램** 폴더의 앱을 교체하세요.
 
-새 버전을 배포하려면 `Cargo.toml`과 `Cargo.lock`의 앱 버전을 올리고 `v1.1.0`처럼 일치하는 태그를 푸시하세요. 두 macOS 빌드가 통과하면 GitHub Actions가 [GitHub Releases](https://github.com/sleekhan/velocommand/releases)에 DMG와 SHA-256 체크섬을 게시합니다.
+새 버전을 배포하려면 `Cargo.toml`과 `Cargo.lock`의 앱 버전을 올리고 일치하는 태그를 푸시한 뒤, 해당 태그에서 `publish=true`로 워크플로를 수동 실행하세요. 예를 들어 `gh workflow run macos-build.yml --ref v1.1.0 -f publish=true`를 실행하면 됩니다. 두 macOS 빌드가 통과하면 DMG와 SHA-256 체크섬이 [GitHub Releases](https://github.com/sleekhan/velocommand/releases)에 게시됩니다.
 
 ## macOS Finder 연동 및 설치
 

@@ -11,6 +11,10 @@ on:
         description: 'App version (e.g. 1.2.3). Leave blank to use Cargo.toml.'
         type: string
         required: false
+      publish:
+        description: 'Publish a GitHub release from the selected version tag.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,18 +36,21 @@ jobs:
     env:
       VELOCOMMAND_BUILD_BACKEND: native
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: github.event_name != 'push'
         with:
           python-version: '3.12'
 
       - name: Resolve package version
+        if: github.event_name != 'push'
         id: version
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
+          PUBLISH_RELEASE: ${{ inputs.publish }}
         run: |
           python3 <<'PY'
           import os
@@ -58,12 +65,12 @@ jobs:
           if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
               raise SystemExit("Expected a version in major.minor.patch format (e.g. 1.2.3).")
 
-          if (
-              os.environ["GITHUB_EVENT_NAME"] == "push"
-              and os.environ["GITHUB_REF_TYPE"] == "tag"
-              and os.environ["GITHUB_REF_NAME"] != f"v{version}"
-          ):
-              raise SystemExit(f"Release tag must match Cargo.toml: v{version}")
+          if os.environ["PUBLISH_RELEASE"] == "true":
+              release_tag = f'v{package["version"]}'
+              if os.environ["GITHUB_REF_TYPE"] != "tag" or os.environ["GITHUB_REF_NAME"] != release_tag:
+                  raise SystemExit(f"Run this workflow on the release tag {release_tag} to publish.")
+              if version != package["version"]:
+                  raise SystemExit(f"The release version must match Cargo.toml: {package['version']}")
 
           if version != package["version"]:
               lockfile = Path("Cargo.lock")
@@ -81,33 +88,44 @@ jobs:
               print(f"value={version}", file=output)
           PY
 
-      - name: Set up build dependencies
+      - name: Set up Rust
         run: |
           rustup update stable --no-self-update
           rustup default stable
           rustup target add "${{ matrix.target }}"
-          python3 -m pip install Pillow==11.3.0
 
       - name: Test
         run: cargo test --locked --target "${{ matrix.target }}"
 
+      - name: Install packaging dependencies
+        if: github.event_name != 'push'
+        run: python3 -m pip install Pillow==11.3.0
+
       - name: Build app and disk image
+        if: github.event_name != 'push'
         run: |
           make build TARGET="${{ matrix.target }}"
           ./scripts/build-dmg.sh "${{ matrix.arch }}"
 
       - name: Verify app and checksum
+        if: github.event_name != 'push'
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.value }}
         run: |
           codesign --verify --strict dist/VeloCommand.app
-          lipo dist/VeloCommand.app/Contents/MacOS/velocommand -verify_arch "${{ matrix.arch }}"
+          binary=dist/VeloCommand.app/Contents/MacOS/velocommand
+          lipo "$binary" -verify_arch "${{ matrix.arch }}"
+          if LC_ALL=C grep -aFq -e "$HOME/" -e "$GITHUB_WORKSPACE/" "$binary"; then
+            echo "The app binary contains a CI host path." >&2
+            exit 1
+          fi
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/VeloCommand.app/Contents/Info.plist)" = "$EXPECTED_VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/VeloCommand.app/Contents/Info.plist)" = "$EXPECTED_VERSION"
           cd dist
           shasum -a 256 -c "VeloCommand-$EXPECTED_VERSION-${{ matrix.arch }}.dmg.sha256"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'push'
         with:
           name: VeloCommand-macOS-${{ matrix.arch }}
           path: |
@@ -118,13 +136,13 @@ jobs:
 
   release:
     name: Publish macOS release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: VeloCommand-macOS-*
           path: release

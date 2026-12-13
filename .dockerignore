@@ -1,5 +1,2 @@
-target/
-dist/
-.git/
-*.app/
-*.dmg
+# The builder image does not copy any files from the checkout.
+**

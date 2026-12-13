@@ -61,7 +61,7 @@ The native Intel build requires Rust’s `x86_64-apple-darwin` target. To packag
 
 ## GitHub Actions
 
-Push to `main`, open a pull request, or start **macOS build** with **Run workflow**. The workflow tests and builds the app on Apple Silicon and Intel. Download the matching DMG and SHA-256 checksum from the workflow run’s **Artifacts** section.
+Pushes to `main` and pushes of `v*` tags run only the Apple Silicon and Intel tests. Pull requests and manual **macOS build** runs also build the app. Download the matching DMG and SHA-256 checksum from the workflow run’s **Artifacts** section.
 
 For a manual build, enter a `version` such as `1.2.3` to set the app version and DMG filename for that run. Leave it blank to use the version from `Cargo.toml`.
 
@@ -69,7 +69,7 @@ For a manual build, enter a `version` such as `1.2.3` to set the app version and
 
 Choose **Help → Check for Updates…**, or use the same button in **About VeloCommand**. When a newer stable version is available, download the DMG for your Mac, quit VeloCommand, and replace the app in **Applications**.
 
-To publish an update, update the app version in `Cargo.toml` and `Cargo.lock` and push the matching tag, such as `v1.1.0`. After both macOS builds pass, GitHub Actions publishes the DMGs and SHA-256 checksums to [GitHub Releases](https://github.com/sleekhan/velocommand/releases).
+To publish an update, update the app version in `Cargo.toml` and `Cargo.lock`, push the matching tag, and manually run the workflow on that tag with `publish=true`. For example, run `gh workflow run macos-build.yml --ref v1.1.0 -f publish=true`. After both macOS builds pass, GitHub Actions publishes the DMGs and SHA-256 checksums to [GitHub Releases](https://github.com/sleekhan/velocommand/releases).
 
 ## Installation and Finder integration
 

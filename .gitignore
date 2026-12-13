@@ -19,13 +19,24 @@ __pycache__/
 .venv/
 
 # Local environment and signing credentials
+.aws/
+.cargo/credentials
+.cargo/credentials.toml
+.gnupg/
+.ssh/
+.netrc
+.npmrc
+.pypirc
 .env
 .env.*
 !.env.example
 !.env.sample
 !.env.template
 *.p12
+*.p8
 *.pfx
+*.jks
+*.keystore
 *.key
 *.pem
 *.mobileprovision
