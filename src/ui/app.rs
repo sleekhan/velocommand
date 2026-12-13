@@ -82,12 +82,15 @@ pub struct VeloCommandApp {
 
 impl VeloCommandApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
+        macos_bridge::register_egui_context(cc.egui_ctx.clone());
+        Self::with_config(&cc.egui_ctx, load_config(), initial_paths)
+    }
+
+    fn with_config(ctx: &egui::Context, config: AppConfig, initial_paths: Vec<PathBuf>) -> Self {
         let started = Instant::now();
-        let config = load_config();
         let lang = Lang::resolve(&config.language);
         let palette = palette_by_name(&config.theme);
-        apply_theme(&cc.egui_ctx, &palette);
-        macos_bridge::register_egui_context(cc.egui_ctx.clone());
+        apply_theme(ctx, &palette);
 
         let mut left = PaneState::from_saved(&config.left_tabs, config.left_active_tab);
         let right = PaneState::from_saved(&config.right_tabs, config.right_active_tab);
@@ -95,8 +98,8 @@ impl VeloCommandApp {
             left.tab_mut().defer_open_path(first);
         }
         let font = config.font_family.clone();
-        let font_load = startup::background(&cc.egui_ctx, "fonts", move || load_fonts(Some(&font), lang));
-        let volume_load = startup::background(&cc.egui_ctx, "volumes", discover_volumes);
+        let font_load = startup::background(ctx, "fonts", move || load_fonts(Some(&font), lang));
+        let volume_load = startup::background(ctx, "volumes", discover_volumes);
         startup::trace("app construction", started);
         let mut tree_expanded = HashSet::new();
         if let Some(home) = dirs::home_dir() {
@@ -106,7 +109,7 @@ impl VeloCommandApp {
         let status_message = tr(lang, "VeloCommand ready").to_string();
         let mut updates = super::updates::UpdateCheck::default();
         if cfg!(target_os = "macos") && config.auto_check_updates {
-            updates.start(&cc.egui_ctx, &config.update_proxy, true);
+            updates.start(ctx, &config.update_proxy, true);
         }
 
         Self {
@@ -302,6 +305,15 @@ impl VeloCommandApp {
             PaneSide::Left => &mut self.left,
             PaneSide::Right => &mut self.right,
         }
+    }
+
+    fn focus_file_pane(&mut self, ctx: &egui::Context, side: PaneSide) {
+        self.active_side = side;
+        ctx.memory_mut(|memory| memory.request_focus(pane_focus_id(side)));
+    }
+
+    fn release_file_pane_focus(&self, ctx: &egui::Context) {
+        ctx.memory_mut(|memory| memory.surrender_focus(pane_focus_id(self.active_side)));
     }
 
     fn refresh_both(&mut self) {
@@ -1068,7 +1080,23 @@ impl VeloCommandApp {
             self.open_preferences();
             return;
         }
-        if self.dialog.is_some() || ctx.wants_keyboard_input() {
+        let focused = ctx.memory(|memory| memory.focused());
+        let pane_has_focus = focused.is_none_or(|id| {
+            id == pane_focus_id(PaneSide::Left) || id == pane_focus_id(PaneSide::Right)
+        });
+        let filter_side = [PaneSide::Left, PaneSide::Right]
+            .into_iter()
+            .find(|side| focused == Some(pane_filter_id(*side)));
+        if self.dialog.is_none()
+            && !self.lister_open
+            && (pane_has_focus || filter_side.is_some())
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab))
+        {
+            self.focus_file_pane(ctx, filter_side.unwrap_or(self.active_side).opposite());
+            self.active_pane_mut().tab_mut().scroll_to_cursor = true;
+            return;
+        }
+        if self.dialog.is_some() || !pane_has_focus {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 if matches!(self.dialog, Some(ActiveDialog::Updates)) && self.updates.is_installing()
                 {
@@ -1091,7 +1119,6 @@ impl VeloCommandApp {
         let sh = self.config.show_hidden;
         let df = self.config.dirs_first;
 
-        let mut switch_pane = false;
         let mut move_delta: isize = 0;
         let mut jump_home = false;
         let mut jump_end = false;
@@ -1114,9 +1141,7 @@ impl VeloCommandApp {
                 cmd || !tab.selected.is_empty() || tab.current_entry().is_some_and(|entry| !entry.is_parent)
             };
 
-            if i.key_pressed(Key::Tab) {
-                switch_pane = true;
-            } else if alt && i.key_pressed(Key::ArrowDown) {
+            if alt && i.key_pressed(Key::ArrowDown) {
                 action_key = Some("HISTORY");
             } else if i.key_pressed(Key::ArrowUp) {
                 move_delta = -1;
@@ -1215,9 +1240,6 @@ impl VeloCommandApp {
             }
         });
 
-        if switch_pane {
-            self.active_side = self.active_side.opposite();
-        }
         if move_delta != 0 {
             let tab = self.active_pane_mut().tab_mut();
             let len = tab.visible_indices().len();
@@ -1923,13 +1945,19 @@ impl VeloCommandApp {
         let lang = self.lang;
         let t = |key| tr(lang, key);
         let pane_click_rect = ui.available_rect_before_wrap();
+        // File panes route Tab and arrow keys themselves. Keep their focus IDs alive
+        // outside egui's widget traversal so buttons cannot take over those keys.
+        ctx.check_for_id_clash(pane_focus_id(side), pane_click_rect, "file pane");
         let pane_response = ui.interact(
             pane_click_rect,
-            egui::Id::new(("pane_focus_area", side == PaneSide::Left)),
-            egui::Sense::click(),
+            egui::Id::new(("pane_click_area", side)),
+            Sense {
+                focusable: false,
+                ..Sense::click()
+            },
         );
         if pane_response.clicked() {
-            self.active_side = side;
+            self.focus_file_pane(ctx, side);
         }
         let is_active = self.active_side == side;
         let sh = self.config.show_hidden;
@@ -2289,7 +2317,7 @@ impl VeloCommandApp {
                     activate_this_side = true;
                 }
                 if activate_this_side {
-                    self.active_side = side;
+                    self.focus_file_pane(ctx, side);
                 }
                 if mark_dirty {
                     self.config_dirty = true;
@@ -2322,6 +2350,7 @@ impl VeloCommandApp {
                 let want_filter_focus = self.focus_filter == Some(side);
                 render_pane_footer(
                     ui,
+                    pane_filter_id(side),
                     self.pane_mut(side).tab_mut(),
                     lang,
                     pal.muted_fg,
@@ -2545,13 +2574,13 @@ impl VeloCommandApp {
                     });
 
                 if let Some(pos) = ctx_menu_row {
-                    self.active_side = side;
+                    self.focus_file_pane(ctx, side);
                     self.pane_mut(side).tab_mut().cursor = pos;
                 }
 
                 if let Some((pos, modifiers, dbl)) = clicked_row {
                     ctx.request_repaint();
-                    self.active_side = side;
+                    self.focus_file_pane(ctx, side);
                     let tab = self.pane_mut(side).tab_mut();
                     let previous = tab.cursor;
                     tab.cursor = pos;
@@ -2738,7 +2767,7 @@ impl VeloCommandApp {
         if navigate {
             let sh = self.config.show_hidden;
             let df = self.config.dirs_first;
-            self.active_side = side;
+            self.focus_file_pane(ui.ctx(), side);
             self.pane_mut(side).tab_mut().navigate_to(path.to_path_buf(), sh, df);
             self.tree_expanded.insert(key.clone());
             self.config_dirty = true;
@@ -2869,6 +2898,7 @@ impl VeloCommandApp {
 
     fn render_thumbnail_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, side: PaneSide) {
         let pal = self.palette.clone();
+        let is_active = self.active_side == side;
         let font_size = self.config.font_size;
         let thumb = self.config.thumbnail_size.clamp(48.0, 256.0);
         let cell_w = (thumb + 14.0).max(84.0);
@@ -2960,7 +2990,11 @@ impl VeloCommandApp {
                                         3.0,
                                         Stroke::new(
                                             if is_selected { 2.0 } else { 1.2_f32 },
-                                            pal.accent,
+                                            if is_selected || is_active {
+                                                pal.accent
+                                            } else {
+                                                pal.muted_fg
+                                            },
                                         ),
                                     );
                                 }
@@ -2988,7 +3022,7 @@ impl VeloCommandApp {
 
         if let Some((n, modifiers)) = clicked {
             ctx.request_repaint();
-            self.active_side = side;
+            self.focus_file_pane(ctx, side);
             let tab = self.pane_mut(side).tab_mut();
             let previous = tab.cursor;
             tab.cursor = n;
@@ -2999,7 +3033,7 @@ impl VeloCommandApp {
             }
         }
         if let Some(n) = double_clicked {
-            self.active_side = side;
+            self.focus_file_pane(ctx, side);
             self.pane_mut(side).tab_mut().cursor = n;
             let (is_dir, path, is_archive) = {
                 let tab = self.pane_mut(side).tab();
@@ -3185,6 +3219,7 @@ impl VeloCommandApp {
         if !self.lister_open {
             return;
         }
+        self.release_file_pane_focus(ctx);
         let title = match &self.lister.path {
             Some(p) => format!("{} — {}", self.t("Lister (F3)"), p.display()),
             None => self.t("Lister (F3)").to_string(),
@@ -3209,6 +3244,7 @@ impl VeloCommandApp {
         let Some(mut dlg) = self.dialog.take() else {
             return;
         };
+        self.release_file_pane_focus(ctx);
         let mut keep_open = true;
         let mut need_refresh = false;
         let sh = self.config.show_hidden;
@@ -5107,8 +5143,17 @@ impl VeloCommandApp {
     }
 }
 
+fn pane_focus_id(side: PaneSide) -> egui::Id {
+    egui::Id::new(("file_pane_focus", side))
+}
+
+fn pane_filter_id(side: PaneSide) -> egui::Id {
+    egui::Id::new(("file_pane_filter", side))
+}
+
 fn render_pane_footer(
     ui: &mut egui::Ui,
+    filter_id: egui::Id,
     tab: &mut TabState,
     lang: Lang,
     color: Color32,
@@ -5160,6 +5205,7 @@ fn render_pane_footer(
             ui.horizontal(|ui| {
                 let filter = ui.add(
                     egui::TextEdit::singleline(&mut tab.filter_text)
+                        .id(filter_id)
                         .desired_width(110.0)
                         .hint_text(tr(lang, "Filter...")),
                 );
@@ -5414,6 +5460,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_gives_the_other_file_pane_keyboard_navigation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        for path in [&left, &right] {
+            fs::create_dir_all(path.join("alpha")).unwrap();
+            fs::create_dir(path.join("beta")).unwrap();
+        }
+
+        let ctx = egui::Context::default();
+        let mut config: AppConfig = serde_json::from_str("{}").unwrap();
+        config.auto_check_updates = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        for (side, path) in [(PaneSide::Left, &left), (PaneSide::Right, &right)] {
+            let tab = app.pane_mut(side).tab_mut();
+            tab.navigate_to(path.clone(), false, true);
+            tab.focus_by_name("alpha");
+        }
+
+        let render = |app: &mut VeloCommandApp, key: Option<Key>| {
+            let events = key
+                .into_iter()
+                .flat_map(|key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let _ = ctx.run(
+                egui::RawInput { events, ..Default::default() },
+                |ctx| {
+                    app.handle_shortcuts(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let ([left_rect, right_rect], _) = split_panes(ui, &mut 0.5, &app.palette);
+                        for (side, rect) in [(PaneSide::Left, left_rect), (PaneSide::Right, right_rect)] {
+                            let mut pane =
+                                ui.new_child(egui::UiBuilder::new().id_salt(side).max_rect(rect));
+                            pane.set_clip_rect(rect);
+                            app.render_pane(ctx, &mut pane, side);
+                        }
+                    });
+                },
+            );
+        };
+
+        render(&mut app, Some(Key::Tab));
+        assert_eq!(app.active_side, PaneSide::Right);
+        assert!(ctx.memory(|memory| memory.has_focus(pane_focus_id(PaneSide::Right))));
+
+        render(&mut app, Some(Key::ArrowDown));
+        assert!(ctx.memory(|memory| memory.has_focus(pane_focus_id(PaneSide::Right))));
+        assert_eq!(app.right.tab().current_entry().unwrap().name, "beta");
+        assert_eq!(app.left.tab().current_entry().unwrap().name, "alpha");
+        render(&mut app, Some(Key::Enter));
+        assert_eq!(app.right.tab().current_dir, right.join("beta"));
+
+        ctx.memory_mut(|memory| memory.request_focus(pane_filter_id(PaneSide::Right)));
+        render(&mut app, None);
+        render(&mut app, Some(Key::Tab));
+        assert_eq!(app.active_side, PaneSide::Left);
+        assert!(ctx.memory(|memory| memory.has_focus(pane_focus_id(PaneSide::Left))));
+        render(&mut app, Some(Key::ArrowDown));
+        assert_eq!(app.left.tab().current_entry().unwrap().name, "beta");
+    }
+
+    #[test]
     fn narrow_pane_footer_keeps_localized_counts_inside_the_pane() {
         let fixture = tempfile::tempdir().unwrap();
         for index in 0..11 {
@@ -5445,6 +5561,7 @@ mod tests {
                 pane.set_clip_rect(pane_rect);
                 render_pane_footer(
                     &mut pane,
+                    pane_filter_id(PaneSide::Right),
                     &mut tab,
                     Lang::Ko,
                     Color32::WHITE,

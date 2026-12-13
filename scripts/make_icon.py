@@ -94,20 +94,16 @@ def make_master_1024() -> Image.Image:
         draw.rounded_rectangle(box(558, top, 588, top + 30), radius=7 * scale, fill="#58b7cf")
         draw.rounded_rectangle(box(608, top + 3, 608 + width, top + 27), radius=12 * scale, fill="#8dadc8")
 
-    # Keep the shared V badge at the same lower-right edge with less overlap.
-    badge_scale = 0.65
-    badge_size = size * badge_scale
-    br_badge = int(badge_size * 0.180)
-    bx = by = int(size * 0.905) - br_badge
-    shadow_offset = round(18 * badge_scale)
-    inner_inset = round(20 * badge_scale)
+    # Use the shared VeloPad badge at its original size.
+    bx, by = int(size * 0.725), int(size * 0.725)
+    br_badge = int(size * 0.180)
 
     bsh = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     ImageDraw.Draw(bsh).ellipse(
-        [bx - br_badge, by - br_badge + shadow_offset, bx + br_badge, by + br_badge + shadow_offset],
+        [bx - br_badge, by - br_badge + 18, bx + br_badge, by + br_badge + 18],
         fill=(8, 14, 36, 165),
     )
-    bsh = bsh.filter(ImageFilter.GaussianBlur(radius=26 * badge_scale))
+    bsh = bsh.filter(ImageFilter.GaussianBlur(radius=26))
     img = Image.alpha_composite(img, bsh)
 
     draw = ImageDraw.Draw(img)
@@ -115,20 +111,20 @@ def make_master_1024() -> Image.Image:
         [bx - br_badge, by - br_badge, bx + br_badge, by + br_badge],
         fill=(15, 23, 42, 255),
         outline=(248, 251, 255, 255),
-        width=round(18 * badge_scale),
+        width=18,
     )
     draw.ellipse(
-        [bx - br_badge + inner_inset, by - br_badge + inner_inset, bx + br_badge - inner_inset, by + br_badge - inner_inset],
+        [bx - br_badge + 20, by - br_badge + 20, bx + br_badge - 20, by + br_badge - 20],
         outline=(56, 189, 248, 210),
-        width=round(8 * badge_scale),
+        width=8,
     )
 
     # Crisp aerodynamic "V" emblem (left white stroke + right electric-cyan velocity wing)
-    vx_l = bx - int(badge_size * 0.088)
-    vx_r = bx + int(badge_size * 0.088)
-    vy_top = by - int(badge_size * 0.072)
-    vy_bot = by + int(badge_size * 0.088)
-    thick = int(badge_size * 0.038)
+    vx_l = bx - int(size * 0.088)
+    vx_r = bx + int(size * 0.088)
+    vy_top = by - int(size * 0.072)
+    vy_bot = by + int(size * 0.088)
+    thick = int(size * 0.038)
 
     # Left arm of V (pure crisp white)
     left_arm = [
@@ -150,8 +146,8 @@ def make_master_1024() -> Image.Image:
 
     # Subtle speed accent dash on top-right of V
     draw.rounded_rectangle(
-        [vx_r - int(badge_size * 0.015), vy_top - int(badge_size * 0.018), vx_r + int(badge_size * 0.025), vy_top + int(badge_size * 0.008)],
-        radius=round(8 * badge_scale),
+        [vx_r - int(size * 0.015), vy_top - int(size * 0.018), vx_r + int(size * 0.025), vy_top + int(size * 0.008)],
+        radius=8,
         fill=(147, 235, 255, 240),
     )
 
