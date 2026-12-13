@@ -13,6 +13,7 @@ mod install;
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_API: &str = "https://api.github.com/repos/sleekhan/velocommand/releases/latest";
 const RELEASES: &str = "https://github.com/sleekhan/velocommand/releases";
+const LATEST_PAGE: &str = "https://github.com/sleekhan/velocommand/releases/latest";
 
 #[derive(Default)]
 pub(super) enum UpdateCheck {
@@ -28,6 +29,7 @@ pub(super) enum UpdateCheck {
 pub(super) enum Outcome {
     UpToDate,
     NoRelease,
+    RateLimited,
     Available {
         version: Version,
         release_url: String,
@@ -219,8 +221,13 @@ impl UpdateCheck {
                             }
                         }
                     }
-                    Self::Finished(Outcome::Failed) => {
-                        ui.label(t("Could not check for updates."));
+                    Self::Finished(Outcome::Failed | Outcome::RateLimited) => {
+                        let reason = if matches!(self, Self::Finished(Outcome::RateLimited)) {
+                            "GitHub is limiting update checks. Try again later."
+                        } else {
+                            "Could not check for updates."
+                        };
+                        ui.label(t(reason));
                         ui.hyperlink_to(t("View releases on GitHub"), RELEASES);
                     }
                 }
@@ -303,11 +310,23 @@ fn curl(proxy: &UpdateProxy) -> Option<Command> {
     Some(command)
 }
 
-fn update_command(proxy: &UpdateProxy) -> Option<Command> {
+fn release_request(proxy: &UpdateProxy) -> Option<Command> {
     let mut command = curl(proxy)?;
     command.args([
+        "--location",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "4",
         "--max-time",
         "15",
+    ]);
+    Some(command)
+}
+
+fn update_command(proxy: &UpdateProxy) -> Option<Command> {
+    let mut command = release_request(proxy)?;
+    command.args([
         "--max-filesize",
         "1048576",
         "--header",
@@ -323,12 +342,102 @@ fn check(proxy: &UpdateProxy) -> Outcome {
     let Some(mut command) = update_command(proxy) else {
         return Outcome::Failed;
     };
+    let arch = mac_arch();
     match command.output() {
         Ok(output) if output.status.success() => {
-            interpret_response(&output.stdout, CURRENT_VERSION, mac_arch())
+            let outcome = interpret_response(&output.stdout, CURRENT_VERSION, arch);
+            if matches!(outcome, Outcome::RateLimited) {
+                check_latest_page(proxy, CURRENT_VERSION, arch).unwrap_or(outcome)
+            } else {
+                outcome
+            }
         }
         _ => Outcome::Failed,
     }
+}
+
+fn check_latest_page(proxy: &UpdateProxy, installed: &str, arch: Option<&str>) -> Option<Outcome> {
+    let output = release_request(proxy)?
+        .args([
+            "--head",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}\n%{url_effective}",
+            LATEST_PAGE,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    interpret_latest_page(&output.stdout, installed, arch, |url, filename| {
+        let output = release_request(proxy)?
+            .args(["--fail", "--max-filesize", "4096"])
+            .arg(format!("{url}.sha256"))
+            .output()
+            .ok()?;
+        output.status.success().then_some(())?;
+        release_checksum(&output.stdout, filename)
+    })
+}
+
+fn interpret_latest_page(
+    response: &[u8],
+    installed: &str,
+    arch: Option<&str>,
+    checksum: impl FnOnce(&str, &str) -> Option<[u8; 32]>,
+) -> Option<Outcome> {
+    let (status, url) = std::str::from_utf8(response).ok()?.split_once('\n')?;
+    if status == "404" && url == LATEST_PAGE {
+        return Some(Outcome::NoRelease);
+    }
+    if status != "200" {
+        return None;
+    }
+    // Only accept a stable version tag from this repository's release page.
+    let tagged_version = url.strip_prefix(&format!("{RELEASES}/tag/v"))?;
+    let version = Version::parse(tagged_version).ok()?;
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
+    }
+    if !version
+        .cmp_precedence(&Version::parse(installed).ok()?)
+        .is_gt()
+    {
+        return Some(Outcome::UpToDate);
+    }
+    let download_url = arch.map(|arch| {
+        let filename = format!("VeloCommand-{version}-{arch}.dmg");
+        (
+            format!("{RELEASES}/download/v{version}/{filename}"),
+            filename,
+        )
+    });
+    let digest = download_url
+        .as_ref()
+        .and_then(|(url, filename)| checksum(url, filename));
+    Some(Outcome::Available {
+        version,
+        release_url: url.to_string(),
+        notes: String::new(),
+        download_url: download_url.map(|(url, _)| url),
+        digest,
+        installation: Installation::Idle,
+    })
+}
+
+fn release_checksum(response: &[u8], filename: &str) -> Option<[u8; 32]> {
+    if response.len() > 4096 {
+        return None;
+    }
+    let mut fields = std::str::from_utf8(response).ok()?.split_ascii_whitespace();
+    let mut digest = [0; 32];
+    hex::decode_to_slice(fields.next()?, &mut digest).ok()?;
+    if fields.next()?.trim_start_matches('*') != filename || fields.next().is_some() {
+        return None;
+    }
+    Some(digest)
 }
 
 fn mac_arch() -> Option<&'static str> {
@@ -370,6 +479,14 @@ fn interpret_response(response: &[u8], current_version: &str, arch: Option<&str>
     match &response[status_start + 1..] {
         b"404" => return Outcome::NoRelease,
         b"200" => {}
+        b"429" => return Outcome::RateLimited,
+        b"403"
+            if body
+                .windows(b"rate limit".len())
+                .any(|part| part == b"rate limit") =>
+        {
+            return Outcome::RateLimited;
+        }
         _ => return Outcome::Failed,
     }
     let (Ok(release), Ok(installed)) = (
@@ -617,5 +734,64 @@ mod tests {
                 Outcome::Failed
             ));
         }
+    }
+
+    #[test]
+    fn rate_limited_checks_can_use_the_public_release_and_checksum() {
+        for response in [
+            b"{\"message\":\"API rate limit exceeded\"}\n403".as_slice(),
+            b"{}\n429",
+        ] {
+            assert!(matches!(
+                interpret_response(response, "0.1.8", Some("arm64")),
+                Outcome::RateLimited
+            ));
+        }
+
+        let page = format!("200\n{RELEASES}/tag/v0.1.8");
+        assert!(matches!(
+            interpret_latest_page(page.as_bytes(), "0.1.8", Some("arm64"), |_, _| {
+                panic!("an installed release does not need a checksum")
+            }),
+            Some(Outcome::UpToDate)
+        ));
+        let newer =
+            interpret_latest_page(page.as_bytes(), "0.1.7", Some("arm64"), |url, filename| {
+                assert_eq!(filename, "VeloCommand-0.1.8-arm64.dmg");
+                assert_eq!(url, format!("{RELEASES}/download/v0.1.8/{filename}"));
+                release_checksum(
+                    format!("{}  {filename}\n", "ab".repeat(32)).as_bytes(),
+                    filename,
+                )
+            });
+        assert!(
+            matches!(newer, Some(Outcome::Available { digest: Some(digest), .. }) if digest == [0xab; 32])
+        );
+
+        for redirect in [
+            "https://other.example/sleekhan/velocommand/releases/tag/v0.1.8",
+            "https://github.com/sleekhan/something-else/releases/tag/v0.1.8",
+            "https://github.com/sleekhan/velocommand/releases/tag/v0.1.8-beta.1",
+            "https://github.com/sleekhan/velocommand/releases/tag/v0.1.8?download=1",
+        ] {
+            assert!(interpret_latest_page(
+                format!("200\n{redirect}").as_bytes(),
+                "0.1.7",
+                Some("arm64"),
+                |_, _| { panic!("invalid redirects must not trigger checksum downloads") },
+            )
+            .is_none());
+        }
+
+        assert!(release_checksum(
+            format!("{}  VeloCommand-0.1.8-x86_64.dmg\n", "ab".repeat(32)).as_bytes(),
+            "VeloCommand-0.1.8-arm64.dmg",
+        )
+        .is_none());
+        assert!(release_checksum(
+            b"invalid  VeloCommand-0.1.8-arm64.dmg",
+            "VeloCommand-0.1.8-arm64.dmg"
+        )
+        .is_none());
     }
 }
