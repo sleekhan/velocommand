@@ -1,0 +1,66 @@
+name: macOS build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    env:
+      VELOCOMMAND_BUILD_BACKEND: native
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Set up build dependencies
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+          python3 -m pip install Pillow==11.3.0
+
+      - name: Test
+        run: cargo test --locked --target "${{ matrix.target }}"
+
+      - name: Build app and disk image
+        run: |
+          make build TARGET="${{ matrix.target }}"
+          ./scripts/build-dmg.sh "${{ matrix.arch }}"
+
+      - name: Verify app and checksum
+        run: |
+          codesign --verify --strict dist/VeloCommand.app
+          lipo -verify_arch "${{ matrix.arch }}" dist/VeloCommand.app/Contents/MacOS/velocommand
+          cd dist
+          shasum -a 256 -c VeloCommand-*-${{ matrix.arch }}.dmg.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: VeloCommand-macOS-${{ matrix.arch }}
+          path: |
+            dist/VeloCommand-*.dmg
+            dist/VeloCommand-*.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0

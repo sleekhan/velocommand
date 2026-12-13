@@ -1,0 +1,33 @@
+# Build and distribution products
+/target/
+/dist/
+*.app/
+*.dmg
+*.dSYM/
+
+# macOS Finder and local editor files
+.DS_Store
+.AppleDouble
+._*
+.idea/
+.vscode/
+*.swp
+
+# Python build helper caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local environment and signing credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.p12
+*.pfx
+*.key
+*.pem
+*.mobileprovision
+*.provisionprofile
+*.keychain*

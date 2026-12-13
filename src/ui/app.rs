@@ -1,0 +1,5033 @@
+use crate::core::archive::{self, ArchiveFormat};
+use crate::core::comments;
+use crate::core::diff::{self, DiffTag, SyncAction, SyncStatus};
+use crate::core::duplicates::{self, DuplicateQuery};
+use crate::core::encode::{self, EncodeFormat};
+use crate::core::file_list::{self, FileListOptions};
+use crate::core::fs_entry::{
+    discover_volumes, format_size, is_supported_archive_path, PaneViewMode, SortField, SortOrder,
+    VolumeShortcut,
+};
+use crate::core::fs_meta;
+use crate::core::multi_rename::{self, MultiRenameConfig, RenameCase};
+use crate::core::operations::{self, OverwritePolicy};
+use crate::core::search::{self, SearchQuery};
+use crate::core::tools;
+use crate::core::transfer::{TransferKind, TransferQueue};
+use crate::i18n::{tr, Lang};
+use crate::platform::macos_bridge;
+use crate::storage::config::{
+    load_config, save_config, AppConfig, BookmarkEntry, RenamePreset, UserCommand,
+};
+use crate::ui::dialogs::ActiveDialog;
+use crate::ui::fonts::load_fonts;
+use crate::ui::startup;
+use crate::ui::preferences::SettingsWindow;
+use crate::ui::icons::{file_icon_kind, mini_icon_btn, paint_icon, toolbar_icon_btn, IconKind};
+use crate::ui::pane::{PaneSide, PaneState};
+use crate::ui::theme::{apply_theme, palette_by_name, ThemePalette, THEME_NAMES};
+use crate::ui::thumbnails::{supports_thumbnail, ThumbnailCache};
+use crate::ui::viewer::FileViewerState;
+use egui::{Color32, Key, RichText, Sense, Stroke};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+pub struct VeloCommandApp {
+    config: AppConfig,
+    lang: Lang,
+    palette: ThemePalette,
+    left: PaneState,
+    right: PaneState,
+    active_side: PaneSide,
+    volumes: Vec<VolumeShortcut>,
+    volume_load: Option<Receiver<Vec<VolumeShortcut>>>,
+    font_load: Option<Receiver<egui::FontDefinitions>>,
+    first_frame_started: Option<Instant>,
+    quick_view: bool,
+    quick_viewer: FileViewerState,
+    lister_open: bool,
+    lister: FileViewerState,
+    dialog: Option<ActiveDialog>,
+    cmd_input: String,
+    cmd_output: String,
+    show_cmd_output: bool,
+    status_message: String,
+    delegate_attached: bool,
+    config_dirty: bool,
+    thumbnails: ThumbnailCache,
+    focus_filter: Option<PaneSide>,
+    op_log: Vec<String>,
+    show_op_log: bool,
+    transfers: TransferQueue,
+    show_transfers: bool,
+    tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
+    tree_expanded: HashSet<(PaneSide, PathBuf)>,
+}
+
+impl VeloCommandApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
+        let started = Instant::now();
+        let config = load_config();
+        let lang = Lang::resolve(&config.language);
+        let palette = palette_by_name(&config.theme);
+        apply_theme(&cc.egui_ctx, &palette);
+        macos_bridge::register_egui_context(cc.egui_ctx.clone());
+
+        let mut left = PaneState::from_saved(&config.left_tabs, config.left_active_tab);
+        let right = PaneState::from_saved(&config.right_tabs, config.right_active_tab);
+        if let Some(first) = initial_paths.into_iter().next() {
+            left.tab_mut().defer_open_path(first);
+        }
+        let font = config.font_family.clone();
+        let font_load = startup::background(&cc.egui_ctx, "fonts", move || load_fonts(Some(&font), lang));
+        let volume_load = startup::background(&cc.egui_ctx, "volumes", discover_volumes);
+        startup::trace("app construction", started);
+        let mut tree_expanded = HashSet::new();
+        if let Some(home) = dirs::home_dir() {
+            tree_expanded.insert((PaneSide::Left, home.clone()));
+            tree_expanded.insert((PaneSide::Right, home));
+        }
+        let status_message = tr(lang, "VeloCommand ready").to_string();
+
+        Self {
+            quick_view: config.quick_view_at_startup,
+            config,
+            lang,
+            palette,
+            left,
+            right,
+            active_side: PaneSide::Left,
+            volumes: Vec::new(),
+            volume_load: Some(volume_load),
+            font_load: Some(font_load),
+            first_frame_started: Some(started),
+            quick_viewer: FileViewerState::default(),
+            lister_open: false,
+            lister: FileViewerState::default(),
+            dialog: None,
+            cmd_input: String::new(),
+            cmd_output: String::new(),
+            show_cmd_output: false,
+            status_message,
+            delegate_attached: false,
+            config_dirty: false,
+            thumbnails: ThumbnailCache::default(),
+            focus_filter: None,
+            op_log: Vec::new(),
+            show_op_log: false,
+            transfers: TransferQueue::new(),
+            show_transfers: false,
+            tree_cache: HashMap::new(),
+            tree_expanded,
+        }
+    }
+
+    fn t(&self, key: &'static str) -> &'static str {
+        tr(self.lang, key)
+    }
+
+    fn reload_fonts(&mut self, ctx: &egui::Context) {
+        let font = self.config.font_family.clone();
+        let lang = self.lang;
+        self.font_load = Some(startup::background(ctx, "fonts", move || load_fonts(Some(&font), lang)));
+    }
+
+    fn active_pane(&self) -> &PaneState {
+        match self.active_side {
+            PaneSide::Left => &self.left,
+            PaneSide::Right => &self.right,
+        }
+    }
+
+    fn active_pane_mut(&mut self) -> &mut PaneState {
+        match self.active_side {
+            PaneSide::Left => &mut self.left,
+            PaneSide::Right => &mut self.right,
+        }
+    }
+
+    fn opposite_pane(&self) -> &PaneState {
+        match self.active_side {
+            PaneSide::Left => &self.right,
+            PaneSide::Right => &self.left,
+        }
+    }
+
+    fn opposite_pane_mut(&mut self) -> &mut PaneState {
+        match self.active_side {
+            PaneSide::Left => &mut self.right,
+            PaneSide::Right => &mut self.left,
+        }
+    }
+
+    fn pane_mut(&mut self, side: PaneSide) -> &mut PaneState {
+        match side {
+            PaneSide::Left => &mut self.left,
+            PaneSide::Right => &mut self.right,
+        }
+    }
+
+    fn refresh_both(&mut self) {
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        self.left.refresh_all(sh, df);
+        self.right.refresh_all(sh, df);
+        self.volumes = discover_volumes();
+        self.tree_cache.clear();
+        self.thumbnails.clear();
+    }
+
+    fn persist_config(&mut self) {
+        self.config.left_tabs = self.left.tabs.iter().map(|t| t.to_saved()).collect();
+        self.config.left_active_tab = self.left.active_tab;
+        self.config.right_tabs = self.right.tabs.iter().map(|t| t.to_saved()).collect();
+        self.config.right_active_tab = self.right.active_tab;
+        save_config(&self.config);
+        self.config_dirty = false;
+    }
+
+    /// Append a timestamped entry to the in-app operation log.
+    fn log_op(&mut self, message: impl Into<String>) {
+        let stamp = chrono::Local::now().format("%H:%M:%S");
+        self.op_log.push(format!("[{}] {}", stamp, message.into()));
+        if self.op_log.len() > 800 {
+            self.op_log.drain(..self.op_log.len() - 800);
+        }
+    }
+
+    fn snapshot_active_selection(&mut self) {
+        self.active_pane_mut().tab_mut().snapshot_selection();
+    }
+
+    /// Execute a user-defined command in the active directory and capture its output.
+    fn run_user_command(&mut self, command: &str) {
+        let cmd = command.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        let cwd = self.active_pane().tab().current_dir.clone();
+        self.log_op(format!("User command in {}: {}", cwd.display(), cmd));
+        match Command::new("/bin/zsh")
+            .arg("-lc")
+            .arg(cmd)
+            .current_dir(&cwd)
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                self.cmd_output = format!(
+                    "$ {}\n{}{}",
+                    cmd,
+                    stdout,
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n[stderr]\n{}", stderr)
+                    }
+                );
+                self.show_cmd_output = true;
+                self.status_message = crate::i18n::message(self.lang, "User command exited with {0}", &[&(out.status).to_string()]);
+                self.log_op(format!("User command finished: {}", out.status));
+                self.refresh_both();
+            }
+            Err(e) => {
+                self.status_message = crate::i18n::message(self.lang, "Failed to run command: {0}", &[&(e).to_string()]);
+                self.log_op(format!("User command failed: {}", e));
+            }
+        }
+    }
+
+    // ---- Core Actions ----
+
+    fn action_view_lister(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if entry.is_parent {
+            return;
+        }
+        if let Some(arc) = self.active_pane().tab().archive_ctx.clone() {
+            if entry.is_dir {
+                return;
+            }
+            let internal = entry.path.to_string_lossy().into_owned();
+            self.lister.path = None;
+            self.lister
+                .load_archive_entry(ctx, &arc.archive_path, &internal);
+            self.lister_open = true;
+            return;
+        }
+        self.lister.path = None; // force reload
+        self.lister.load_path(ctx, &entry.path);
+        self.lister_open = true;
+    }
+
+    fn action_edit_external(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if entry.is_parent || entry.is_dir || self.active_pane().tab().archive_ctx.is_some() {
+            return;
+        }
+        macos_bridge::open_in_editor(&entry.path, &self.config.external_editor);
+        self.status_message = crate::i18n::message(self.lang, "Opened in editor: {0}", &[&(entry.name).to_string()]);
+    }
+
+    fn action_open_copy_move(&mut self, is_move: bool) {
+        let sources = self.active_pane().tab().target_paths();
+        if sources.is_empty() {
+            self.status_message = self.t("No files selected.").to_string();
+            return;
+        }
+        self.snapshot_active_selection();
+        let dest_dir = self
+            .opposite_pane()
+            .tab()
+            .current_dir
+            .to_string_lossy()
+            .into_owned();
+        self.dialog = Some(ActiveDialog::CopyMove {
+            is_move,
+            sources,
+            dest_dir,
+            policy: self.config.default_overwrite_policy,
+            background: self.config.default_background_transfer,
+        });
+    }
+
+    fn action_open_rename(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if entry.is_parent || self.active_pane().tab().archive_ctx.is_some() {
+            return;
+        }
+        self.dialog = Some(ActiveDialog::RenameInPlace {
+            target: entry.path,
+            new_name: entry.name,
+        });
+    }
+
+    fn action_open_mkdir(&mut self) {
+        if self.active_pane().tab().archive_ctx.is_some() {
+            return;
+        }
+        let base_dir = self.active_pane().tab().current_dir.clone();
+        self.dialog = Some(ActiveDialog::NewFolder {
+            base_dir,
+            name: String::new(),
+        });
+    }
+
+    fn action_open_new_file(&mut self) {
+        if self.active_pane().tab().archive_ctx.is_some() {
+            return;
+        }
+        let base_dir = self.active_pane().tab().current_dir.clone();
+        self.dialog = Some(ActiveDialog::NewFile {
+            base_dir,
+            name: "untitled.txt".to_string(),
+        });
+    }
+
+    fn action_open_delete(&mut self, permanent: bool) {
+        let paths = self.active_pane().tab().target_paths();
+        if paths.is_empty() {
+            return;
+        }
+        self.snapshot_active_selection();
+        if !self.config.confirm_delete && !permanent {
+            let summary = operations::delete_paths(&paths, false);
+            self.status_message = format!(
+                "Moved to Trash: {} files, {} dirs",
+                summary.files_processed, summary.dirs_processed
+            );
+            self.log_op(format!(
+                "Moved to Trash: {} files, {} dirs",
+                summary.files_processed, summary.dirs_processed
+            ));
+            self.refresh_both();
+        } else {
+            self.dialog = Some(ActiveDialog::DeleteConfirm { paths, permanent });
+        }
+    }
+
+    fn action_open_multi_rename(&mut self) {
+        let paths = self.active_pane().tab().target_paths();
+        if paths.is_empty() {
+            self.status_message = self.t("Select files for Multi-Rename Tool.").to_string();
+            return;
+        }
+        let config = MultiRenameConfig::default();
+        let preview = multi_rename::build_rename_preview(&paths, &config).unwrap_or_default();
+        self.snapshot_active_selection();
+        self.dialog = Some(ActiveDialog::MultiRename {
+            paths,
+            config,
+            preview,
+            preview_error: None,
+            last_undo: Vec::new(),
+            preset_name: String::new(),
+        });
+    }
+
+    fn open_preferences(&mut self) {
+        if !matches!(self.dialog, Some(ActiveDialog::Preferences(_))) {
+            self.dialog = Some(ActiveDialog::Preferences(Box::new(SettingsWindow::new(&self.config))));
+        }
+    }
+
+    fn action_open_find_files(&mut self) {
+        let root_dir = self.active_pane().tab().current_dir.clone();
+        let mut query = SearchQuery::default();
+        query.root_dir = root_dir;
+        self.dialog = Some(ActiveDialog::FindFiles {
+            query,
+            min_kb: String::new(),
+            max_kb: String::new(),
+            min_date: String::new(),
+            max_date: String::new(),
+            hits: Vec::new(),
+            worker: None,
+            results_root: PathBuf::new(),
+            searched: false,
+            error: None,
+        });
+    }
+
+    fn action_open_duplicates(&mut self) {
+        let root_dir = self.active_pane().tab().current_dir.clone();
+        let mut query = DuplicateQuery::default();
+        query.root_dir = root_dir;
+        self.dialog = Some(ActiveDialog::DuplicateFiles {
+            query,
+            min_kb: "0".to_string(),
+            groups: Vec::new(),
+            searched: false,
+            error: None,
+        });
+    }
+
+    fn action_show_properties(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if entry.is_parent {
+            return;
+        }
+        match fs_meta::read_properties(&entry.path) {
+            Ok(props) => self.dialog = Some(ActiveDialog::Properties { props }),
+            Err(e) => self.status_message = e,
+        }
+    }
+
+    fn action_open_attributes(&mut self) {
+        let paths = self.active_pane().tab().target_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let mode = fs_meta::read_properties(&paths[0])
+            .map(|p| p.mode)
+            .unwrap_or(0o644);
+        self.snapshot_active_selection();
+        self.dialog = Some(ActiveDialog::Attributes {
+            paths,
+            mode,
+            mode_text: fs_meta::mode_to_octal(mode),
+            recursive: false,
+        });
+    }
+
+    fn action_open_encode(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if entry.is_parent || entry.is_dir {
+            self.status_message = self.t("Select a file to encode or decode.").to_string();
+            return;
+        }
+        let name = entry.name.to_lowercase();
+        let (decoding, format, dest) = if name.ends_with(".uu") {
+            (
+                true,
+                EncodeFormat::Uuencode,
+                entry
+                    .path
+                    .with_extension("")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else if name.ends_with(".b64") {
+            (
+                true,
+                EncodeFormat::Base64,
+                entry
+                    .path
+                    .with_extension("")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            (
+                false,
+                EncodeFormat::Base64,
+                format!("{}.b64", entry.path.to_string_lossy()),
+            )
+        };
+        self.snapshot_active_selection();
+        self.dialog = Some(ActiveDialog::EncodeDecode {
+            source: entry.path,
+            dest,
+            format,
+            decoding,
+            error: None,
+        });
+    }
+
+    fn action_open_history(&mut self) {
+        let tab = self.active_pane().tab();
+        let mut entries: Vec<PathBuf> = tab.history_back.clone();
+        entries.push(tab.current_dir.clone());
+        entries.extend(tab.history_forward.iter().rev().cloned());
+        entries.reverse();
+        let mut seen = std::collections::HashSet::new();
+        entries.retain(|p| seen.insert(p.clone()));
+        self.dialog = Some(ActiveDialog::History { entries });
+    }
+
+    fn action_open_ftp(&mut self) {
+        self.dialog = Some(ActiveDialog::RemoteBrowser(Default::default()));
+    }
+
+    fn action_copy_filenames(&mut self, full_paths: bool) {
+        let tab = self.active_pane().tab();
+        let mut chosen: Vec<&crate::core::fs_entry::FileEntry> = if tab.selected.is_empty() {
+            tab.entries.iter().filter(|e| !e.is_parent).collect()
+        } else {
+            tab.entries
+                .iter()
+                .filter(|e| !e.is_parent && tab.selected.contains(&e.name))
+                .collect()
+        };
+        chosen.retain(|e| !e.is_parent);
+        if chosen.is_empty() {
+            self.status_message = self.t("No filenames to copy.").to_string();
+            return;
+        }
+        let text = chosen
+            .iter()
+            .map(|e| {
+                if full_paths {
+                    e.path.to_string_lossy().into_owned()
+                } else {
+                    e.name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        macos_bridge::copy_text(&text);
+        self.status_message = format!(
+            "Copied {} {} to clipboard.",
+            chosen.len(),
+            if full_paths { "full path(s)" } else { "filename(s)" }
+        );
+        self.log_op(self.status_message.clone());
+    }
+
+    fn action_open_file_list(&mut self) {
+        let tab = self.active_pane().tab();
+        let dir = tab.current_dir.clone();
+        let entries = tab.entries.clone();
+        let opts = FileListOptions::default();
+        let text = file_list::build_file_list(&dir, &entries, opts);
+        let dest = dir.join("filelist.txt").to_string_lossy().into_owned();
+        self.dialog = Some(ActiveDialog::FileList {
+            dir,
+            entries,
+            text,
+            dest,
+            csv: opts.csv,
+            detail: opts.detail,
+            full_paths: opts.full_paths,
+            include_files: opts.include_files,
+            include_dirs: opts.include_dirs,
+            copied: false,
+        });
+    }
+
+    fn action_open_comment(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if entry.is_parent {
+            return;
+        }
+        let Some(parent) = entry.path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        let text = comments::get_comment(&parent, &entry.name).unwrap_or_default();
+        self.dialog = Some(ActiveDialog::Comment {
+            dir: parent,
+            name: entry.name.clone(),
+            text,
+            error: None,
+        });
+    }
+
+    fn action_open_user_commands(&mut self) {
+        self.dialog = Some(ActiveDialog::UserCommands {
+            new_title: String::new(),
+            new_command: String::new(),
+        });
+    }
+
+    fn action_open_selection_file(&mut self, save: bool) {
+        let path = self
+            .active_pane()
+            .tab()
+            .current_dir
+            .join(if save { "selection.txt" } else { "selection.txt" })
+            .to_string_lossy()
+            .into_owned();
+        self.dialog = Some(ActiveDialog::SelectionFile { save, path });
+    }
+
+    fn action_set_view_mode(&mut self, mode: PaneViewMode) {
+        self.active_pane_mut().tab_mut().set_view_mode(mode);
+        self.config_dirty = true;
+    }
+
+    fn action_toggle_branch(&mut self) {
+        if self.active_pane().tab().archive_ctx.is_some() {
+            self.status_message = self.t("Branch view is not available inside archives.").to_string();
+            return;
+        }
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        self.active_pane_mut().tab_mut().toggle_branch_view(sh, df);
+        self.config_dirty = true;
+    }
+
+    fn action_open_new_tab_for_current(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if entry.is_parent {
+            return;
+        }
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        if entry.is_dir {
+            self.active_pane_mut().new_tab(&entry.path, sh, df);
+        } else if is_supported_archive_path(&entry.path) {
+            self.active_pane_mut().new_archive_tab(entry.path, sh, df);
+        } else {
+            return;
+        }
+        self.config_dirty = true;
+        self.log_op("Opened a new tab");
+    }
+
+    fn action_restore_selection(&mut self) {
+        let restored = self.active_pane_mut().tab_mut().restore_selection();
+        if restored == 0 {
+            self.status_message = self.t("No previous selection to restore.").to_string();
+        } else {
+            self.status_message = crate::i18n::message(self.lang, "Restored {0} selected items.", &[&(restored).to_string()]);
+        }
+    }
+
+    fn action_compare_by_content(&mut self) {
+        let active_paths = self.active_pane().tab().target_paths();
+        let (left_p, right_p) = if active_paths.len() >= 2 {
+            (active_paths[0].clone(), active_paths[1].clone())
+        } else {
+            let l = self.left.tab().current_entry().map(|e| e.path.clone());
+            let r = self.right.tab().current_entry().map(|e| e.path.clone());
+            match (l, r) {
+                (Some(lp), Some(rp)) if lp.is_file() && rp.is_file() => (lp, rp),
+                _ => {
+                    self.status_message =
+                        "Select two files (or one file in each pane) to compare.".to_string();
+                    return;
+                }
+            }
+        };
+        match diff::compare_files(&left_p, &right_p) {
+            Ok(result) => {
+                self.dialog = Some(ActiveDialog::CompareFiles {
+                    result,
+                    only_diffs: false,
+                    editor: None,
+                    error: None,
+                });
+            }
+            Err(e) => self.status_message = e,
+        }
+    }
+
+    fn action_open_sync_dirs(&mut self) {
+        let left_dir = self.left.tab().current_dir.clone();
+        let right_dir = self.right.tab().current_dir.clone();
+        self.dialog = Some(ActiveDialog::SyncDirs {
+            left_dir,
+            right_dir,
+            recursive: true,
+            by_content: false,
+            empty_dirs: true,
+            entries: Vec::new(),
+            compared: false,
+            show_equal: false,
+            error: None,
+        });
+    }
+
+    fn action_open_pack(&mut self) {
+        let sources = self.active_pane().tab().target_paths();
+        if sources.is_empty() {
+            return;
+        }
+        self.snapshot_active_selection();
+        let stem = if sources.len() == 1 {
+            sources[0]
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "archive".to_string())
+        } else {
+            self.active_pane()
+                .tab()
+                .current_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "archive".to_string())
+        };
+        let out = self
+            .opposite_pane()
+            .tab()
+            .current_dir
+            .join(format!("{}.zip", stem));
+        self.dialog = Some(ActiveDialog::PackArchive {
+            sources,
+            output_path: out.to_string_lossy().into_owned(),
+            format: ArchiveFormat::Zip,
+        });
+    }
+
+    fn action_open_unpack(&mut self) {
+        let archive_path = if let Some(ref arc) = self.active_pane().tab().archive_ctx {
+            arc.archive_path.clone()
+        } else if let Some(e) = self.active_pane().tab().current_entry() {
+            if is_supported_archive_path(&e.path) {
+                e.path.clone()
+            } else {
+                self.status_message = self.t("Select a .zip / .tar / .tar.gz archive to unpack.").to_string();
+                return;
+            }
+        } else {
+            return;
+        };
+        let dest_dir = self
+            .opposite_pane()
+            .tab()
+            .current_dir
+            .to_string_lossy()
+            .into_owned();
+        self.dialog = Some(ActiveDialog::UnpackArchive {
+            archive_path,
+            dest_dir,
+        });
+    }
+
+    fn action_checksums(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .active_pane()
+            .tab()
+            .target_paths()
+            .into_iter()
+            .filter(|p| p.is_file())
+            .collect();
+        if paths.is_empty() {
+            self.status_message = self.t("Select at least one file for checksums.").to_string();
+            return;
+        }
+        let mut results = Vec::new();
+        for p in paths {
+            match tools::compute_checksums(&p) {
+                Ok(c) => results.push(c),
+                Err(e) => self.status_message = e,
+            }
+        }
+        if !results.is_empty() {
+            self.dialog = Some(ActiveDialog::Checksums {
+                results,
+                verify_input: String::new(),
+            });
+        }
+    }
+
+    fn action_open_split(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if !entry.path.is_file() {
+            self.status_message = self.t("Select a file to split.").to_string();
+            return;
+        }
+        self.snapshot_active_selection();
+        let dest = self
+            .opposite_pane()
+            .tab()
+            .current_dir
+            .to_string_lossy()
+            .into_owned();
+        self.dialog = Some(ActiveDialog::SplitFile {
+            source: entry.path,
+            dest_dir: dest,
+            chunk_mb: "10".to_string(),
+        });
+    }
+
+    fn action_open_combine(&mut self) {
+        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+            return;
+        };
+        if !entry.path.is_file() {
+            return;
+        }
+        let out_name = entry.name.strip_suffix(".001").unwrap_or(&entry.name);
+        let dest = self
+            .opposite_pane()
+            .tab()
+            .current_dir
+            .join(out_name)
+            .to_string_lossy()
+            .into_owned();
+        self.dialog = Some(ActiveDialog::CombineFiles {
+            first_part: entry.path,
+            dest_file: dest,
+        });
+    }
+
+    fn action_swap_panes(&mut self) {
+        std::mem::swap(&mut self.left, &mut self.right);
+        self.config_dirty = true;
+    }
+
+    fn action_target_equals_source(&mut self) {
+        let dir = self.active_pane().tab().current_dir.clone();
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        self.opposite_pane_mut().tab_mut().navigate_to(dir, sh, df);
+        self.config_dirty = true;
+    }
+
+    /// Classic Total Commander Shift+F2: mark files that are missing or newer in each pane.
+    fn action_compare_dirs_mark_newer(&mut self) {
+        let mut right_map: HashMap<String, Option<chrono::DateTime<chrono::Local>>> = HashMap::new();
+        for e in &self.right.tab().entries {
+            if !e.is_parent && !e.is_dir {
+                right_map.insert(e.name.clone(), e.modified);
+            }
+        }
+        let mut left_map: HashMap<String, Option<chrono::DateTime<chrono::Local>>> = HashMap::new();
+        for e in &self.left.tab().entries {
+            if !e.is_parent && !e.is_dir {
+                left_map.insert(e.name.clone(), e.modified);
+            }
+        }
+
+        let left_mark: Vec<String> = self
+            .left
+            .tab()
+            .entries
+            .iter()
+            .filter(|e| !e.is_parent && !e.is_dir)
+            .filter(|e| match right_map.get(&e.name) {
+                None => true,
+                Some(rm) => e.modified > *rm,
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        let left_sel = left_mark.len();
+        self.left.tab_mut().selected = left_mark.into_iter().collect();
+
+        let right_mark: Vec<String> = self
+            .right
+            .tab()
+            .entries
+            .iter()
+            .filter(|e| !e.is_parent && !e.is_dir)
+            .filter(|e| match left_map.get(&e.name) {
+                None => true,
+                Some(lm) => e.modified > *lm,
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        let right_sel = right_mark.len();
+        self.right.tab_mut().selected = right_mark.into_iter().collect();
+        self.status_message = format!(
+            "Compare Dirs: marked {} left, {} right newer/unique files.",
+            left_sel, right_sel
+        );
+    }
+
+    fn run_command_line(&mut self) {
+        let cmd = self.cmd_input.trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        let cwd = self.active_pane().tab().current_dir.clone();
+        if let Some(rest) = cmd.strip_prefix("cd ") {
+            let target_str = rest.trim();
+            let target = if target_str == "~" {
+                dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+            } else if let Some(sub) = target_str.strip_prefix("~/") {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("/"))
+                    .join(sub)
+            } else {
+                let p = PathBuf::from(target_str);
+                if p.is_absolute() { p } else { cwd.join(p) }
+            };
+            if target.is_dir() {
+                let sh = self.config.show_hidden;
+                let df = self.config.dirs_first;
+                self.active_pane_mut().tab_mut().navigate_to(target, sh, df);
+                self.cmd_input.clear();
+                self.config_dirty = true;
+            } else {
+                self.status_message = crate::i18n::message(self.lang, "Directory not found: {0}", &[&(target_str).to_string()]);
+            }
+            return;
+        }
+
+        match Command::new("/bin/zsh")
+            .arg("-lc")
+            .arg(&cmd)
+            .current_dir(&cwd)
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                self.cmd_output = format!(
+                    "$ {}\n{}{}",
+                    cmd,
+                    stdout,
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n[stderr]\n{}", stderr)
+                    }
+                );
+                self.show_cmd_output = true;
+                self.status_message = crate::i18n::message(self.lang, "Command exited with {0}", &[&(out.status).to_string()]);
+                self.cmd_input.clear();
+                self.refresh_both();
+            }
+            Err(e) => {
+                self.status_message = crate::i18n::message(self.lang, "Failed to run command: {0}", &[&(e).to_string()]);
+            }
+        }
+    }
+
+    // ---- Keyboard Shortcuts ----
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_none() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
+            self.open_preferences();
+            return;
+        }
+        if self.dialog.is_some() || ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if let Some(ActiveDialog::CompareFiles { editor: Some(editor), .. }) = &self.dialog {
+                    if editor.changed() {
+                        return;
+                    }
+                    self.dialog = None;
+                } else if self.dialog.is_some() {
+                    self.dialog = None;
+                } else if self.lister_open {
+                    self.lister_open = false;
+                }
+            }
+            return;
+        }
+
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+
+        let mut switch_pane = false;
+        let mut move_delta: isize = 0;
+        let mut jump_home = false;
+        let mut jump_end = false;
+        let mut activate = false;
+        let mut go_parent = false;
+        let mut toggle_space = false;
+        let mut action_key: Option<&'static str> = None;
+
+        ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
+
+            if i.key_pressed(Key::Tab) {
+                switch_pane = true;
+            } else if alt && i.key_pressed(Key::ArrowDown) {
+                action_key = Some("HISTORY");
+            } else if i.key_pressed(Key::ArrowUp) {
+                move_delta = -1;
+            } else if i.key_pressed(Key::ArrowDown) {
+                move_delta = 1;
+            } else if i.key_pressed(Key::PageUp) {
+                move_delta = -15;
+            } else if i.key_pressed(Key::PageDown) {
+                move_delta = 15;
+            } else if i.key_pressed(Key::Home) {
+                jump_home = true;
+            } else if i.key_pressed(Key::End) {
+                jump_end = true;
+            } else if alt && i.key_pressed(Key::Enter) {
+                action_key = Some("PROPERTIES");
+            } else if i.key_pressed(Key::Enter) {
+                activate = true;
+            } else if i.key_pressed(Key::Backspace) {
+                go_parent = true;
+            } else if i.key_pressed(Key::Space) {
+                toggle_space = true;
+            } else if alt && i.key_pressed(Key::F2) {
+                action_key = Some("FTP");
+            } else if cmd && shift && i.key_pressed(Key::F3) {
+                action_key = Some("BRIEF");
+            } else if i.key_pressed(Key::F3) {
+                action_key = Some("F3");
+            } else if i.key_pressed(Key::F4) {
+                action_key = Some(if shift { "SF4" } else { "F4" });
+            } else if i.key_pressed(Key::F5) {
+                action_key = Some(if alt { "AF5" } else { "F5" });
+            } else if i.key_pressed(Key::F6) {
+                action_key = Some(if shift { "SF6" } else { "F6" });
+            } else if i.key_pressed(Key::F7) {
+                action_key = Some(if alt { "AF7" } else { "F7" });
+            } else if i.key_pressed(Key::F8) {
+                action_key = Some(if shift { "SF8" } else { "F8" });
+            } else if i.key_pressed(Key::F9) && alt {
+                action_key = Some("AF9");
+            } else if cmd && shift && i.key_pressed(Key::F1) {
+                action_key = Some("THUMBS");
+            } else if cmd && shift && i.key_pressed(Key::F2) {
+                action_key = Some("LISTVIEW");
+            } else if cmd && shift && i.key_pressed(Key::D) {
+                action_key = Some("DUPLICATES");
+            } else if cmd && shift && i.key_pressed(Key::B) {
+                action_key = Some("BRANCH");
+            } else if cmd && shift && i.key_pressed(Key::E) {
+                action_key = Some("ENCODE");
+            } else if cmd && shift && i.key_pressed(Key::T) {
+                action_key = Some("TREE");
+            } else if cmd && shift && i.key_pressed(Key::J) {
+                action_key = Some("TRANSFERS");
+            } else if cmd && i.key_pressed(Key::R) {
+                action_key = Some("REFRESH");
+            } else if cmd && i.key_pressed(Key::T) {
+                action_key = Some("NEWTAB");
+            } else if cmd && i.key_pressed(Key::W) {
+                action_key = Some("CLOSETAB");
+            } else if cmd && i.key_pressed(Key::U) {
+                action_key = Some("SWAP");
+            } else if cmd && i.key_pressed(Key::D) {
+                action_key = Some("HOTLIST");
+            } else if cmd && i.key_pressed(Key::M) {
+                action_key = Some("MULTIRENAME");
+            } else if cmd && shift && i.key_pressed(Key::F) {
+                action_key = Some("FIND");
+            } else if cmd && i.key_pressed(Key::Q) {
+                action_key = Some("QUICKVIEW");
+            } else if cmd && i.key_pressed(Key::A) {
+                action_key = Some("SELECTALL");
+            } else if cmd && i.key_pressed(Key::S) {
+                action_key = Some("QUICKFILTER");
+            } else if cmd && i.key_pressed(Key::Period) {
+                action_key = Some("HIDDEN");
+            } else if cmd && i.key_pressed(Key::OpenBracket) {
+                action_key = Some("BACK");
+            } else if cmd && i.key_pressed(Key::CloseBracket) {
+                action_key = Some("FORWARD");
+            } else if i.key_pressed(Key::Slash) {
+                action_key = Some("RESTORESELECTION");
+            } else if i.key_pressed(Key::Plus) || (shift && i.key_pressed(Key::Equals)) {
+                action_key = Some("SELPLUS");
+            } else if i.key_pressed(Key::Minus) {
+                action_key = Some("SELMINUS");
+            } else if i.key_pressed(Key::Escape) && self.lister_open {
+                action_key = Some("CLOSE_LISTER");
+            }
+        });
+
+        if switch_pane {
+            self.active_side = self.active_side.opposite();
+        }
+        if move_delta != 0 {
+            let tab = self.active_pane_mut().tab_mut();
+            let len = tab.visible_indices().len();
+            if len > 0 {
+                let next = (tab.cursor as isize + move_delta).clamp(0, (len - 1) as isize) as usize;
+                tab.cursor = next;
+                tab.scroll_to_cursor = true;
+            }
+        }
+        if jump_home {
+            let tab = self.active_pane_mut().tab_mut();
+            tab.cursor = 0;
+            tab.scroll_to_cursor = true;
+        }
+        if jump_end {
+            let tab = self.active_pane_mut().tab_mut();
+            let len = tab.visible_indices().len();
+            if len > 0 {
+                tab.cursor = len - 1;
+                tab.scroll_to_cursor = true;
+            }
+        }
+        if activate {
+            if let Some(file_path) = self.active_pane_mut().tab_mut().activate_current(sh, df) {
+                macos_bridge::open_with_default_app(&file_path);
+            }
+            self.config_dirty = true;
+        }
+        if go_parent {
+            self.active_pane_mut().tab_mut().go_parent(sh, df);
+            self.config_dirty = true;
+        }
+        if toggle_space {
+            self.active_pane_mut().tab_mut().toggle_select_current(true);
+        }
+
+        if let Some(k) = action_key {
+            match k {
+                "F3" => self.action_view_lister(ctx),
+                "F4" => self.action_edit_external(),
+                "SF4" => self.action_open_new_file(),
+                "F5" => self.action_open_copy_move(false),
+                "AF5" => self.action_open_pack(),
+                "F6" => self.action_open_copy_move(true),
+                "SF6" => self.action_open_rename(),
+                "F7" => self.action_open_mkdir(),
+                "AF7" | "FIND" => self.action_open_find_files(),
+                "F8" => self.action_open_delete(false),
+                "SF8" => self.action_open_delete(true),
+                "AF9" => self.action_open_unpack(),
+                "REFRESH" => self.refresh_both(),
+                "NEWTAB" => {
+                    let dir = self.active_pane().tab().current_dir.clone();
+                    self.active_pane_mut().new_tab(&dir, sh, df);
+                    self.config_dirty = true;
+                }
+                "CLOSETAB" => {
+                    self.active_pane_mut().close_active_tab();
+                    self.config_dirty = true;
+                }
+                "SWAP" => self.action_swap_panes(),
+                "HOTLIST" => {
+                    let dir = self.active_pane().tab().current_dir.clone();
+                    let title = dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".to_string());
+                    self.dialog = Some(ActiveDialog::Hotlist {
+                        new_title: title,
+                        new_path: dir.to_string_lossy().into_owned(),
+                    });
+                }
+                "MULTIRENAME" => self.action_open_multi_rename(),
+                "QUICKVIEW" => self.quick_view = !self.quick_view,
+                "SELECTALL" => self.active_pane_mut().tab_mut().select_all(),
+                "HIDDEN" => {
+                    self.config.show_hidden = !self.config.show_hidden;
+                    self.refresh_both();
+                    self.config_dirty = true;
+                }
+                "BACK" => self.active_pane_mut().tab_mut().go_back(sh, df),
+                "FORWARD" => self.active_pane_mut().tab_mut().go_forward(sh, df),
+                "SELPLUS" => {
+                    self.dialog = Some(ActiveDialog::SelectPattern {
+                        select: true,
+                        pattern: "*.*".to_string(),
+                    });
+                }
+                "SELMINUS" => {
+                    self.dialog = Some(ActiveDialog::SelectPattern {
+                        select: false,
+                        pattern: "*.*".to_string(),
+                    });
+                }
+                "THUMBS" => self.action_set_view_mode(PaneViewMode::Thumbnails),
+                "LISTVIEW" => self.action_set_view_mode(PaneViewMode::List),
+                "BRIEF" => self.action_set_view_mode(PaneViewMode::Brief),
+                "BRANCH" => self.action_toggle_branch(),
+                "DUPLICATES" => self.action_open_duplicates(),
+                "ENCODE" => self.action_open_encode(),
+                "PROPERTIES" => self.action_show_properties(),
+                "HISTORY" => self.action_open_history(),
+                "RESTORESELECTION" => self.action_restore_selection(),
+                "TREE" => {
+                    self.config.show_tree = !self.config.show_tree;
+                    self.config_dirty = true;
+                }
+                "TRANSFERS" => self.show_transfers = !self.show_transfers,
+                "FTP" => self.action_open_ftp(),
+                "QUICKFILTER" => {
+                    self.focus_filter = Some(self.active_side);
+                }
+                "CLOSE_LISTER" => self.lister_open = false,
+                _ => {}
+            }
+        }
+    }
+
+    // ---- UI Rendering ----
+
+    fn render_menu_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |key| tr(lang, key);
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button(self.t("Files"), |ui| {
+                if ui.button(format!("{}  (F3)", self.t("View (Lister)"))).clicked() {
+                    self.action_view_lister(ctx);
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (F4)", self.t("Edit"))).clicked() {
+                    self.action_edit_external();
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⇧F4)", self.t("New File..."))).clicked() {
+                    self.action_open_new_file();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (F5)", self.t("Copy..."))).clicked() {
+                    self.action_open_copy_move(false);
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (F6)", self.t("Move / Rename..."))).clicked() {
+                    self.action_open_copy_move(true);
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⇧F6)", self.t("Rename In-Place..."))).clicked() {
+                    self.action_open_rename();
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (F7)", self.t("New Folder..."))).clicked() {
+                    self.action_open_mkdir();
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (F8)", self.t("Delete (Trash)"))).clicked() {
+                    self.action_open_delete(false);
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⇧F8)", self.t("Delete Permanently"))).clicked() {
+                    self.action_open_delete(true);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (⌥F5)", self.t("Pack Archive..."))).clicked() {
+                    self.action_open_pack();
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⌥F9)", self.t("Unpack Archive..."))).clicked() {
+                    self.action_open_unpack();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (⌘M)", self.t("Multi-Rename Tool..."))).clicked() {
+                    self.action_open_multi_rename();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Compare By Content...")).clicked() {
+                    self.action_compare_by_content();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Split File...")).clicked() {
+                    self.action_open_split();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Combine Files...")).clicked() {
+                    self.action_open_combine();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Calculate Checksums...")).clicked() {
+                    self.action_checksums();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Print / Export File List...")).clicked() {
+                    self.action_open_file_list();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (⌥Enter)", self.t("Properties..."))).clicked() {
+                    self.action_show_properties();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Change Attributes / Permissions...")).clicked() {
+                    self.action_open_attributes();
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⇧⌘E)", self.t("Encode / Decode (UUE, Base64)..."))).clicked() {
+                    self.action_open_encode();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Open in New Tab")).clicked() {
+                    self.action_open_new_tab_for_current();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if cfg!(target_os = "macos") && ui.button(self.t("macOS Quick Look")).clicked() {
+                    let paths = self.active_pane().tab().target_paths();
+                    if let Err(error) = macos_bridge::quick_look(paths) {
+                        self.status_message = error;
+                    }
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Reveal in Finder")).clicked() {
+                    if let Some(e) = self.active_pane().tab().current_entry() {
+                        macos_bridge::reveal_in_finder(&e.path);
+                    }
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Open with Default App")).clicked() {
+                    if let Some(e) = self.active_pane().tab().current_entry() {
+                        macos_bridge::open_with_default_app(&e.path);
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(self.t("Quit")).clicked() {
+                    self.persist_config();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+
+            ui.menu_button(self.t("Mark"), |ui| {
+                if ui.button(self.t("Select Group (+)...")).clicked() {
+                    self.dialog = Some(ActiveDialog::SelectPattern {
+                        select: true,
+                        pattern: "*.*".to_string(),
+                    });
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Unselect Group (-)...")).clicked() {
+                    self.dialog = Some(ActiveDialog::SelectPattern {
+                        select: false,
+                        pattern: "*.*".to_string(),
+                    });
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⌘A)", self.t("Select All"))).clicked() {
+                    self.active_pane_mut().tab_mut().select_all();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Unselect All")).clicked() {
+                    self.active_pane_mut().tab_mut().unselect_all();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Invert Selection (*)")).clicked() {
+                    self.active_pane_mut().tab_mut().invert_selection();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(self.t("Copy Filenames to Clipboard")).clicked() {
+                    self.action_copy_filenames(false);
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Copy Full Paths to Clipboard")).clicked() {
+                    self.action_copy_filenames(true);
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Edit Comment...")).clicked() {
+                    self.action_open_comment();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Print / Export File List...")).clicked() {
+                    self.action_open_file_list();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(self.t("Compare Directories (Mark Newer)")).clicked() {
+                    self.action_compare_dirs_mark_newer();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (/)", self.t("Restore Selection"))).clicked() {
+                    self.action_restore_selection();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Save Selection to File...")).clicked() {
+                    self.action_open_selection_file(true);
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Load Selection from File...")).clicked() {
+                    self.action_open_selection_file(false);
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button(self.t("Commands"), |ui| {
+                if ui.button(format!("{}  (⌥F7)", self.t("Find Files..."))).clicked() {
+                    self.action_open_find_files();
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⇧⌘D)", self.t("Find Duplicate Files..."))).clicked() {
+                    self.action_open_duplicates();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("FTP / FTPS / SFTP Connection (⌥F2)").to_string()).clicked() {
+                    self.action_open_ftp();
+                    ui.close_menu();
+                }
+                if cfg!(target_os = "macos") && ui.button(self.t("Connect to SMB Server")).clicked() {
+                    self.dialog = Some(ActiveDialog::NetworkShare { address: "smb://".to_string() });
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Synchronize Dirs...")).clicked() {
+                    self.action_open_sync_dirs();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (⌘D)", self.t("Directory Hotlist (Bookmarks)...")))
+                    .clicked()
+                {
+                    let dir = self.active_pane().tab().current_dir.clone();
+                    let title = dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".to_string());
+                    self.dialog = Some(ActiveDialog::Hotlist {
+                        new_title: title,
+                        new_path: dir.to_string_lossy().into_owned(),
+                    });
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Add Current Dir to Hotlist")).clicked() {
+                    let dir = self.active_pane().tab().current_dir.clone();
+                    let title = dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".to_string());
+                    self.config.hotlist.push(BookmarkEntry { title, path: dir });
+                    self.config_dirty = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (⌘U)", self.t("Swap Panels (Left <-> Right)")))
+                    .clicked()
+                {
+                    self.action_swap_panes();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Target = Source")).clicked() {
+                    self.action_target_equals_source();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Calculate Dir Size")).clicked() {
+                    self.active_pane_mut().tab_mut().calc_current_dir_size();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(self.t("Open Terminal Here")).clicked() {
+                    macos_bridge::open_terminal_at(&self.active_pane().tab().current_dir);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(self.t("User Commands...")).clicked() {
+                    self.action_open_user_commands();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("History...")).clicked() {
+                    self.action_open_history();
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button(self.t("Show"), |ui| {
+                let is_thumbs = self.active_pane().tab().view_mode == PaneViewMode::Thumbnails;
+                let is_branch = self.active_pane().tab().branch_view;
+                let lbl_thumbs = format!("{}  (⇧⌘F1)", self.t("Thumbnails View"));
+                let lbl_list = format!("{}  (⇧⌘F2)", self.t("Detailed List View"));
+                let lbl_branch = format!("{}  (⇧⌘B)", self.t("Branch View (All Files)"));
+                if ui.selectable_label(is_thumbs, lbl_thumbs).clicked() {
+                    self.action_set_view_mode(PaneViewMode::Thumbnails);
+                    ui.close_menu();
+                }
+                let mode = self.active_pane().tab().view_mode;
+                if ui.selectable_label(mode == PaneViewMode::Brief, format!("{}  (⇧⌘F3)", self.t("Brief List View"))).clicked() {
+                    self.action_set_view_mode(PaneViewMode::Brief);
+                    ui.close_menu();
+                }
+                if ui.selectable_label(mode == PaneViewMode::List, lbl_list).clicked() {
+                    self.action_set_view_mode(PaneViewMode::List);
+                    ui.close_menu();
+                }
+                if ui.selectable_label(is_branch, lbl_branch).clicked() {
+                    self.action_toggle_branch();
+                    ui.close_menu();
+                }
+                let label = self.t("Branch view for selected folders");
+                if ui.button(label).clicked() {
+                    if !self.active_pane_mut().tab_mut().show_partial_branch(sh, df) {
+                        self.status_message = self.t("Select one or more local folders.").to_string();
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (⌘S)", self.t("Quick Filter"))).clicked() {
+                    self.focus_filter = Some(self.active_side);
+                    ui.close_menu();
+                }
+                if ui
+                    .selectable_label(self.show_op_log, self.t("Operation Log"))
+                    .clicked()
+                {
+                    self.show_op_log = !self.show_op_log;
+                    ui.close_menu();
+                }
+                if ui
+                    .selectable_label(self.config.show_tree, format!("{}  (⌘⇧T)", self.t("Directory Tree")))
+                    .clicked()
+                {
+                    self.config.show_tree = !self.config.show_tree;
+                    self.config_dirty = true;
+                    ui.close_menu();
+                }
+                let transfer_label = if self.transfers.is_busy() {
+                    format!("{}  (⌘⇧J)", t("Background transfers in progress"))
+                } else {
+                    format!("{}  (⌘⇧J)", self.t("Background Transfers"))
+                };
+                if ui
+                    .selectable_label(self.show_transfers, transfer_label)
+                    .clicked()
+                {
+                    self.show_transfers = !self.show_transfers;
+                    ui.close_menu();
+                }
+                ui.separator();
+                let lbl_qv = format!("{}  (⌘Q)", self.t("Quick View Panel"));
+                let lbl_hid = format!("{}  (⌘.)", self.t("Show Hidden Files"));
+                let lbl_df = self.t("Folders First").to_string();
+                if ui.checkbox(&mut self.quick_view, lbl_qv).clicked() {
+                    ui.close_menu();
+                }
+                if ui.checkbox(&mut self.config.show_hidden, lbl_hid).clicked() {
+                    self.refresh_both();
+                    self.config_dirty = true;
+                    ui.close_menu();
+                }
+                if ui.checkbox(&mut self.config.dirs_first, lbl_df).clicked() {
+                    self.refresh_both();
+                    self.config_dirty = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(format!("{}  (⌘R)", self.t("Refresh"))).clicked() {
+                    self.refresh_both();
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⌘T)", self.t("New Tab"))).clicked() {
+                    let dir = self.active_pane().tab().current_dir.clone();
+                    self.active_pane_mut().new_tab(&dir, sh, df);
+                    self.config_dirty = true;
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  (⌘W)", self.t("Close Tab"))).clicked() {
+                    self.active_pane_mut().close_active_tab();
+                    self.config_dirty = true;
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Toggle Lock Tab")).clicked() {
+                    let tab = self.active_pane_mut().tab_mut();
+                    tab.locked = !tab.locked;
+                    if tab.locked {
+                        tab.locked_root = tab.current_dir.clone();
+                    }
+                    self.config_dirty = true;
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button(self.t("Configuration"), |ui| {
+                ui.menu_button(self.t("Theme"), |ui| {
+                    for &tname in THEME_NAMES {
+                        if ui.selectable_label(self.config.theme == tname, tname).clicked() {
+                            self.config.theme = tname.to_string();
+                            self.palette = palette_by_name(tname);
+                            apply_theme(ctx, &self.palette);
+                            self.config_dirty = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.menu_button(self.t("Language"), |ui| {
+                    for (code, caption) in crate::i18n::language_options(lang) {
+                        if ui.selectable_label(self.config.language == code, caption).clicked() {
+                            self.config.language = code.to_string();
+                            self.lang = Lang::resolve(code);
+                            self.reload_fonts(ctx);
+                            self.config_dirty = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button(format!("{}  (⌘,)", self.t("Preferences..."))).clicked() {
+                    self.open_preferences();
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button(self.t("Help"), |ui| {
+                if ui.button(t("About VeloCommand")).clicked() {
+                    self.dialog = Some(ActiveDialog::About);
+                    ui.close_menu();
+                }
+            });
+        });
+    }
+
+    fn render_toolbar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |key| tr(lang, key);
+        let mut pending_cmd: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+            let fg = self.palette.inactive_header_fg;
+            let accent = self.palette.accent;
+            if toolbar_icon_btn(ui, IconKind::Refresh, false, accent, fg, t("Refresh both panels (⌘R)")).clicked() {
+                self.refresh_both();
+            }
+            if toolbar_icon_btn(ui, IconKind::SwapPanes, false, accent, fg, t("Swap left and right panels (⌘U)")).clicked() {
+                self.action_swap_panes();
+            }
+            if toolbar_icon_btn(ui, IconKind::EqualPanes, false, accent, fg, t("Target = Source")).clicked() {
+                self.action_target_equals_source();
+            }
+            ui.separator();
+            if toolbar_icon_btn(ui, IconKind::FindFiles, false, accent, fg, t("Find Files (⌥F7)")).clicked() {
+                self.action_open_find_files();
+            }
+            if toolbar_icon_btn(ui, IconKind::Duplicates, false, accent, fg, t("Find Duplicate Files (⇧⌘D)")).clicked() {
+                self.action_open_duplicates();
+            }
+            if toolbar_icon_btn(ui, IconKind::MultiRename, false, accent, fg, t("Multi-Rename Tool (⌘M)")).clicked() {
+                self.action_open_multi_rename();
+            }
+            if toolbar_icon_btn(ui, IconKind::SyncDirs, false, accent, fg, t("Synchronize Directories")).clicked() {
+                self.action_open_sync_dirs();
+            }
+            if toolbar_icon_btn(ui, IconKind::CompareDiff, false, accent, fg, t("Compare By Content")).clicked() {
+                self.action_compare_by_content();
+            }
+            ui.separator();
+            if toolbar_icon_btn(ui, IconKind::Pack, false, accent, fg, t("Pack Archive (⌥F5)")).clicked() {
+                self.action_open_pack();
+            }
+            if toolbar_icon_btn(ui, IconKind::Unpack, false, accent, fg, t("Unpack Archive (⌥F9)")).clicked() {
+                self.action_open_unpack();
+            }
+            if toolbar_icon_btn(ui, IconKind::Checksum, false, accent, fg, t("Checksums: CRC32 / MD5 / SHA-256")).clicked() {
+                self.action_checksums();
+            }
+            if toolbar_icon_btn(ui, IconKind::Attributes, false, accent, fg, t("Change Attributes / Permissions")).clicked() {
+                self.action_open_attributes();
+            }
+            if toolbar_icon_btn(ui, IconKind::EncodeDecode, false, accent, fg, t("Encode / Decode UUE or Base64 (⇧⌘E)")).clicked() {
+                self.action_open_encode();
+            }
+            ui.separator();
+            let is_thumbs = self.active_pane().tab().view_mode == PaneViewMode::Thumbnails;
+            let is_branch = self.active_pane().tab().branch_view;
+            if toolbar_icon_btn(ui, IconKind::ViewThumbs, is_thumbs, accent, fg, t("Thumbnails View (⇧⌘F1)")).clicked() {
+                let target = if is_thumbs {
+                    PaneViewMode::List
+                } else {
+                    PaneViewMode::Thumbnails
+                };
+                self.action_set_view_mode(target);
+            }
+            if toolbar_icon_btn(ui, IconKind::BranchView, is_branch, accent, fg, t("Branch View: all files in subdirectories (⇧⌘B)")).clicked() {
+                self.action_toggle_branch();
+            }
+            ui.separator();
+            if toolbar_icon_btn(ui, IconKind::QuickView, self.quick_view, accent, fg, t("Quick View in Opposite Pane (⌘Q)")).clicked() {
+                self.quick_view = !self.quick_view;
+            }
+            if toolbar_icon_btn(ui, IconKind::HiddenFiles, self.config.show_hidden, accent, fg, t("Show Hidden Files (⌘.)")).clicked() {
+                self.config.show_hidden = !self.config.show_hidden;
+                self.refresh_both();
+                self.config_dirty = true;
+            }
+            if toolbar_icon_btn(ui, IconKind::Hotlist, false, accent, fg, t("Directory Hotlist (⌘D)")).clicked() {
+                let dir = self.active_pane().tab().current_dir.clone();
+                let title = dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "/".to_string());
+                self.dialog = Some(ActiveDialog::Hotlist {
+                    new_title: title,
+                    new_path: dir.to_string_lossy().into_owned(),
+                });
+            }
+            if toolbar_icon_btn(ui, IconKind::History, false, accent, fg, t("Directory History (⌥↓)")).clicked() {
+                self.action_open_history();
+            }
+            if toolbar_icon_btn(ui, IconKind::BranchView, self.config.show_tree, accent, fg, t("Directory Tree (⌘⇧T)")).clicked() {
+                self.config.show_tree = !self.config.show_tree;
+                self.config_dirty = true;
+            }
+            let queue_tip = if self.transfers.is_busy() { t("Background transfers in progress (⌘⇧J)") } else { t("Background Transfers (⌘⇧J)") };
+            if toolbar_icon_btn(ui, IconKind::SwapPanes, self.show_transfers, accent, fg, queue_tip).clicked()
+            {
+                self.show_transfers = !self.show_transfers;
+            }
+            if toolbar_icon_btn(ui, IconKind::Terminal, false, accent, fg, t("Open Terminal in Active Directory")).clicked() {
+                macos_bridge::open_terminal_at(&self.active_pane().tab().current_dir);
+            }
+
+            if toolbar_icon_btn(ui, IconKind::Drive, false, accent, fg, t("FTP / FTPS / SFTP (⌥F2)")).clicked() {
+                self.action_open_ftp();
+            }
+            if toolbar_icon_btn(ui, IconKind::Settings, false, accent, fg, self.t("Preferences...")).clicked() {
+                self.open_preferences();
+            }
+
+            let commands = self.config.user_commands.clone();
+            ui.menu_button("⋯", |ui| {
+                if commands.is_empty() {
+                    ui.label(RichText::new(t("No user commands defined")).small());
+                    if ui.button(t("Define User Commands...")).clicked() {
+                        self.action_open_user_commands();
+                        ui.close_menu();
+                    }
+                } else {
+                    for cmd in &commands {
+                        if ui.button(&cmd.title).on_hover_text(&cmd.command).clicked() {
+                            pending_cmd = Some(cmd.command.clone());
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t("Edit User Commands...")).clicked() {
+                        self.action_open_user_commands();
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        if let Some(cmd) = pending_cmd {
+            self.run_user_command(&cmd);
+        }
+    }
+
+    fn render_drive_bar(&mut self, ui: &mut egui::Ui) {
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        let current_active_dir = self.active_pane().tab().current_dir.clone();
+        let disk = self.active_pane().tab().disk_space.clone();
+        let drive_bar_rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(drive_bar_rect, 0.0, self.palette.panel_bg);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let vols = self.volumes.clone();
+            for v in vols {
+                let is_cur = current_active_dir == v.path;
+                if ui
+                    .selectable_label(is_cur, RichText::new(&v.label).small())
+                    .on_hover_text(v.path.to_string_lossy())
+                    .clicked()
+                {
+                    self.active_pane_mut().tab_mut().navigate_to(v.path, sh, df);
+                    self.config_dirty = true;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(ds) = disk {
+                    ui.label(
+                        RichText::new(crate::i18n::message(self.lang, "Free space: {0} / {1}", &[&(format_size(ds.free_bytes)).to_string(), &(format_size(ds.total_bytes)).to_string()]))
+                        .small()
+                        .color(self.palette.muted_fg),
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_pane(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, side: PaneSide) {
+        let lang = self.lang;
+        let t = |key| tr(lang, key);
+        let pane_click_rect = ui.available_rect_before_wrap();
+        let pane_response = ui.interact(
+            pane_click_rect,
+            egui::Id::new(("pane_focus_area", side == PaneSide::Left)),
+            egui::Sense::click(),
+        );
+        if pane_response.clicked() {
+            self.active_side = side;
+        }
+        let is_active = self.active_side == side;
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        let font_size = self.config.font_size;
+        let pal = self.palette.clone();
+
+        // Check if this pane should render Quick View instead of files
+        if self.quick_view && !is_active {
+            if let Some(cur) = self.active_pane().tab().current_entry().cloned() {
+                if !cur.is_parent {
+                    if let Some(arc) = self.active_pane().tab().archive_ctx.clone() {
+                        if !cur.is_dir {
+                            self.quick_viewer.load_archive_entry(
+                                ctx,
+                                &arc.archive_path,
+                                &cur.path.to_string_lossy(),
+                            );
+                        }
+                    } else {
+                        self.quick_viewer.load_path(ctx, &cur.path);
+                    }
+                }
+            }
+            egui::Frame::none()
+                .fill(pal.panel_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t("Quick View"))
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if let Some(ref p) = self.quick_viewer.path {
+                            ui.label(
+                                RichText::new(p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+                                    .color(pal.muted_fg),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("X").clicked() {
+                                self.quick_view = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    self.quick_viewer.render_body(ui, font_size, lang);
+                });
+            return;
+        }
+
+        let border_col = if is_active { pal.accent } else { pal.border };
+
+        // Deferred actions from inside pane closure
+        let mut trigger_view = false;
+        let mut trigger_edit = false;
+        let mut trigger_copy = false;
+        let mut trigger_move = false;
+        let mut trigger_rename = false;
+        let mut trigger_delete = false;
+        let mut trigger_pack = false;
+        let mut trigger_unpack = false;
+        let mut trigger_checksum = false;
+        let mut open_hotlist = false;
+        let mut open_history = false;
+        let mut view_mode_target: Option<PaneViewMode> = None;
+        let mut toggle_branch_flag = false;
+
+        egui::Frame::none()
+            .fill(pal.panel_bg)
+            .stroke(Stroke::new(if is_active { 1.5_f32 } else { 1.0_f32 }, border_col))
+            .inner_margin(4.0)
+            .show(ui, |ui| {
+                // 1. Tab Bar
+                let mut switch_tab: Option<usize> = None;
+                let mut close_tab_idx: Option<usize> = None;
+                let mut add_tab = false;
+                let mut activate_this_side = false;
+                let mut mark_dirty = false;
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let pane = self.pane_mut(side);
+                    let tab_count = pane.tabs.len();
+                    for (idx, t) in pane.tabs.iter().enumerate() {
+                        let sel = idx == pane.active_tab;
+                        let lbl = t.title(lang);
+                        let resp = ui.selectable_label(sel, RichText::new(lbl).small());
+                        if resp.clicked() {
+                            switch_tab = Some(idx);
+                            activate_this_side = true;
+                        }
+                        if tab_count > 1 && !t.locked && sel {
+                            if ui.small_button("×").clicked() {
+                                close_tab_idx = Some(idx);
+                            }
+                        }
+                    }
+                    if ui.small_button("+").on_hover_text(t("New Tab (⌘T)")).clicked() {
+                        add_tab = true;
+                        activate_this_side = true;
+                    }
+                });
+
+                {
+                    let pane = self.pane_mut(side);
+                    if let Some(i) = switch_tab {
+                        pane.active_tab = i;
+                        mark_dirty = true;
+                    }
+                    if let Some(i) = close_tab_idx {
+                        if pane.tabs.len() > 1 && !pane.tabs[i].locked {
+                            pane.tabs.remove(i);
+                            if pane.active_tab >= pane.tabs.len() {
+                                pane.active_tab = pane.tabs.len() - 1;
+                            }
+                            mark_dirty = true;
+                        }
+                    }
+                    if add_tab {
+                        let dir = pane.tab().current_dir.clone();
+                        pane.new_tab(&dir, sh, df);
+                        mark_dirty = true;
+                    }
+                }
+
+                // 2. Active Path Header Bar
+                let hdr_bg = if is_active {
+                    pal.active_header_bg
+                } else {
+                    pal.inactive_header_bg
+                };
+                let hdr_fg = if is_active {
+                    pal.active_header_fg
+                } else {
+                    pal.inactive_header_fg
+                };
+
+                egui::Frame::none()
+                    .fill(hdr_bg)
+                    .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                    .rounding(7.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let tab = self.pane_mut(side).tab_mut();
+                            if mini_icon_btn(ui, IconKind::Back, hdr_fg, pal.accent, t("Back (⌘[)")).clicked() {
+                                tab.go_back(sh, df);
+                                activate_this_side = true;
+                            }
+                            if mini_icon_btn(ui, IconKind::Forward, hdr_fg, pal.accent, t("Forward (⌘])")).clicked() {
+                                tab.go_forward(sh, df);
+                                activate_this_side = true;
+                            }
+                            if mini_icon_btn(ui, IconKind::ParentUp, hdr_fg, pal.accent, t("Parent (Backspace)")).clicked() {
+                                tab.go_parent(sh, df);
+                                activate_this_side = true;
+                                mark_dirty = true;
+                            }
+                            if mini_icon_btn(ui, IconKind::Root, hdr_fg, pal.accent, t("Root")).clicked() {
+                                tab.navigate_to(PathBuf::from("/"), sh, df);
+                                activate_this_side = true;
+                                mark_dirty = true;
+                            }
+                            if mini_icon_btn(ui, IconKind::Home, hdr_fg, pal.accent, t("Home")).clicked() {
+                                if let Some(h) = dirs::home_dir() {
+                                    tab.navigate_to(h, sh, df);
+                                    activate_this_side = true;
+                                    mark_dirty = true;
+                                }
+                            }
+                            if mini_icon_btn(ui, IconKind::Hotlist, hdr_fg, pal.accent, t("Hotlist (⌘D)")).clicked() {
+                                activate_this_side = true;
+                                open_hotlist = true;
+                            }
+                            if mini_icon_btn(ui, IconKind::History, hdr_fg, pal.accent, t("History (⌥↓)")).clicked() {
+                                activate_this_side = true;
+                                open_history = true;
+                            }
+                            ui.separator();
+                            let is_thumbs = tab.view_mode == PaneViewMode::Thumbnails;
+                            if ui
+                                .selectable_label(is_thumbs, "▦")
+                                .on_hover_text(t("Thumbnails View (⇧⌘F1)"))
+                                .clicked()
+                            {
+                                view_mode_target = Some(PaneViewMode::Thumbnails);
+                                activate_this_side = true;
+                            }
+                            if ui
+                                .selectable_label(tab.view_mode == PaneViewMode::List, "☰")
+                                .on_hover_text(t("Detailed List View (⇧⌘F2)"))
+                                .clicked()
+                            {
+                                view_mode_target = Some(PaneViewMode::List);
+                                activate_this_side = true;
+                            }
+                            if ui
+                                .selectable_label(tab.branch_view, "⑂")
+                                .on_hover_text(t("Branch View (⇧⌘B)"))
+                                .clicked()
+                            {
+                                toggle_branch_flag = true;
+                                activate_this_side = true;
+                            }
+
+                            if tab.path_edit_mode {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut tab.path_edit_buf)
+                                        .desired_width(ui.available_width() - 36.0),
+                                );
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    let p = PathBuf::from(tab.path_edit_buf.trim());
+                                    if p.is_dir() {
+                                        tab.navigate_to(p, sh, df);
+                                        mark_dirty = true;
+                                    }
+                                    tab.path_edit_mode = false;
+                                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    tab.path_edit_mode = false;
+                                }
+                            } else {
+                                let path_str = tab.display_path(lang);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&path_str)
+                                            .strong()
+                                            .color(hdr_fg)
+                                            .size(font_size - 0.5),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                );
+                                if resp.clicked() {
+                                    activate_this_side = true;
+                                }
+                                if resp.double_clicked() {
+                                    tab.path_edit_buf =
+                                        tab.current_dir.to_string_lossy().into_owned();
+                                    tab.path_edit_mode = true;
+                                }
+                            }
+                        });
+                    });
+
+                if let Some(mode) = view_mode_target {
+                    self.pane_mut(side).tab_mut().set_view_mode(mode);
+                    mark_dirty = true;
+                }
+                if toggle_branch_flag {
+                    let tab = self.pane_mut(side).tab_mut();
+                    tab.toggle_branch_view(sh, df);
+                    mark_dirty = true;
+                }
+
+                // 3. Quick Filter & Column Headers
+                let filter_hint = self.t("Filter...");
+                let col_name = self.t("Name");
+                let col_ext = self.t("Ext");
+                let col_size = self.t("Size");
+                let col_date = self.t("Date");
+                let col_attr = self.t("Attr");
+
+                let brief = self.pane_mut(side).tab().view_mode == PaneViewMode::Brief;
+                let show_ext = !brief && self.config.column_ext;
+                let show_size = !brief && self.config.column_size;
+                let show_date = !brief && self.config.column_date;
+                let show_attr = !brief && self.config.column_attr;
+                let mut sort_clicked: Option<SortField> = None;
+                ui.horizontal(|ui| {
+                    let (cur_field, cur_order) = {
+                        let tab = self.pane_mut(side).tab();
+                        (tab.sort_field, tab.sort_order)
+                    };
+                    let w = ui.available_width();
+                    let ext_w = self.config.column_ext_width;
+                    let size_w = self.config.column_size_width;
+                    let date_w = self.config.column_date_width;
+                    let attr_w = self.config.column_attr_width;
+                    let ext_w = if show_ext { ext_w } else { 0.0 };
+                    let size_w = if show_size { size_w } else { 0.0 };
+                    let date_w = if show_date { date_w } else { 0.0 };
+                    let attr_w = if show_attr { attr_w } else { 0.0 };
+                    let auto_name_w = (w - ext_w - size_w - date_w - attr_w - 30.0).max(110.0);
+                    let name_w = if !brief && self.config.column_name_width > 0.0 {
+                        self.config.column_name_width.clamp(110.0, (w - ext_w - size_w - date_w - attr_w - 15.0).max(110.0))
+                    } else { auto_name_w };
+
+                    let arrow = |f: SortField| -> &'static str {
+                        if cur_field == f {
+                            match cur_order {
+                                SortOrder::Ascending => " ▲",
+                                SortOrder::Descending => " ▼",
+                            }
+                        } else {
+                            ""
+                        }
+                    };
+
+                    let mut header = |label: &str, field: SortField, width: f32, resize_to: Option<(&mut f32, f32, f32)>| {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2((width - 10.0).max(30.0), 20.0),
+                            egui::Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, 2.0, pal.inactive_header_bg);
+                        }
+                        let text_color = if response.hovered() { pal.active_header_fg } else { pal.muted_fg };
+                        ui.painter().with_clip_rect(rect.shrink2(egui::vec2(3.0, 0.0))).text(
+                            egui::pos2(rect.left() + 4.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(font_size - 1.0),
+                            text_color,
+                        );
+                        if !arrow(field).is_empty() {
+                            ui.painter().text(
+                                egui::pos2(rect.right() - 6.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                arrow(field).trim(),
+                                egui::FontId::proportional(font_size - 2.0),
+                                pal.accent,
+                            );
+                        }
+                        let clicked = response.clicked();
+                        if let Some((target_width, min, max)) = resize_to {
+                            let (handle, drag) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::drag());
+                            ui.painter().rect_filled(handle.shrink2(egui::vec2(3.0, 3.0)), 2.0, if drag.hovered() || drag.dragged() { pal.accent } else { pal.border });
+                            let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(t("Drag to resize this column"));
+                            if drag.dragged() {
+                                let start_width = if *target_width <= 0.0 { width } else { *target_width };
+                                *target_width = (start_width + drag.drag_delta().x).clamp(min, max);
+                                self.config_dirty = true;
+                            }
+                        }
+                        clicked
+                    };
+
+                    if header(&col_name, SortField::Name, name_w, Some((&mut self.config.column_name_width, 110.0, 1200.0))) {
+                        sort_clicked = Some(SortField::Name);
+                    }
+                    if show_ext && header(&col_ext, SortField::Extension, ext_w, Some((&mut self.config.column_ext_width, 40.0, 180.0))) {
+                        sort_clicked = Some(SortField::Extension);
+                    }
+                    if show_size && header(&col_size, SortField::Size, size_w, Some((&mut self.config.column_size_width, 40.0, 180.0))) {
+                        sort_clicked = Some(SortField::Size);
+                    }
+                    if show_date && header(&col_date, SortField::Modified, date_w, Some((&mut self.config.column_date_width, 40.0, 180.0))) {
+                        sort_clicked = Some(SortField::Modified);
+                    }
+                    if show_attr {
+                        ui.add_sized([attr_w, 20.0], egui::Label::new(RichText::new(col_attr).small().color(pal.muted_fg)));
+                        let (handle, drag) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::drag());
+                        ui.painter().rect_filled(handle.shrink2(egui::vec2(3.0, 3.0)), 2.0, if drag.hovered() || drag.dragged() { pal.accent } else { pal.border });
+                        let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(t("Drag to resize this column"));
+                        if drag.dragged() {
+                            self.config.column_attr_width = (self.config.column_attr_width + drag.drag_delta().x).clamp(40.0, 240.0);
+                            self.config_dirty = true;
+                        }
+                    }
+                });
+
+                if let Some(sf) = sort_clicked {
+                    self.pane_mut(side).tab_mut().set_sort(sf, df);
+                    activate_this_side = true;
+                }
+                if activate_this_side {
+                    self.active_side = side;
+                }
+                if mark_dirty {
+                    self.config_dirty = true;
+                }
+                ui.separator();
+
+                // 4. Listing status
+                if self.pane_mut(side).tab().listing_pending() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak(self.t("Loading folder…"));
+                    });
+                }
+                if let Some(err) = self.pane_mut(side).tab().last_error.clone() {
+                    ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                }
+
+                // 5. Virtualized File List
+                let thumbs_mode =
+                    self.pane_mut(side).tab().view_mode == PaneViewMode::Thumbnails;
+                if thumbs_mode {
+                    self.render_thumbnail_grid(ctx, ui, side);
+                } else {
+                let row_h = if brief { font_size + 4.0 } else { (font_size + 7.0).max(20.0) };
+                let footer_reserve = 50.0;
+                let list_h = (ui.available_height() - footer_reserve).max(100.0);
+
+                let vis = self.pane_mut(side).tab().visible_indices();
+                let total_rows = vis.len();
+                let tab = self.pane_mut(side).tab_mut();
+                let scroll_flag = std::mem::take(&mut tab.scroll_to_cursor);
+                let cursor = tab.cursor;
+
+                let mut clicked_row = None;
+                let mut ctx_menu_row: Option<usize> = None;
+
+                let salt = ("pane_scroll", side == PaneSide::Left, brief);
+                let scroll = egui::ScrollArea::vertical().id_salt(salt)
+                    .max_height(list_h).auto_shrink([false, false]);
+                scroll_to_visible_row(ui, scroll, salt, scroll_flag.then_some(cursor), row_h, list_h)
+                    .show_rows(ui, row_h, total_rows, |ui, row_range| {
+                        let w = ui.available_width();
+                        let ext_w = if show_ext { self.config.column_ext_width } else { 0.0 };
+                        let size_w = if show_size { self.config.column_size_width } else { 0.0 };
+                        let date_w = if show_date { self.config.column_date_width } else { 0.0 };
+                        let attr_w = if show_attr { self.config.column_attr_width } else { 0.0 };
+                        let auto_name_w = (w - ext_w - size_w - date_w - attr_w - 28.0).max(110.0);
+                        let name_w = if !brief && self.config.column_name_width > 0.0 {
+                            self.config.column_name_width.clamp(110.0, (w - ext_w - size_w - date_w - attr_w - 15.0).max(110.0))
+                        } else { auto_name_w };
+
+                        for vis_pos in row_range {
+                            let entry_idx = vis[vis_pos];
+                            let (entry, is_cursor, is_selected) = {
+                                let tab = self.pane_mut(side).tab();
+                                let e = &tab.entries[entry_idx];
+                                (e.clone(), vis_pos == tab.cursor, tab.selected.contains(&e.name))
+                            };
+
+                            let bg = if is_cursor {
+                                if is_active {
+                                    pal.cursor_active_bg
+                                } else {
+                                    pal.cursor_inactive_bg
+                                }
+                            } else if vis_pos % 2 == 1 {
+                                pal.alt_row_bg
+                            } else {
+                                pal.panel_bg
+                            };
+
+                            let fg = if is_selected {
+                                pal.selected_fg
+                            } else if entry.is_parent || entry.is_dir {
+                                pal.dir_fg
+                            } else if entry.is_symlink {
+                                pal.symlink_fg
+                            } else if entry.is_archive {
+                                pal.archive_fg
+                            } else if entry.is_hidden {
+                                pal.hidden_fg
+                            } else {
+                                pal.file_fg
+                            };
+
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(w, row_h),
+                                Sense::click(),
+                            );
+                            ui.painter().rect_filled(rect, 0.0, bg);
+
+                            let display_name = if entry.is_dir && !entry.is_parent {
+                                format!("[{}]", entry.name)
+                            } else if !show_ext {
+                                entry.name.clone()
+                            } else {
+                                entry.stem.clone()
+                            };
+
+                            let row_ui_rect = rect.shrink2(egui::vec2(4.0, 0.0));
+                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_ui_rect), |ui| {
+                                // Anchor the row's columns at the pane's left edge so the
+                                // displayed filename starts at the same position in every row.
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let name_rect = ui.allocate_space(egui::vec2(name_w, row_h)).1;
+                                    let painter = ui.painter().with_clip_rect(name_rect);
+                                    let mut name_x = name_rect.left();
+                                    if self.config.show_file_icons {
+                                        let icon = file_icon_kind(entry.is_parent, entry.is_dir, entry.is_symlink, entry.is_archive, &entry.extension);
+                                        let icon_size = (row_h - 5.0).min(17.0);
+                                        let rect = egui::Rect::from_center_size(
+                                            egui::pos2(name_x + icon_size / 2.0, name_rect.center().y),
+                                            egui::Vec2::splat(icon_size),
+                                        );
+                                        paint_icon(&painter, rect, icon, fg, pal.accent);
+                                        name_x += icon_size + 5.0;
+                                    }
+                                    painter.text(
+                                        egui::pos2(name_x, name_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        display_name,
+                                        egui::FontId::proportional(font_size),
+                                        fg,
+                                    );
+                                    if show_ext { ui.add_sized(
+                                        [ext_w, row_h],
+                                        egui::Label::new(
+                                            RichText::new(&entry.extension)
+                                                .color(fg)
+                                                .monospace()
+                                                .size(font_size - 0.5),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    ); }
+                                    if show_size { ui.add_sized(
+                                        [size_w, row_h],
+                                        egui::Label::new(
+                                            RichText::new(entry.display_size())
+                                                .color(fg)
+                                                .monospace()
+                                                .size(font_size - 0.5),
+                                        )
+                                        .selectable(false),
+                                    ); }
+                                    if show_date { ui.add_sized(
+                                        [date_w, row_h],
+                                        egui::Label::new(
+                                            RichText::new(entry.display_modified())
+                                                .color(pal.muted_fg)
+                                                .monospace()
+                                                .size(font_size - 1.0),
+                                        )
+                                        .selectable(false),
+                                    ); }
+                                    if show_attr { ui.add_sized(
+                                        [attr_w, row_h],
+                                        egui::Label::new(
+                                            RichText::new(&entry.permissions_str)
+                                                .color(pal.muted_fg)
+                                                .monospace()
+                                                .size(font_size - 1.5),
+                                        )
+                                        .selectable(false),
+                                    ); }
+                                });
+                            });
+
+                            if resp.clicked() {
+                                clicked_row = Some((vis_pos, ui.input(|i| i.modifiers), false));
+                            }
+                            if resp.double_clicked() {
+                                clicked_row = Some((vis_pos, egui::Modifiers::NONE, true));
+                            }
+                            resp.context_menu(|ui| {
+                                ctx_menu_row = Some(vis_pos);
+                                if ui.button(t("View (F3)")).clicked() {
+                                    trigger_view = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button(t("Edit (F4)")).clicked() {
+                                    trigger_edit = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(t("Copy (F5)")).clicked() {
+                                    trigger_copy = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button(t("Move (F6)")).clicked() {
+                                    trigger_move = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button(t("Rename (⇧F6)")).clicked() {
+                                    trigger_rename = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button(t("Delete (F8)")).clicked() {
+                                    trigger_delete = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(t("Pack Archive (⌥F5)")).clicked() {
+                                    trigger_pack = true;
+                                    ui.close_menu();
+                                }
+                                if entry.is_archive && ui.button(t("Unpack Archive (⌥F9)")).clicked() {
+                                    trigger_unpack = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button(t("Calculate Checksums")).clicked() {
+                                    trigger_checksum = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(t("Reveal in Finder")).clicked() {
+                                    macos_bridge::reveal_in_finder(&entry.path);
+                                    ui.close_menu();
+                                }
+                                if ui.button(t("Copy Full Path")).clicked() {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(entry.path.to_string_lossy().into_owned());
+                                    }
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                    });
+
+                if let Some(pos) = ctx_menu_row {
+                    self.active_side = side;
+                    self.pane_mut(side).tab_mut().cursor = pos;
+                }
+
+                if let Some((pos, modifiers, dbl)) = clicked_row {
+                    self.active_side = side;
+                    let tab = self.pane_mut(side).tab_mut();
+                    let previous = tab.cursor;
+                    tab.cursor = pos;
+                    if modifiers.shift {
+                        tab.select_range(previous, pos);
+                    } else if modifiers.command {
+                        tab.toggle_select_current(false);
+                    } else if dbl {
+                        if let Some(file_path) = tab.activate_current(sh, df) {
+                            macos_bridge::open_with_default_app(&file_path);
+                        }
+                        self.config_dirty = true;
+                    }
+                }
+
+                }
+
+                // 6. Pane Footer (Quick Filter + Stats)
+                let want_filter_focus = self.focus_filter == Some(side);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let tab = self.pane_mut(side).tab_mut();
+                    let (dirs, files, total_bytes, sel_cnt, sel_bytes) = tab.stats();
+                    let filter_resp = ui.add(
+                        egui::TextEdit::singleline(&mut tab.filter_text)
+                            .desired_width(110.0)
+                            .hint_text(filter_hint),
+                    );
+                    if want_filter_focus {
+                        filter_resp.request_focus();
+                    }
+                    let clear = !tab.filter_text.is_empty() && ui.small_button("×").clicked();
+                    if clear {
+                        tab.filter_text.clear();
+                    }
+                    if clear || filter_resp.changed() {
+                        tab.update_filter_cursor();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let info = if sel_cnt > 0 {
+                            crate::i18n::message(lang, "Selected: {0} ({1}) · {2} folders, {3} files ({4})", &[&(sel_cnt).to_string(), &(format_size(sel_bytes)).to_string(), &(dirs).to_string(), &(files).to_string(), &(format_size(total_bytes)).to_string()])
+                        } else {
+                            crate::i18n::message(lang, "{0} folders, {1} files ({2})", &[&(dirs).to_string(), &(files).to_string(), &(format_size(total_bytes)).to_string()])
+                        };
+                        ui.label(RichText::new(info).small().color(pal.muted_fg));
+                    });
+                });
+                if want_filter_focus {
+                    self.focus_filter = None;
+                }
+            });
+
+        if trigger_view {
+            self.action_view_lister(ctx);
+        }
+        if trigger_edit {
+            self.action_edit_external();
+        }
+        if trigger_copy {
+            self.action_open_copy_move(false);
+        }
+        if trigger_move {
+            self.action_open_copy_move(true);
+        }
+        if trigger_rename {
+            self.action_open_rename();
+        }
+        if trigger_delete {
+            self.action_open_delete(false);
+        }
+        if trigger_pack {
+            self.action_open_pack();
+        }
+        if trigger_unpack {
+            self.action_open_unpack();
+        }
+        if trigger_checksum {
+            self.action_checksums();
+        }
+        if open_hotlist {
+            let dir = self.active_pane().tab().current_dir.clone();
+            let title = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/".to_string());
+            self.dialog = Some(ActiveDialog::Hotlist {
+                new_title: title,
+                new_path: dir.to_string_lossy().into_owned(),
+            });
+        }
+        if open_history {
+            self.action_open_history();
+        }
+    }
+
+    fn render_tree_panel(&mut self, ctx: &egui::Context, side: PaneSide, right_edge: bool) {
+        let lang = self.lang;
+        let t = |key| tr(lang, key);
+        let panel = if right_edge {
+            egui::SidePanel::right("dir_tree_right")
+        } else {
+            egui::SidePanel::left("dir_tree_left")
+        };
+        panel.resizable(true)
+            .default_width(if self.config.separate_trees { 170.0 } else { 226.0 })
+            .width_range(130.0..=350.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let name = match (self.config.separate_trees, side) {
+                        (true, PaneSide::Left) => "Left Directory Tree",
+                        (true, PaneSide::Right) => "Right Directory Tree",
+                        (false, _) => "Directory Tree",
+                    };
+                    ui.label(RichText::new(self.t(name)).strong().small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text(t("Hide tree")).clicked() {
+                            self.config.show_tree = false;
+                            self.config_dirty = true;
+                        }
+                        if ui.small_button("⟳").on_hover_text(t("Refresh tree")).clicked() {
+                            self.tree_cache.clear();
+                        }
+                    });
+                });
+                ui.separator();
+                let mut roots = vec![PathBuf::from("/")];
+                if let Some(home) = dirs::home_dir() {
+                    if home != PathBuf::from("/") {
+                        roots.insert(0, home);
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for root in roots {
+                            let label = root.to_string_lossy().into_owned();
+                            self.render_tree_dir(ui, side, &root, &label, 0);
+                        }
+                    });
+            });
+    }
+
+    fn tree_children(&mut self, path: &Path) -> Vec<PathBuf> {
+        if let Some(children) = self.tree_cache.get(path) {
+            return children.clone();
+        }
+        let mut children = Vec::new();
+        if let Ok(read_dir) = fs::read_dir(path) {
+            for entry in read_dir.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    children.push(entry.path());
+                }
+            }
+        }
+        children.sort_by(|a, b| {
+            a.file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .cmp(&b.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+        });
+        self.tree_cache.insert(path.to_path_buf(), children.clone());
+        children
+    }
+
+    fn render_tree_dir(
+        &mut self,
+        ui: &mut egui::Ui,
+        side: PaneSide,
+        path: &Path,
+        label: &str,
+        depth: usize,
+    ) {
+        let key = (side, path.to_path_buf());
+        let expanded = self.tree_expanded.contains(&key);
+        let is_current = self.pane_mut(side).tab().current_dir == path;
+        let pal = self.palette.clone();
+        let font_size = (self.config.font_size - 1.0).max(9.0);
+        let mut toggle = false;
+        let mut navigate = false;
+
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 11.0);
+            let arrow = if expanded { "▾" } else { "▸" };
+            if ui
+                .add(egui::Button::new(arrow).frame(false).small())
+                .on_hover_text(self.t("Expand / collapse"))
+                .clicked()
+            {
+                toggle = true;
+            }
+            let mut text = RichText::new(label).size(font_size);
+            text = if is_current {
+                text.strong().color(pal.accent)
+            } else {
+                text.color(pal.file_fg)
+            };
+            let resp = ui
+                .add(
+                    egui::Label::new(text)
+                        .truncate()
+                        .sense(Sense::click()),
+                )
+                .on_hover_text(path.to_string_lossy());
+            if resp.clicked() {
+                navigate = true;
+            }
+        });
+
+        if toggle {
+            if expanded {
+                self.tree_expanded.remove(&key);
+            } else {
+                self.tree_expanded.insert(key.clone());
+            }
+        }
+        if navigate {
+            let sh = self.config.show_hidden;
+            let df = self.config.dirs_first;
+            self.active_side = side;
+            self.pane_mut(side).tab_mut().navigate_to(path.to_path_buf(), sh, df);
+            self.tree_expanded.insert(key.clone());
+            self.config_dirty = true;
+        }
+
+        if self.tree_expanded.contains(&key) {
+            let show_hidden = self.config.show_hidden;
+            let children = self.tree_children(path);
+            for child in children {
+                let name = child
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| child.to_string_lossy().into_owned());
+                if !show_hidden && name.starts_with('.') {
+                    continue;
+                }
+                self.render_tree_dir(ui, side, &child, &name, depth + 1);
+            }
+        }
+    }
+
+    fn render_transfer_window(&mut self, ctx: &egui::Context) {
+        let lang = self.lang;
+        let t = |key| tr(lang, key);
+        if !self.show_transfers {
+            return;
+        }
+        let pal = self.palette.clone();
+        let mut open = true;
+        let mut clear_finished = false;
+        let busy = self.transfers.is_busy();
+
+        egui::Window::new(t("Background Transfers"))
+            .open(&mut open)
+            .default_size([760.0, 340.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.spinner();
+                        ui.label(t("Transferring in background..."));
+                    } else {
+                        ui.label(
+                            RichText::new(t("No active transfers"))
+                                .small()
+                                .color(pal.muted_fg),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(t("Clear finished")).clicked() {
+                            clear_finished = true;
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.transfers.items().is_empty() {
+                        ui.label(
+                            RichText::new(t("Use \"Run in background\" in the Copy/Move dialog."))
+                                .small()
+                                .color(pal.muted_fg),
+                        );
+                    }
+                    for item in self.transfers.items() {
+                        let (state_label, color) = match item.state {
+                            crate::core::transfer::TransferState::Queued => {
+                                (t("Queued"), pal.muted_fg)
+                            }
+                            crate::core::transfer::TransferState::Running => {
+                                (t("Running"), pal.accent)
+                            }
+                            crate::core::transfer::TransferState::Completed => (
+                                t("Completed"),
+                                Color32::from_rgb(52, 211, 153),
+                            ),
+                            crate::core::transfer::TransferState::Failed => (
+                                t("Failed"),
+                                Color32::from_rgb(248, 113, 113),
+                            ),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.strong(t(item.kind.label()));
+                            ui.label(item.display_name());
+                            ui.label(
+                                RichText::new(format!("-> {}", item.dest.display()))
+                                    .small()
+                                    .color(pal.muted_fg),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.colored_label(color, state_label);
+                                },
+                            );
+                        });
+                        match item.state {
+                            crate::core::transfer::TransferState::Completed => {
+                                if let Some(sum) = &item.summary {
+                                    ui.label(
+                                        RichText::new(crate::i18n::message(lang, "{0} files, {1} folders, {2} ({3} skipped)", &[&(sum.files_processed).to_string(), &(sum.dirs_processed).to_string(), &(format_size(sum.bytes_processed)).to_string(), &(sum.skipped).to_string()]))
+                                        .small()
+                                        .color(pal.muted_fg),
+                                    );
+                                }
+                            }
+                            crate::core::transfer::TransferState::Failed => {
+                                if let Some(err) = &item.error {
+                                    ui.colored_label(
+                                        Color32::from_rgb(248, 113, 113),
+                                        format!("    {}", err),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                        ui.separator();
+                    }
+                });
+            });
+
+        if clear_finished {
+            self.transfers.clear_finished();
+        }
+        if !open {
+            self.show_transfers = false;
+        }
+    }
+
+    fn render_thumbnail_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, side: PaneSide) {
+        let pal = self.palette.clone();
+        let font_size = self.config.font_size;
+        let thumb = self.config.thumbnail_size.clamp(48.0, 256.0);
+        let cell_w = (thumb + 14.0).max(84.0);
+        let cell_h = thumb + 30.0;
+        let spacing = 8.0;
+        let height = (ui.available_height() - 52.0).max(120.0);
+
+        let tab = match side {
+            PaneSide::Left => self.left.tab_mut(),
+            PaneSide::Right => self.right.tab_mut(),
+        };
+        let visible = tab.visible_indices();
+        let cursor_vis = tab.cursor;
+        let scroll_flag = std::mem::take(&mut tab.scroll_to_cursor);
+        let mut clicked = None;
+        let mut double_clicked = None;
+        let per_row = ((ui.available_width() - 12.0 + spacing) / (cell_w + spacing)).floor().max(1.0) as usize;
+        let salt = ("thumbnail_grid", side == PaneSide::Left);
+        ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
+        let scroll = egui::ScrollArea::vertical().id_salt(salt).max_height(height)
+            .auto_shrink([false, false]);
+        scroll_to_visible_row(ui, scroll, salt, scroll_flag.then_some(cursor_vis / per_row), cell_h, height)
+            .show_rows(ui, cell_h, visible.len().div_ceil(per_row), |ui, rows| {
+                for row in rows {
+                    ui.horizontal(|ui| {
+                        let start = row * per_row;
+                        let end = (start + per_row).min(visible.len());
+                        for n in start..end {
+                            let entry = &tab.entries[visible[n]];
+                            let name = &entry.name;
+                            let is_selected = tab.selected.contains(name);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(cell_w, cell_h),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(thumb, thumb),
+                                    Sense::click(),
+                                );
+                                if resp.clicked() {
+                                    clicked = Some((n, ui.input(|i| i.modifiers)));
+                                }
+                                if resp.double_clicked() {
+                                    double_clicked = Some(n);
+                                }
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, 3.0, pal.alt_row_bg);
+                                let inner = rect.shrink(3.0);
+                                let texture = if !entry.is_dir && !entry.is_parent && supports_thumbnail(&entry.extension) {
+                                    self.thumbnails.texture(ctx, &entry.path)
+                                } else {
+                                    None
+                                };
+                                if let Some(tex) = texture {
+                                    let size = tex.size_vec2();
+                                    let scale = (inner.width() / size.x)
+                                        .min(inner.height() / size.y)
+                                        .min(1.0);
+                                    let draw = egui::Rect::from_center_size(
+                                        inner.center(),
+                                        size * scale.max(0.05),
+                                    );
+                                    painter.image(
+                                        tex.id(),
+                                        draw,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                } else if self.config.show_file_icons {
+                                    let kind = file_icon_kind(
+                                        entry.is_parent,
+                                        entry.is_dir,
+                                        entry.is_symlink,
+                                        entry.is_archive,
+                                        &entry.extension,
+                                    );
+                                    let icon_rect = egui::Rect::from_center_size(
+                                        inner.center(),
+                                        egui::vec2(thumb * 0.55, thumb * 0.55),
+                                    );
+                                    paint_icon(&painter, icon_rect, kind, pal.file_fg, pal.accent);
+                                }
+                                if is_selected || cursor_vis == n {
+                                    painter.rect_stroke(
+                                        rect.expand(1.0),
+                                        3.0,
+                                        Stroke::new(
+                                            if is_selected { 2.0 } else { 1.2_f32 },
+                                            pal.accent,
+                                        ),
+                                    );
+                                }
+                                let label = if name.chars().count() > 18 {
+                                    format!("{}…", name.chars().take(17).collect::<String>())
+                                } else {
+                                    name.clone()
+                                };
+                                let color = if is_selected { pal.accent } else { pal.file_fg };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(label)
+                                            .size((font_size - 1.5).max(9.0))
+                                            .color(color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(name);
+                            },
+                        );
+                        }
+                    });
+                }
+            });
+
+        if let Some((n, modifiers)) = clicked {
+            self.active_side = side;
+            let tab = self.pane_mut(side).tab_mut();
+            let previous = tab.cursor;
+            tab.cursor = n;
+            if modifiers.shift {
+                tab.select_range(previous, n);
+            } else if modifiers.command {
+                tab.toggle_select_current(false);
+            }
+        }
+        if let Some(n) = double_clicked {
+            self.active_side = side;
+            self.pane_mut(side).tab_mut().cursor = n;
+            let (is_dir, path, is_archive) = {
+                let tab = self.pane_mut(side).tab();
+                let Some(vis) = tab.visible_indices().get(n).copied() else {
+                    return;
+                };
+                let e = &tab.entries[vis];
+                (e.is_dir, e.path.clone(), e.is_archive)
+            };
+            if is_dir {
+                let sh = self.config.show_hidden;
+                let df = self.config.dirs_first;
+                self.pane_mut(side).tab_mut().navigate_to(path, sh, df);
+                self.config_dirty = true;
+            } else if is_archive {
+                let sh = self.config.show_hidden;
+                let df = self.config.dirs_first;
+                self.active_pane_mut().new_archive_tab(path, sh, df);
+                self.config_dirty = true;
+            } else {
+                self.lister.path = None;
+                self.lister.load_path(ctx, &path);
+                self.lister_open = true;
+            }
+        }
+    }
+
+    fn render_bottom_bars(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |key| tr(lang, key);
+        // Operation Log Drawer
+        if self.show_op_log {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Operation Log")).strong().small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t("Close")).clicked() {
+                        self.show_op_log = false;
+                    }
+                    if ui.small_button(t("Clear")).clicked() {
+                        self.op_log.clear();
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .max_height(110.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if self.op_log.is_empty() {
+                        ui.label(
+                            RichText::new(t("No operations logged yet."))
+                                .small()
+                                .color(self.palette.muted_fg),
+                        );
+                    }
+                    for line in &self.op_log {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line)
+                                    .monospace()
+                                    .small()
+                                    .size(self.config.font_size - 1.5),
+                            )
+                            .selectable(true),
+                        );
+                    }
+                });
+            ui.separator();
+        }
+
+        // Optional Command Output Drawer
+        if self.show_cmd_output {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Command Output")).strong().small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t("Close")).clicked() {
+                        self.show_cmd_output = false;
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.cmd_output)
+                                .monospace()
+                                .size(self.config.font_size - 1.0),
+                        )
+                        .selectable(true),
+                    );
+                });
+            ui.separator();
+        }
+
+        if self.config.show_command_line {
+            // Classic Total Commander Command Line Bar
+            ui.horizontal(|ui| {
+                let cwd = self.active_pane().tab().current_dir.to_string_lossy().into_owned();
+                let cwd_chars = cwd.chars().count();
+                let prompt = if cwd_chars > 38 {
+                    format!("…{}>", cwd.chars().skip(cwd_chars - 35).collect::<String>())
+                } else {
+                    format!("{}>", cwd)
+                };
+                ui.label(
+                    RichText::new(prompt)
+                        .monospace()
+                        .small()
+                        .color(self.palette.accent),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.cmd_input)
+                        .desired_width((ui.available_width() - 135.0).max(160.0))
+                        .hint_text(t("Shell command (e.g. git status, ls -la, cd /tmp)...")),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    self.run_command_line();
+                }
+                if ui.button(t("Run")).clicked() {
+                    self.run_command_line();
+                }
+                if ui.button(t("Term")).on_hover_text(t("Open macOS Terminal here")).clicked() {
+                    macos_bridge::open_terminal_at(&self.active_pane().tab().current_dir);
+                }
+            });
+
+            ui.add_space(2.0);
+        }
+
+        if self.config.show_function_keys {
+            let actions: [(&str, fn(&mut Self, &egui::Context)); 6] = [
+                ("F3 View", Self::action_view_lister),
+                ("F4 Edit", |app, _| app.action_edit_external()),
+                ("F5 Copy", |app, _| app.action_open_copy_move(false)),
+                ("F6 Move", |app, _| app.action_open_copy_move(true)),
+                ("F7 MkDir", |app, _| app.action_open_mkdir()),
+                ("F8 Delete", |app, _| app.action_open_delete(false)),
+            ];
+            ui.horizontal(|ui| {
+                let width = ((ui.available_width() - ui.spacing().item_spacing.x * 5.0) / 6.0).max(66.0);
+                for (label, action) in actions {
+                    let text = self.t(label);
+                    let (key, title) = text.split_once(' ').unwrap_or(("", text));
+                    let mut caption = egui::text::LayoutJob::default();
+                    caption.append(key, 0.0, egui::TextFormat {
+                        font_id: egui::FontId::monospace(11.0),
+                        color: self.palette.accent,
+                        ..Default::default()
+                    });
+                    caption.append(title, 8.0, egui::TextFormat {
+                        font_id: egui::FontId::proportional(13.0),
+                        color: self.palette.file_fg,
+                        ..Default::default()
+                    });
+                    if ui.add_sized([width, 32.0], egui::Button::new(caption)).clicked() {
+                        action(self, ctx);
+                    }
+                }
+            });
+        }
+
+        // Status line
+        ui.horizontal(|ui| {
+            let tab = self.active_pane().tab();
+            let selected = tab.selected.len();
+            let visible = tab.visible_indices().len();
+            let cursor = if visible == 0 { 0 } else { tab.cursor + 1 };
+            ui.label(
+                RichText::new(&self.status_message)
+                    .small()
+                    .color(self.palette.muted_fg),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(crate::i18n::message(lang, "{0} / {1} · {2} selected", &[&(cursor).to_string(), &(visible).to_string(), &(selected).to_string()]))
+                    .small()
+                    .monospace()
+                    .color(self.palette.muted_fg));
+            });
+        });
+    }
+
+    fn render_lister_window(&mut self, ctx: &egui::Context) {
+        if !self.lister_open {
+            return;
+        }
+        let title = match &self.lister.path {
+            Some(p) => format!("{} — {}", self.t("Lister (F3)"), p.display()),
+            None => self.t("Lister (F3)").to_string(),
+        };
+        let mut open = self.lister_open;
+        let font_size = self.config.font_size;
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_size([860.0, 580.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                self.lister.render_body(ui, font_size, self.lang);
+            });
+        self.lister_open = open;
+    }
+
+    fn render_dialogs(&mut self, ctx: &egui::Context) {
+        let lang = self.lang;
+        let t = |key| tr(lang, key);
+        let Some(mut dlg) = self.dialog.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut need_refresh = false;
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+
+        match &mut dlg {
+            ActiveDialog::CopyMove {
+                is_move,
+                sources,
+                dest_dir,
+                policy,
+                background,
+            } => {
+                let title = if *is_move { t("Move (F6)") } else { t("Copy (F5)") };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(crate::i18n::message(lang, if *is_move { "Move {0} items to:" } else { "Copy {0} items to:" }, &[&sources.len().to_string()]));
+                        ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
+                        ui.horizontal(|ui| {
+                            ui.label(t("If target exists:"));
+                            ui.radio_value(policy, OverwritePolicy::Overwrite, t("Overwrite"));
+                            ui.radio_value(policy, OverwritePolicy::Skip, t("Skip"));
+                            ui.radio_value(policy, OverwritePolicy::AutoRename, t("Auto-Rename"));
+                        });
+                        ui.checkbox(background, t("Run in background (queue)"));
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let go = ui.button(if *is_move { t("Move") } else { t("Copy") }).clicked()
+                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            if go {
+                                let dst = PathBuf::from(dest_dir.trim());
+                                if *background {
+                                    let kind = if *is_move {
+                                        TransferKind::Move
+                                    } else {
+                                        TransferKind::Copy
+                                    };
+                                    let id = self.transfers.enqueue(
+                                        kind,
+                                        sources.clone(),
+                                        dst.clone(),
+                                        *policy,
+                                    );
+                                    self.status_message = format!(
+                                        "Queued background #{}: {} item(s) -> {}",
+                                        id,
+                                        sources.len(),
+                                        dst.display()
+                                    );
+                                    self.log_op(self.status_message.clone());
+                                    self.show_transfers = true;
+                                    need_refresh = false;
+                                    keep_open = false;
+                                    return;
+                                }
+                                let sum = if *is_move {
+                                    operations::move_paths(sources, &dst, *policy)
+                                } else {
+                                    operations::copy_paths(sources, &dst, *policy)
+                                };
+                                self.status_message = if sum.errors.is_empty() {
+                                    format!(
+                                        "{} complete: {} files, {} dirs ({}), {} skipped",
+                                        if *is_move { t("Move") } else { t("Copy") },
+                                        sum.files_processed,
+                                        sum.dirs_processed,
+                                        format_size(sum.bytes_processed),
+                                        sum.skipped
+                                    )
+                                } else {
+                                    format!("Completed with errors: {}", sum.errors[0])
+                                };
+                                self.log_op(self.status_message.clone());
+                                need_refresh = true;
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::RenameInPlace { target, new_name } => {
+                egui::Window::new(t("Rename In-Place (⇧F6)"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(t("New name:"));
+                        ui.add(egui::TextEdit::singleline(new_name).desired_width(360.0));
+                        ui.horizontal(|ui| {
+                            let ok = ui.button(t("OK")).clicked()
+                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            if ok {
+                                match operations::rename_single(target, new_name) {
+                                    Ok(_) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Renamed to {0}", &[&(new_name).to_string()]);
+                                        self.log_op(self.status_message.clone());
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.status_message = e,
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::NewFolder { base_dir, name } => {
+                egui::Window::new(t("New Folder (F7)"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(t("Folder name (supports nested a/b/c or multiple a|b):"));
+                        ui.add(egui::TextEdit::singleline(name).desired_width(380.0));
+                        ui.horizontal(|ui| {
+                            let ok = ui.button(t("Create")).clicked()
+                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            if ok {
+                                match operations::create_directories(base_dir, name) {
+                                    Ok(v) => {
+                                        self.status_message =
+                                            format!("Created {} folder(s)", v.len());
+                                        self.log_op(self.status_message.clone());
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.status_message = e,
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::NewFile { base_dir, name } => {
+                egui::Window::new(t("New File (⇧F4)"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(t("File name:"));
+                        ui.add(egui::TextEdit::singleline(name).desired_width(360.0));
+                        ui.horizontal(|ui| {
+                            let ok = ui.button(t("Create & Edit")).clicked()
+                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            if ok {
+                                match operations::create_empty_file(base_dir, name) {
+                                    Ok(p) => {
+                                        macos_bridge::open_in_editor(&p, &self.config.external_editor);
+                                        self.status_message = crate::i18n::message(self.lang, "Created {0}", &[&(p.display()).to_string()]);
+                                        self.log_op(self.status_message.clone());
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.status_message = e,
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::DeleteConfirm { paths, permanent } => {
+                let title = if *permanent {
+                    t("Delete Permanently (⇧F8)")
+                } else {
+                    t("Move to Trash (F8)")
+                };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(crate::i18n::message(lang, if *permanent { "Permanently delete {0} selected items?" } else { "Move {0} selected items to the Trash?" }, &[&paths.len().to_string()]));
+                        for p in paths.iter().take(6) {
+                            ui.label(
+                                RichText::new(format!("  • {}", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()))
+                                    .small(),
+                            );
+                        }
+                        if paths.len() > 6 {
+                            ui.label(crate::i18n::message(lang, "… and {0} more", &[&(paths.len() - 6).to_string()]));
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Delete")).clicked() {
+                                let sum = operations::delete_paths(paths, *permanent);
+                                self.status_message = if sum.errors.is_empty() {
+                                    format!(
+                                        "Deleted {} files, {} dirs",
+                                        sum.files_processed, sum.dirs_processed
+                                    )
+                                } else {
+                                    format!("Delete error: {}", sum.errors[0])
+                                };
+                                need_refresh = true;
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::SelectPattern { select, pattern } => {
+                let title = if *select {
+                    t("Select Group (+)")
+                } else {
+                    t("Unselect Group (-)")
+                };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(t("Wildcard pattern (e.g. *.rs;*.toml):"));
+                        ui.add(egui::TextEdit::singleline(pattern).desired_width(300.0));
+                        ui.horizontal(|ui| {
+                            let ok = ui.button(t("OK")).clicked()
+                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            if ok {
+                                self.active_pane_mut()
+                                    .tab_mut()
+                                    .select_by_pattern(pattern, *select);
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::MultiRename {
+                paths,
+                config,
+                preview,
+                preview_error,
+                last_undo,
+                preset_name,
+            } => {
+                let mut presets = self.config.rename_presets.clone();
+                let mut apply_preset: Option<usize> = None;
+                let mut save_preset: Option<String> = None;
+                let mut delete_preset: Option<String> = None;
+                let mut open = true;
+                egui::Window::new(t("Multi-Rename Tool (⌘M)"))
+                    .open(&mut open)
+                    .default_size([780.0, 520.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        let mut changed = false;
+                        egui::Grid::new("mr_grid").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+                            ui.label(t("Rename mask:"));
+                            changed |= ui.add(egui::TextEdit::singleline(&mut config.name_mask).desired_width(220.0)).changed();
+                            ui.label(t("Extension:"));
+                            changed |= ui.add(egui::TextEdit::singleline(&mut config.ext_mask).desired_width(120.0)).changed();
+                            ui.end_row();
+
+                            ui.label(t("Search for:"));
+                            changed |= ui.add(egui::TextEdit::singleline(&mut config.search_for).desired_width(220.0)).changed();
+                            ui.label(t("Replace with:"));
+                            changed |= ui.add(egui::TextEdit::singleline(&mut config.replace_with).desired_width(120.0)).changed();
+                            ui.end_row();
+                        });
+
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut config.use_regex, t("Regex")).changed();
+                            changed |= ui.checkbox(&mut config.case_sensitive, t("Case sensitive")).changed();
+                            ui.separator();
+                            ui.label(t("Counter Start:"));
+                            changed |= ui.add(egui::DragValue::new(&mut config.counter_start)).changed();
+                            ui.label(t("Step:"));
+                            changed |= ui.add(egui::DragValue::new(&mut config.counter_step)).changed();
+                            ui.label(t("Digits:"));
+                            changed |= ui.add(egui::DragValue::new(&mut config.counter_digits).range(1..=8)).changed();
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(t("Case:"));
+                            changed |= ui.selectable_value(&mut config.case_mode, RenameCase::Unchanged, t("Unchanged")).changed();
+                            changed |= ui.selectable_value(&mut config.case_mode, RenameCase::Lowercase, t("lower")).changed();
+                            changed |= ui.selectable_value(&mut config.case_mode, RenameCase::Uppercase, t("UPPER")).changed();
+                            changed |= ui.selectable_value(&mut config.case_mode, RenameCase::TitleCase, t("Title Case")).changed();
+                            changed |= ui.selectable_value(&mut config.case_mode, RenameCase::FirstLetter, t("First letter")).changed();
+                        });
+
+                        ui.label(
+                            RichText::new(t("Tokens: [N] Name, [N1-5] Substring, [E] Ext, [C] Counter, [YMD] Date, [hms] Time, [P] Parent"))
+                                .small()
+                                .color(self.palette.muted_fg),
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.label(t("Presets:"));
+                                egui::ComboBox::from_id_salt("mr_presets")
+                                .selected_text(t("Apply preset..."))
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    if presets.is_empty() {
+                                        ui.label(RichText::new(t("(no saved presets)")).small());
+                                    }
+                                    for (idx, preset) in presets.iter().enumerate() {
+                                        if ui.selectable_label(false, &preset.name).clicked() {
+                                            apply_preset = Some(idx);
+                                        }
+                                    }
+                                });
+                            if let Some(idx) = apply_preset {
+                                *config = presets[idx].config.clone();
+                                *preset_name = presets[idx].name.clone();
+                                changed = true;
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(preset_name)
+                                    .desired_width(140.0)
+                                    .hint_text(t("Preset name")),
+                            );
+                            if ui.button(t("Save preset")).clicked() && !preset_name.trim().is_empty() {
+                                save_preset = Some(preset_name.trim().to_string());
+                            }
+                            if ui.button(t("Delete preset")).clicked() && !preset_name.trim().is_empty() {
+                                delete_preset = Some(preset_name.trim().to_string());
+                            }
+                        });
+
+                        if changed {
+                            match multi_rename::build_rename_preview(paths, config) {
+                                Ok(p) => {
+                                    *preview = p;
+                                    *preview_error = None;
+                                }
+                                Err(e) => *preview_error = Some(e),
+                            }
+                        }
+
+                        if let Some(ref err) = preview_error {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                        }
+
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
+                            egui::Grid::new("mr_preview").striped(true).num_columns(3).show(ui, |ui| {
+                                ui.strong(t("Old Name"));
+                                ui.strong("→");
+                                ui.strong(t("New Name"));
+                                ui.end_row();
+                                for item in preview.iter() {
+                                    ui.label(&item.old_name);
+                                    ui.label("→");
+                                    let col = if item.conflict {
+                                        Color32::from_rgb(248, 113, 113)
+                                    } else if item.old_name != item.new_name {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else {
+                                        self.palette.muted_fg
+                                    };
+                                    ui.colored_label(col, &item.new_name);
+                                    ui.end_row();
+                                }
+                            });
+                        });
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Start Rename")).clicked() {
+                                match multi_rename::execute_multi_rename(preview) {
+                                    Ok(log) => {
+                                        let n = log.len();
+                                        *last_undo = log;
+                                        self.status_message = format!("Multi-Rename: renamed {} item(s)", n);
+                                        self.log_op(self.status_message.clone());
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => *preview_error = Some(e),
+                                }
+                            }
+                            if !last_undo.is_empty() && ui.button(t("Undo Last")).clicked() {
+                                match multi_rename::undo_multi_rename(last_undo) {
+                                    Ok(n) => {
+                                        self.status_message = format!("Undid {} rename(s)", n);
+                                        last_undo.clear();
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => *preview_error = Some(e),
+                                }
+                            }
+                            if ui.button(t("Close")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+                if let Some(name) = save_preset {
+                    if let Some(existing) = presets.iter_mut().find(|p| p.name == name) {
+                        existing.config = config.clone();
+                    } else {
+                        presets.push(RenamePreset {
+                            name,
+                            config: config.clone(),
+                        });
+                    }
+                    self.config.rename_presets = presets.clone();
+                    self.config_dirty = true;
+                    self.status_message = self.t("Rename preset saved.").to_string();
+                }
+                if let Some(name) = delete_preset {
+                    presets.retain(|p| p.name != name);
+                    self.config.rename_presets = presets.clone();
+                    self.config_dirty = true;
+                    self.status_message = format!("Rename preset '{}' deleted.", name);
+                }
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::FindFiles {
+                query,
+                min_kb,
+                max_kb,
+                min_date,
+                max_date,
+                hits,
+                worker,
+                results_root,
+                searched,
+                error,
+            } => {
+                let mut open = true;
+                let mut jump_to = None;
+                let mut view_path = None;
+                let mut feed_to_panel = false;
+                if let Some(receiver) = worker {
+                    match receiver.try_recv() {
+                        Ok((root, result)) => {
+                            *worker = None;
+                            match result {
+                                Ok(found) => {
+                                    *hits = found;
+                                    *results_root = root;
+                                    *searched = true;
+                                }
+                                Err(message) => *error = Some(message),
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            *worker = None;
+                            *error = Some("Search stopped unexpectedly.".to_string());
+                        }
+                    }
+                }
+
+                egui::Window::new(t("Find Files (⌥F7)"))
+                    .open(&mut open)
+                    .default_size([780.0, 540.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("find_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                            ui.label(t("Search in:"));
+                            let mut root_s = query.root_dir.to_string_lossy().into_owned();
+                            if ui.add(egui::TextEdit::singleline(&mut root_s).desired_width(480.0)).changed() {
+                                query.root_dir = PathBuf::from(root_s);
+                            }
+                            ui.end_row();
+
+                            ui.label(t("Search for (wildcards):"));
+                            ui.add(egui::TextEdit::singleline(&mut query.name_pattern).desired_width(480.0));
+                            ui.end_row();
+
+                            ui.label(t("Find text inside files:"));
+                            ui.add(egui::TextEdit::singleline(&mut query.content_query).desired_width(480.0));
+                            ui.end_row();
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut query.include_subdirs, t("Subdirs"));
+                            ui.checkbox(&mut query.include_hidden, t("Hidden"));
+                            ui.checkbox(&mut query.use_regex_name, t("Name Regex"));
+                            ui.checkbox(&mut query.content_case_sensitive, t("Text Case"));
+                            ui.checkbox(&mut query.content_regex, t("Text Regex"));
+                            ui.separator();
+                            ui.label(t("Min KB:"));
+                            ui.add(egui::TextEdit::singleline(min_kb).desired_width(50.0));
+                            ui.label(t("Max KB:"));
+                            ui.add(egui::TextEdit::singleline(max_kb).desired_width(50.0));
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut query.include_archives, self.t("Search inside ZIP and TAR"));
+                            ui.label(t("Modified after:"));
+                            ui.add(egui::TextEdit::singleline(min_date).desired_width(90.0).hint_text(t("YYYY-MM-DD")));
+                            ui.label(t("before:"));
+                            ui.add(egui::TextEdit::singleline(max_date).desired_width(90.0).hint_text(t("YYYY-MM-DD")));
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(worker.is_none(), egui::Button::new(self.t("Start Search"))).clicked() {
+                                query.min_size_bytes = min_kb.trim().parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
+                                query.max_size_bytes = max_kb.trim().parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
+                                query.modified_after = search::parse_date(min_date);
+                                query.modified_before = search::parse_date(max_date);
+                                let (send, receive) = std::sync::mpsc::channel();
+                                let job = query.clone();
+                                let ctx = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let result = search::find_files(&job);
+                                    let _ = send.send((job.root_dir, result));
+                                    ctx.request_repaint();
+                                });
+                                *worker = Some(receive);
+                                *searched = false;
+                                *error = None;
+                                hits.clear();
+                            }
+                            if worker.is_some() {
+                                ui.spinner();
+                            }
+                            if *searched {
+                                ui.label(format!("{} {}", self.t("Search results"), hits.len()));
+                                if ui.add_enabled(
+                                    hits.iter().any(|hit| hit.archive_member.is_none()),
+                                    egui::Button::new(self.t("Open results in a local tab")),
+                                ).clicked() {
+                                    feed_to_panel = true;
+                                }
+                            }
+                        });
+
+                        if let Some(ref e) = error {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                        }
+
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for hit in hits.iter() {
+                                ui.horizontal(|ui| {
+                                    let icon = if hit.is_dir { "📁" } else { "📄" };
+                                    if ui.button(t("Go")).clicked() {
+                                        jump_to = Some(hit.clone());
+                                    }
+                                    if !hit.is_dir && ui.small_button("F3").clicked() {
+                                        view_path = Some(hit.clone());
+                                    }
+                                    let location = if let Some(member) = &hit.archive_member {
+                                        format!("{}::/{}", hit.path.display(), member)
+                                    } else {
+                                        hit.path.display().to_string()
+                                    };
+                                    ui.label(format!("{} {} ({})", icon, location, format_size(hit.size)));
+                                });
+                                if let Some(ref line) = hit.preview_line {
+                                    ui.label(RichText::new(format!("    {}", line)).small().monospace().color(self.palette.muted_fg));
+                                }
+                            }
+                        });
+                    });
+
+                if feed_to_panel {
+                    let root = results_root.canonicalize().unwrap_or_else(|_| results_root.clone());
+                    let paths = hits.iter().filter(|hit| hit.archive_member.is_none())
+                        .filter_map(|hit| {
+                            let relative = hit.path.strip_prefix(&*results_root).ok()?;
+                            Some(root.join(relative))
+                        })
+                        .collect();
+                    self.active_pane_mut().new_search_tab(&root, paths, sh, df);
+                    self.config_dirty = true;
+                    keep_open = false;
+                }
+                if let Some(hit) = jump_to {
+                    if let Some(member) = hit.archive_member {
+                        self.active_pane_mut().new_archive_tab(hit.path, sh, df);
+                        let tab = self.active_pane_mut().tab_mut();
+                        if let Some((dir, _)) = member.rsplit_once('/') {
+                            if let Some(archive) = &mut tab.archive_ctx {
+                                archive.inner_dir = dir.to_string();
+                            }
+                            tab.refresh(sh, df);
+                        }
+                        tab.focus_by_name(member.rsplit('/').next().unwrap_or(&member));
+                    } else {
+                        let path = hit.path;
+                        let parent = if hit.is_dir {
+                            path.clone()
+                        } else {
+                            path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone())
+                        };
+                        self.active_pane_mut().tab_mut().navigate_to(parent, sh, df);
+                        if !hit.is_dir {
+                            if let Some(name) = path.file_name() {
+                                self.active_pane_mut().tab_mut().focus_by_name(&name.to_string_lossy());
+                            }
+                        }
+                    }
+                    self.config_dirty = true;
+                    keep_open = false;
+                }
+                if let Some(hit) = view_path {
+                    self.lister.path = None;
+                    if let Some(member) = hit.archive_member {
+                        self.lister.load_archive_entry(ctx, &hit.path, &member);
+                    } else {
+                        self.lister.load_path(ctx, &hit.path);
+                    }
+                    self.lister_open = true;
+                }
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::NetworkShare { address } => {
+                let mut open = true;
+                let mut connect = false;
+                egui::Window::new(self.t("Connect to SMB Server")).open(&mut open).show(ctx, |ui| {
+                    ui.add(egui::TextEdit::singleline(address).desired_width(330.0).hint_text("smb://server/share"));
+                    connect = ui.button(self.t("Connect")).clicked();
+                });
+                if connect {
+                    match macos_bridge::open_smb_share(address) {
+                        Ok(()) => {
+                            self.status_message = self.t("Connect in Finder, then refresh the volume bar.").to_string();
+                            open = false;
+                        }
+                        Err(error) => self.status_message = error,
+                    }
+                }
+                keep_open = open;
+            }
+
+            ActiveDialog::CompareFiles { result, only_diffs, editor, error } => {
+                let mut open = true;
+                let window = egui::Window::new(t("Compare By Content (Diff)"));
+                let window = if editor.is_some() { window } else { window.open(&mut open) };
+                window
+                    .default_size([860.0, 560.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        if let Some(message) = error.as_ref() {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), message);
+                        }
+                        if let Some(buffer) = editor {
+                            ui.label(buffer.path.display().to_string());
+                            let mut close_editor = false;
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(buffer.changed(), egui::Button::new(self.t("Save and compare again"))).clicked() {
+                                    match buffer.save().and_then(|()| diff::compare_files(&result.left_path, &result.right_path)) {
+                                        Ok(compared) => {
+                                            *result = compared;
+                                            close_editor = true;
+                                            *error = None;
+                                            need_refresh = true;
+                                        }
+                                        Err(message) => *error = Some(message),
+                                    }
+                                }
+                                let label = if buffer.changed() { "Discard edits" } else { "Back to comparison" };
+                                if ui.button(self.t(label)).clicked() {
+                                    close_editor = true;
+                                    *error = None;
+                                }
+                            });
+                            if close_editor {
+                                *editor = None;
+                            } else {
+                                egui::ScrollArea::both().max_height(390.0).show(ui, |ui| {
+                                    ui.add(egui::TextEdit::multiline(&mut buffer.text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .code_editor().desired_rows(20).desired_width(f32::INFINITY));
+                                });
+                            }
+                            return;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} {}", t("Left:"), result.left_path.display()));
+                            ui.separator();
+                            ui.label(format!("{} {}", t("Right:"), result.right_path.display()));
+                        });
+                        ui.horizontal(|ui| {
+                            if result.identical {
+                                ui.colored_label(Color32::from_rgb(52, 211, 153), t("Files are identical!"));
+                            } else if let Some(offset) = result.first_difference {
+                                ui.label(format!("{} {offset:#x}", self.t("First differing byte")));
+                            } else {
+                                ui.label(crate::i18n::message(lang, "+{0} additions, −{1} deletions", &[&(result.additions).to_string(), &(result.deletions).to_string()]));
+                            }
+                            if !result.binary {
+                                ui.separator();
+                                ui.checkbox(only_diffs, t("Show only differences"));
+                            }
+                        });
+                        if !result.binary {
+                            ui.horizontal(|ui| {
+                                for (label, path) in [("Edit left file", &result.left_path), ("Edit right file", &result.right_path)] {
+                                    if ui.button(self.t(label)).clicked() {
+                                        match diff::ComparisonEditor::open(path) {
+                                            Ok(buffer) => {
+                                                *editor = Some(buffer);
+                                                *error = None;
+                                            }
+                                            Err(message) => *error = Some(message),
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        ui.separator();
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            for line in &result.lines {
+                                if *only_diffs && line.tag == DiffTag::Equal {
+                                    continue;
+                                }
+                                let (prefix, col) = match line.tag {
+                                    DiffTag::Equal => (" ", self.palette.muted_fg),
+                                    DiffTag::Delete => ("-", Color32::from_rgb(248, 113, 113)),
+                                    DiffTag::Insert => ("+", Color32::from_rgb(52, 211, 153)),
+                                };
+                                let l = line.left_line.map(|n| format!("{:>5}", n)).unwrap_or_else(|| "     ".into());
+                                let r = line.right_line.map(|n| format!("{:>5}", n)).unwrap_or_else(|| "     ".into());
+                                ui.label(
+                                    RichText::new(format!("{} {} | {} {}", l, r, prefix, line.text))
+                                        .monospace()
+                                        .color(col)
+                                        .size(self.config.font_size - 0.5),
+                                );
+                            }
+                        });
+                    });
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::SyncDirs {
+                left_dir,
+                right_dir,
+                recursive,
+                by_content,
+                empty_dirs,
+                entries,
+                compared,
+                show_equal,
+                error,
+            } => {
+                let mut open = true;
+                egui::Window::new(t("Synchronize Directories"))
+                    .open(&mut open)
+                    .default_size([840.0, 540.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ui.label(format!("{} {}", t("Left:"), left_dir.display()));
+                        ui.label(format!("{} {}", t("Right:"), right_dir.display()));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(recursive, t("Subdirs"));
+                            ui.checkbox(by_content, t("By content"));
+                            ui.checkbox(empty_dirs, t("Empty dirs"));
+                            ui.checkbox(show_equal, t("Show equal (=)"));
+                            if ui.button(t("Compare")).clicked() {
+                                match diff::compare_directories(left_dir, right_dir, *recursive, *by_content, *empty_dirs) {
+                                    Ok(res) => {
+                                        *entries = res;
+                                        *compared = true;
+                                        *error = None;
+                                    }
+                                    Err(e) => *error = Some(e),
+                                }
+                            }
+                            if *compared && ui.button(t("Synchronize Now")).clicked() {
+                                match diff::execute_sync(left_dir, right_dir, entries) {
+                                    Ok(n) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Synchronized {0} files", &[&(n).to_string()]);
+                                        need_refresh = true;
+                                        keep_open = false;
+                                    }
+                                    Err(e) => *error = Some(e),
+                                }
+                            }
+                        });
+                        if let Some(ref e) = error {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+                            egui::Grid::new("sync_grid").striped(true).num_columns(4).show(ui, |ui| {
+                                ui.strong(t("Relative Path"));
+                                ui.strong(t("Left Size"));
+                                ui.strong(t("Action"));
+                                ui.strong(t("Right Size"));
+                                ui.end_row();
+                                for e in entries.iter_mut() {
+                                    if !*show_equal && e.status == SyncStatus::Equal {
+                                        continue;
+                                    }
+                                    ui.label(&e.rel_path);
+                                    ui.label(e.left_size.map(format_size).unwrap_or_else(|| "-".into()));
+                                    let btn_txt = match e.action {
+                                        SyncAction::None => "  =  ",
+                                        SyncAction::CopyLeftToRight => " ==> ",
+                                        SyncAction::CopyRightToLeft => " <== ",
+                                    };
+                                    if ui.small_button(btn_txt).clicked() {
+                                        e.action = match e.action {
+                                            SyncAction::None => SyncAction::CopyLeftToRight,
+                                            SyncAction::CopyLeftToRight => SyncAction::CopyRightToLeft,
+                                            SyncAction::CopyRightToLeft => SyncAction::None,
+                                        };
+                                    }
+                                    ui.label(e.right_size.map(format_size).unwrap_or_else(|| "-".into()));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    });
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::PackArchive {
+                sources,
+                output_path,
+                format,
+            } => {
+                egui::Window::new(t("Pack Archive (⌥F5)"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(crate::i18n::message(lang, "Pack {0} items into an archive:", &[&(sources.len()).to_string()]));
+                        ui.add(egui::TextEdit::singleline(output_path).desired_width(440.0));
+                        ui.horizontal(|ui| {
+                            for (option, label) in [
+                                (ArchiveFormat::Zip, "ZIP (.zip)"),
+                                (ArchiveFormat::TarGz, "TAR.GZ (.tar.gz)"),
+                                (ArchiveFormat::Tar, "TAR (.tar)"),
+                                (ArchiveFormat::SevenZip, "7-Zip (.7z)"),
+                            ] {
+                                if option == ArchiveFormat::SevenZip && !cfg!(target_os = "macos") {
+                                    continue;
+                                }
+                                if ui.radio_value(format, option, label).changed() {
+                                    let base = [".tar.gz", ".zip", ".tar", ".7z"].into_iter()
+                                        .find_map(|ext| output_path.strip_suffix(ext)).unwrap_or(output_path);
+                                    *output_path = format!("{}{}", base, option.extension());
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Pack")).clicked() {
+                                match archive::pack_files(sources, &PathBuf::from(output_path.trim()), *format) {
+                                    Ok(n) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Packed {0} files → {1}", &[&(n).to_string(), &(output_path).to_string()]);
+                                        self.log_op(self.status_message.clone());
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.status_message = e,
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::UnpackArchive {
+                archive_path,
+                dest_dir,
+            } => {
+                egui::Window::new(t("Unpack Archive (⌥F9)"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(format!("{} {}", t("Archive:"), archive_path.display()));
+                        ui.label(t("Extract to:"));
+                        ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Extract")).clicked() {
+                                match archive::unpack_archive(archive_path, &PathBuf::from(dest_dir.trim())) {
+                                    Ok(n) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Extracted {0} items to {1}", &[&(n).to_string(), &(dest_dir).to_string()]);
+                                        self.log_op(self.status_message.clone());
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.status_message = e,
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::Checksums {
+                results,
+                verify_input,
+            } => {
+                let mut open = true;
+                egui::Window::new(t("Checksums (CRC32 / MD5 / SHA-256)"))
+                    .open(&mut open)
+                    .default_size([700.0, 380.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(t("Verify hash:"));
+                            ui.add(egui::TextEdit::singleline(verify_input).desired_width(460.0));
+                        });
+                        let needle = verify_input.trim().to_ascii_lowercase();
+                        ui.separator();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for c in results.iter() {
+                                let matched = !needle.is_empty()
+                                    && (c.crc32 == needle || c.md5 == needle || c.sha256 == needle);
+                                ui.strong(format!("{} ({})", c.path.display(), format_size(c.size)));
+                                if matched {
+                                    ui.colored_label(Color32::from_rgb(52, 211, 153), t("Hash matches"));
+                                }
+                                ui.label(RichText::new(format!("CRC32 : {}", c.crc32)).monospace().small());
+                                ui.label(RichText::new(format!("MD5   : {}", c.md5)).monospace().small());
+                                ui.label(RichText::new(format!("SHA256: {}", c.sha256)).monospace().small());
+                                if ui.small_button(t("Copy SHA-256")).clicked() {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(c.sha256.clone());
+                                    }
+                                }
+                                ui.separator();
+                            }
+                        });
+                    });
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::SplitFile {
+                source,
+                dest_dir,
+                chunk_mb,
+            } => {
+                egui::Window::new(t("Split File"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(format!("{} {}", t("Source:"), source.display()));
+                        ui.label(t("Destination directory:"));
+                        ui.add(egui::TextEdit::singleline(dest_dir).desired_width(400.0));
+                        ui.horizontal(|ui| {
+                            ui.label(t("Chunk size (MB):"));
+                            ui.add(egui::TextEdit::singleline(chunk_mb).desired_width(80.0));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Split")).clicked() {
+                                let mb: f64 = chunk_mb.trim().parse::<f64>().unwrap_or(10.0_f64).max(0.01);
+                                let bytes = (mb * 1024.0 * 1024.0) as u64;
+                                match tools::split_file(source, &PathBuf::from(dest_dir.trim()), bytes) {
+                                    Ok(parts) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Split into {0} parts", &[&(parts.len()).to_string()]);
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.status_message = e,
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::CombineFiles {
+                first_part,
+                dest_file,
+            } => {
+                egui::Window::new(t("Combine Files"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(format!("{} {}", t("Starting from:"), first_part.display()));
+                        ui.label(t("Output file:"));
+                        ui.add(egui::TextEdit::singleline(dest_file).desired_width(420.0));
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Combine")).clicked() {
+                                match tools::combine_files(first_part, &PathBuf::from(dest_file.trim())) {
+                                    Ok(n) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Combined {0} into {1}", &[&(format_size(n)).to_string(), &(dest_file).to_string()]);
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.status_message = e,
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::DuplicateFiles {
+                query,
+                min_kb,
+                groups,
+                searched,
+                error,
+            } => {
+                let mut open = true;
+                let mut jump_to: Option<PathBuf> = None;
+                let mut select_here: Vec<String> = Vec::new();
+                let current_dir = self.active_pane().tab().current_dir.clone();
+
+                egui::Window::new(t("Find Duplicate Files (⇧⌘D)"))
+                    .open(&mut open)
+                    .default_size([780.0, 540.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("dup_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                            ui.label(t("Search in:"));
+                            let mut root_s = query.root_dir.to_string_lossy().into_owned();
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut root_s).desired_width(480.0))
+                                .changed()
+                            {
+                                query.root_dir = PathBuf::from(root_s);
+                            }
+                            ui.end_row();
+
+                            ui.label(t("Name mask:"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut query.name_pattern)
+                                    .desired_width(480.0)
+                                    .hint_text(t("e.g. *.jpg;*.png")),
+                            );
+                            ui.end_row();
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut query.recursive, t("Subdirs"));
+                            ui.checkbox(&mut query.include_hidden, t("Hidden"));
+                            ui.separator();
+                            ui.label(t("Min KB:"));
+                            ui.add(egui::TextEdit::singleline(min_kb).desired_width(60.0));
+                            if ui.button(t("Start Search")).clicked() {
+                                query.min_size = min_kb
+                                    .trim()
+                                    .parse::<u64>()
+                                    .ok()
+                                    .map(|k| k.saturating_mul(1024))
+                                    .unwrap_or(1)
+                                    .max(1);
+                                match duplicates::find_duplicates(query) {
+                                    Ok(res) => {
+                                        *groups = res;
+                                        *searched = true;
+                                        *error = None;
+                                    }
+                                    Err(e) => *error = Some(e),
+                                }
+                            }
+                            if *searched {
+                                let redundant = duplicates::redundant_bytes(groups);
+                                ui.label(format!(
+                                    "{} · {}",
+                                    crate::i18n::message(lang, "{0} groups", &[&groups.len().to_string()]),
+                                    crate::i18n::message(lang, "{0} reclaimable", &[&format_size(redundant)])
+                                ));
+                            }
+                        });
+
+                        if let Some(ref e) = error {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                        }
+
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for (gi, group) in groups.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.strong(crate::i18n::message(lang, "Group {0} · {1} × {2}",
+                                        &[&(gi + 1).to_string(), &group.files.len().to_string(), &format_size(group.size)]));
+                                    ui.label(
+                                        RichText::new(&group.sha256[..group.sha256.len().min(16)])
+                                            .small()
+                                            .monospace()
+                                            .color(self.palette.muted_fg),
+                                    );
+                                });
+                                for f in &group.files {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button(t("Go")).clicked() {
+                                            jump_to = Some(f.clone());
+                                        }
+                                        let same_dir = f.parent() == Some(current_dir.as_path());
+                                        if same_dir
+                                            && ui
+                                                .small_button(t("Select"))
+                                                .on_hover_text(t("Select this duplicate in the active pane"))
+                                                .clicked()
+                                        {
+                                            if let Some(name) = f.file_name() {
+                                                select_here
+                                                    .push(name.to_string_lossy().into_owned());
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new(f.to_string_lossy())
+                                                .small()
+                                                .monospace(),
+                                        );
+                                    });
+                                }
+                                ui.separator();
+                            }
+                        });
+                    });
+
+                if let Some(p) = jump_to {
+                    let parent = p
+                        .parent()
+                        .map(|x| x.to_path_buf())
+                        .unwrap_or_else(|| p.clone());
+                    let fname = p.file_name().map(|s| s.to_string_lossy().into_owned());
+                    self.active_pane_mut().tab_mut().navigate_to(parent, sh, df);
+                    if let Some(name) = fname {
+                        self.active_pane_mut().tab_mut().focus_by_name(&name);
+                    }
+                    keep_open = false;
+                }
+                if !select_here.is_empty() {
+                    self.active_pane_mut().tab_mut().select_names(&select_here);
+                }
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::History { entries } => {
+                let mut open = true;
+                let mut target: Option<PathBuf> = None;
+                egui::Window::new(t("Directory History (⌥↓)"))
+                    .open(&mut open)
+                    .default_size([560.0, 420.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if entries.is_empty() {
+                                ui.label(RichText::new(t("No history yet")).color(self.palette.muted_fg));
+                            }
+                            for p in entries.iter() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(p.to_string_lossy().into_owned())
+                                            .fill(Color32::TRANSPARENT),
+                                    )
+                                    .clicked()
+                                {
+                                    target = Some(p.clone());
+                                }
+                            }
+                        });
+                    });
+                if let Some(p) = target {
+                    self.active_pane_mut().tab_mut().navigate_to(p, sh, df);
+                    self.config_dirty = true;
+                    keep_open = false;
+                }
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::Properties { props } => {
+                let mut open = true;
+                egui::Window::new(t("Properties (⌥Enter)"))
+                    .open(&mut open)
+                    .default_size([560.0, 420.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("props_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 5.0])
+                            .show(ui, |ui| {
+                                ui.strong(t("Path:"));
+                                ui.label(props.path.to_string_lossy());
+                                ui.end_row();
+                                ui.strong(t("Type:"));
+                                ui.label(if props.is_symlink {
+                                    t("Symbolic link")
+                                } else if props.is_dir {
+                                    t("Directory")
+                                } else {
+                                    t("File")
+                                });
+                                ui.end_row();
+                                if let Some(ref t) = props.link_target {
+                                    ui.strong(tr(lang, "Target:"));
+                                    ui.label(t.to_string_lossy());
+                                    ui.end_row();
+                                }
+                                ui.strong(t("Size:"));
+                                if props.is_dir {
+                                    ui.label(format!(
+                                        "{} ({} files, {} dirs)",
+                                        format_size(props.size),
+                                        props.file_count.unwrap_or(0),
+                                        props.dir_count.unwrap_or(0)
+                                    ));
+                                } else {
+                                    ui.label(format!(
+                                        "{} ({} bytes)",
+                                        format_size(props.size),
+                                        props.size
+                                    ));
+                                }
+                                ui.end_row();
+                                ui.strong(t("Permissions:"));
+                                ui.label(format!(
+                                    "{}  ({})",
+                                    props.permissions_str,
+                                    fs_meta::mode_to_octal(props.mode)
+                                ));
+                                ui.end_row();
+                                if let Some(ref o) = props.owner {
+                                    ui.strong(t("Owner:"));
+                                    ui.label(format!("{} (uid {})", o, props.uid));
+                                    ui.end_row();
+                                }
+                                if let Some(ref g) = props.group {
+                                    ui.strong(t("Group:"));
+                                    ui.label(format!("{} (gid {})", g, props.gid));
+                                    ui.end_row();
+                                }
+                                if let Some(t) = props.modified {
+                                    ui.strong(tr(lang, "Modified:"));
+                                    ui.label(t.format("%Y-%m-%d %H:%M:%S").to_string());
+                                    ui.end_row();
+                                }
+                                if let Some(t) = props.created {
+                                    ui.strong(tr(lang, "Created:"));
+                                    ui.label(t.format("%Y-%m-%d %H:%M:%S").to_string());
+                                    ui.end_row();
+                                }
+                                if let Some(t) = props.accessed {
+                                    ui.strong(tr(lang, "Accessed:"));
+                                    ui.label(t.format("%Y-%m-%d %H:%M:%S").to_string());
+                                    ui.end_row();
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Copy Path")).clicked() {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(props.path.to_string_lossy().into_owned());
+                                }
+                            }
+                            if ui.button(t("Close")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::Attributes {
+                paths,
+                mode,
+                mode_text,
+                recursive,
+            } => {
+                let mut open = true;
+                let mut apply = false;
+                egui::Window::new(t("Change Attributes / Permissions"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(crate::i18n::message(lang, "{0} items selected", &[&(paths.len()).to_string()]));
+                        ui.horizontal(|ui| {
+                            ui.label(t("Octal mode:"));
+                            if ui
+                                .add(egui::TextEdit::singleline(mode_text).desired_width(70.0))
+                                .changed()
+                            {
+                                if let Some(m) = fs_meta::parse_octal(mode_text) {
+                                    *mode = m;
+                                }
+                            }
+                            ui.label(RichText::new(fs_meta::mode_to_rwx(*mode, false, false)).monospace());
+                        });
+                        ui.separator();
+                        let mut bits_changed = false;
+                        egui::Grid::new("attr_grid")
+                            .num_columns(4)
+                            .spacing([10.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label("");
+                                ui.strong(t("Read"));
+                                ui.strong(t("Write"));
+                                ui.strong(t("Execute"));
+                                ui.end_row();
+                                for (row, (label, shifts)) in [
+                                    ("Owner", [0o400, 0o200, 0o100]),
+                                    ("Group", [0o040, 0o020, 0o010]),
+                                    ("Other", [0o004, 0o002, 0o001]),
+                                ]
+                                .iter()
+                                .enumerate()
+                                {
+                                    let _ = row;
+                                    ui.label(t(label));
+                                    for bit in shifts {
+                                        let mut on = *mode & bit != 0;
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            bits_changed = true;
+                                            if on {
+                                                *mode |= bit;
+                                            } else {
+                                                *mode &= !bit;
+                                            }
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        if bits_changed {
+                            *mode_text = fs_meta::mode_to_octal(*mode);
+                        }
+                        ui.add_space(4.0);
+                        ui.checkbox(recursive, t("Apply recursively to subdirectories"));
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Apply")).clicked() {
+                                apply = true;
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+                if apply {
+                    let mode_to_apply = *mode;
+                    let rec = *recursive;
+                    let targets = paths.clone();
+                    match fs_meta::apply_mode(&targets, mode_to_apply, rec) {
+                        Ok(n) => {
+                            self.status_message = format!(
+                                "Permissions set to {} on {} item(s)",
+                                fs_meta::mode_to_octal(mode_to_apply),
+                                n
+                            );
+                            self.log_op(self.status_message.clone());
+                            need_refresh = true;
+                            keep_open = false;
+                        }
+                        Err(e) => self.status_message = e,
+                    }
+                }
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::EncodeDecode {
+                source,
+                dest,
+                format,
+                decoding,
+                error,
+            } => {
+                let mut open = true;
+                egui::Window::new(t("Encode / Decode (UUE, Base64)"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(format!("{} {}", t("Source:"), source.display()));
+                        ui.horizontal(|ui| {
+                            ui.radio_value(decoding, false, t("Encode"));
+                            ui.radio_value(decoding, true, t("Decode"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.radio_value(format, EncodeFormat::Uuencode, t("UUE (uuencode)"));
+                            ui.radio_value(format, EncodeFormat::Base64, t("MIME Base64"));
+                        });
+                        ui.label(t("Destination file:"));
+                        ui.add(egui::TextEdit::singleline(dest).desired_width(440.0));
+                        if let Some(ref e) = error {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button(if *decoding { t("Decode") } else { t("Encode") }).clicked() {
+                                let result = if *decoding {
+                                    encode::decode_file(source, &PathBuf::from(dest.trim()), *format)
+                                } else {
+                                    encode::encode_file(source, &PathBuf::from(dest.trim()), *format)
+                                };
+                                match result {
+                                    Ok(n) => {
+                                        self.status_message =
+                                            format!("Wrote {} ({})", dest, format_size(n));
+                                        self.log_op(self.status_message.clone());
+                                        need_refresh = true;
+                                        keep_open = false;
+                                    }
+                                    Err(e) => *error = Some(e),
+                                }
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::UserCommands {
+                new_title,
+                new_command,
+            } => {
+                let mut open = true;
+                let mut run_cmd: Option<String> = None;
+                let mut remove_idx: Option<usize> = None;
+                egui::Window::new(t("User Commands"))
+                    .open(&mut open)
+                    .default_size([600.0, 420.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new(
+                                t("Commands run in the active directory. Use $PWD or relative paths."),
+                            )
+                            .small()
+                            .color(self.palette.muted_fg),
+                        );
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            for (idx, cmd) in self.config.user_commands.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui.button("▶").on_hover_text(t("Run")).clicked() {
+                                        run_cmd = Some(cmd.command.clone());
+                                    }
+                                    ui.strong(&cmd.title);
+                                    ui.label(
+                                        RichText::new(&cmd.command)
+                                            .small()
+                                            .monospace()
+                                            .color(self.palette.muted_fg),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                        ui.separator();
+                        ui.label(t("Add user command:"));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(new_title)
+                                    .desired_width(150.0)
+                                    .hint_text(t("Title")),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(new_command)
+                                    .desired_width(360.0)
+                                    .hint_text(t("Command")),
+                            );
+                            if ui.button(t("Add")).clicked() && !new_command.trim().is_empty() {
+                                self.config.user_commands.push(UserCommand {
+                                    title: if new_title.trim().is_empty() {
+                                        new_command.trim().to_string()
+                                    } else {
+                                        new_title.trim().to_string()
+                                    },
+                                    command: new_command.trim().to_string(),
+                                });
+                                new_title.clear();
+                                new_command.clear();
+                                self.config_dirty = true;
+                            }
+                        });
+                    });
+                if let Some(i) = remove_idx {
+                    self.config.user_commands.remove(i);
+                    self.config_dirty = true;
+                }
+                if let Some(cmd) = run_cmd {
+                    self.run_user_command(&cmd);
+                }
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::FileList {
+                dir,
+                entries,
+                text,
+                dest,
+                csv,
+                detail,
+                full_paths,
+                include_files,
+                include_dirs,
+                copied,
+            } => {
+                let mut open = true;
+                let mut refresh_preview = false;
+                egui::Window::new(t("Print / Export File List"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_size([760.0, 560.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(dir.display().to_string()).small().color(self.palette.muted_fg));
+                        ui.horizontal_wrapped(|ui| {
+                            refresh_preview |= ui.checkbox(csv, t("Tab separated")).changed();
+                            refresh_preview |= ui.checkbox(detail, t("Include details")).changed();
+                            refresh_preview |= ui.checkbox(full_paths, t("Full paths")).changed();
+                            refresh_preview |= ui.checkbox(include_files, t("Files")).changed();
+                            refresh_preview |= ui.checkbox(include_dirs, t("Folders")).changed();
+                        });
+                        ui.separator();
+                        ui.add(egui::TextEdit::multiline(text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(18)
+                            .interactive(false));
+                        ui.horizontal(|ui| {
+                            ui.label(t("Save to:"));
+                            ui.add(egui::TextEdit::singleline(dest).desired_width(360.0));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Copy to Clipboard")).clicked() {
+                                macos_bridge::copy_text(text);
+                                *copied = true;
+                                self.status_message = self.t("File list copied to clipboard.").to_string();
+                            }
+                            if ui.button(t("Save File")).clicked() {
+                                match fs::write(PathBuf::from(dest.trim()), text.as_bytes()) {
+                                    Ok(()) => {
+                                        self.status_message = crate::i18n::message(self.lang, "File list saved to {0}", &[&(dest.trim()).to_string()]);
+                                        self.log_op(self.status_message.clone());
+                                        keep_open = false;
+                                    }
+                                    Err(e) => self.status_message = crate::i18n::message(self.lang, "Could not save file list: {0}", &[&(e).to_string()]),
+                                }
+                            }
+                            if *copied {
+                                ui.label(RichText::new(t("Copied")).small().color(self.palette.accent));
+                            }
+                            if ui.button(t("Close")).clicked() { keep_open = false; }
+                        });
+                    });
+                if refresh_preview {
+                    *text = file_list::build_file_list(dir, entries, FileListOptions {
+                        csv: *csv,
+                        detail: *detail,
+                        full_paths: *full_paths,
+                        include_files: *include_files,
+                        include_dirs: *include_dirs,
+                    });
+                    *copied = false;
+                }
+                if !open { keep_open = false; }
+            }
+
+            ActiveDialog::Comment { dir, name, text, error } => {
+                let mut open = true;
+                egui::Window::new(format!("{} — {}", t("File Comment"), name))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(t("Description (stored in descript.ion):"));
+                        ui.add(egui::TextEdit::multiline(text).desired_width(420.0).desired_rows(4));
+                        if let Some(message) = error {
+                            ui.label(RichText::new(message.as_str()).color(Color32::from_rgb(239, 68, 68)));
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Save")).clicked() {
+                                match comments::set_comment(dir, name, text) {
+                                    Ok(()) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Comment saved for {0}", &[&(name).to_string()]);
+                                        self.log_op(self.status_message.clone());
+                                        keep_open = false;
+                                    }
+                                    Err(e) => *error = Some(e),
+                                }
+                            }
+                            if ui.button(t("Remove")).clicked() {
+                                match comments::set_comment(dir, name, "") {
+                                    Ok(()) => {
+                                        self.status_message = crate::i18n::message(self.lang, "Comment removed for {0}", &[&(name).to_string()]);
+                                        self.log_op(self.status_message.clone());
+                                        keep_open = false;
+                                    }
+                                    Err(e) => *error = Some(e),
+                                }
+                            }
+                            if ui.button(t("Cancel")).clicked() { keep_open = false; }
+                        });
+                    });
+                if !open { keep_open = false; }
+            }
+
+            ActiveDialog::SelectionFile { save, path } => {
+                let mut open = true;
+                egui::Window::new(if *save {
+                    t("Save Selection to File")
+                } else {
+                    t("Load Selection from File")
+                })
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(t("Selection file (one file name per line):"));
+                    ui.add(egui::TextEdit::singleline(path).desired_width(460.0));
+                    ui.horizontal(|ui| {
+                        if ui.button(if *save { t("Save") } else { t("Load") }).clicked() {
+                            let p = PathBuf::from(path.trim());
+                            let result = if *save {
+                                self.active_pane()
+                                    .tab()
+                                    .save_selection_to(&p)
+                                    .map(|n| format!("Saved {} name(s) to {}", n, p.display()))
+                            } else {
+                                self.active_pane_mut()
+                                    .tab_mut()
+                                    .load_selection_from(&p)
+                                    .map(|n| format!("Loaded {} selected item(s)", n))
+                            };
+                            match result {
+                                Ok(msg) => {
+                                    self.status_message = msg.clone();
+                                    self.log_op(msg);
+                                    keep_open = false;
+                                }
+                                Err(e) => self.status_message = e,
+                            }
+                        }
+                        if ui.button(t("Cancel")).clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::RemoteBrowser(browser) => {
+                let tab = match self.active_side {
+                    PaneSide::Left => self.left.tab(),
+                    PaneSide::Right => self.right.tab(),
+                };
+                let title = format!("{} (⌥F2)", self.t("FTP / FTPS / SFTP Connection..."));
+                (keep_open, need_refresh) = browser.show(
+                    ctx,
+                    &title,
+                    &tab.current_dir,
+                    || tab.target_paths(),
+                    crate::ui::remote::RemoteView {
+                        profiles: &mut self.config.remote_profiles,
+                        config_dirty: &mut self.config_dirty,
+                        lang: self.lang,
+                        icons: self.config.show_file_icons,
+                        accent: self.palette.accent,
+                    },
+                );
+            }
+
+            ActiveDialog::Hotlist {
+                new_title,
+                new_path,
+            } => {
+                let mut open = true;
+                let mut navigate_target: Option<PathBuf> = None;
+                let mut remove_idx: Option<usize> = None;
+
+                egui::Window::new(t("Directory Hotlist (⌘D)"))
+                    .open(&mut open)
+                    .default_size([520.0, 380.0])
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for (idx, bm) in self.config.hotlist.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui.button(&bm.title).clicked() {
+                                        navigate_target = Some(bm.path.clone());
+                                    }
+                                    ui.label(RichText::new(bm.path.to_string_lossy()).small().color(self.palette.muted_fg));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                        ui.separator();
+                        ui.label(t("Add bookmark:"));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(new_title).desired_width(120.0).hint_text(t("Title")));
+                            ui.add(egui::TextEdit::singleline(new_path).desired_width(280.0).hint_text(t("Path")));
+                            if ui.button(t("Add")).clicked() && !new_path.trim().is_empty() {
+                                self.config.hotlist.push(BookmarkEntry {
+                                    title: if new_title.trim().is_empty() {
+                                        new_path.clone()
+                                    } else {
+                                        new_title.trim().to_string()
+                                    },
+                                    path: PathBuf::from(new_path.trim()),
+                                });
+                                self.config_dirty = true;
+                            }
+                        });
+                    });
+
+                if let Some(i) = remove_idx {
+                    self.config.hotlist.remove(i);
+                    self.config_dirty = true;
+                }
+                if let Some(p) = navigate_target {
+                    self.active_pane_mut().tab_mut().navigate_to(p, sh, df);
+                    self.config_dirty = true;
+                    keep_open = false;
+                }
+                if !open {
+                    keep_open = false;
+                }
+            }
+
+            ActiveDialog::Preferences(window) => {
+                let theme = self.config.theme.clone();
+                let font = self.config.font_family.clone();
+                let language = self.config.language.clone();
+                let result = window.show(ctx, &mut self.config, self.lang, &self.palette);
+                keep_open = !result.close;
+                need_refresh = result.refresh_listing;
+                if result.changed {
+                    self.config_dirty = true;
+                    if self.config.theme != theme {
+                        self.palette = palette_by_name(&self.config.theme);
+                        apply_theme(ctx, &self.palette);
+                    }
+                    if self.config.language != language {
+                        self.lang = Lang::resolve(&self.config.language);
+                    }
+                    if self.config.font_family != font || self.config.language != language {
+                        self.reload_fonts(ctx);
+                    }
+                }
+            }
+
+            ActiveDialog::About => {
+                keep_open = super::about::show(ctx, lang, &self.palette);
+            }
+        }
+
+        if keep_open {
+            self.dialog = Some(dlg);
+        }
+        if need_refresh {
+            self.refresh_both();
+        }
+    }
+}
+
+fn scroll_to_visible_row(
+    ui: &egui::Ui,
+    scroll: egui::ScrollArea,
+    salt: impl std::hash::Hash,
+    row: Option<usize>,
+    row_height: f32,
+    height: f32,
+) -> egui::ScrollArea {
+    let Some(row) = row else { return scroll };
+    let offset = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::Id::new(salt)))
+        .map_or(0.0, |state| state.offset.y);
+    let top = row as f32 * (row_height + ui.spacing().item_spacing.y);
+    if top < offset || top + row_height > offset + height {
+        scroll.vertical_scroll_offset((top - (height - row_height) / 2.0).max(0.0))
+    } else {
+        scroll
+    }
+}
+
+impl eframe::App for VeloCommandApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.delegate_attached {
+            macos_bridge::attach_delegate_open_methods();
+            self.delegate_attached = true;
+        }
+
+        if self.first_frame_started.is_none() {
+            if let Some(worker) = &self.font_load {
+                if let Ok(fonts) = worker.try_recv() {
+                    self.font_load = None;
+                    ctx.set_fonts(fonts);
+                }
+            }
+        }
+        if let Some(worker) = &self.volume_load {
+            if let Ok(volumes) = worker.try_recv() {
+                self.volumes = volumes;
+                self.volume_load = None;
+            }
+        }
+        self.left.poll_active(ctx, self.config.show_hidden, self.config.dirs_first);
+        self.right.poll_active(ctx, self.config.show_hidden, self.config.dirs_first);
+        self.thumbnails.pump(ctx, 3);
+
+        // Finder paths can live on a slow or sleeping volume.
+        for path in macos_bridge::drain_pending_open_paths() {
+            self.active_pane_mut().tab_mut().defer_open_path(path);
+            ctx.request_repaint();
+        }
+
+        // Handle drag-and-drop folders onto the window
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first) = dropped.first() {
+            let target = if first.is_dir() {
+                first.clone()
+            } else {
+                first.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| first.clone())
+            };
+            if target.is_dir() {
+                let sh = self.config.show_hidden;
+                let df = self.config.dirs_first;
+                self.active_pane_mut().tab_mut().navigate_to(target, sh, df);
+                self.config_dirty = true;
+            }
+        }
+
+        let was_transferring = self.transfers.is_busy();
+        if self.transfers.poll() {
+            ctx.request_repaint();
+        } else if was_transferring {
+            self.status_message = self.t("Background transfer finished").to_string();
+            self.log_op("Background transfer queue finished".to_string());
+            self.refresh_both();
+        }
+
+        self.handle_shortcuts(ctx);
+
+        // Top panel: Menu bar + Toolbar + Drive bar
+        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+            self.render_menu_bar(ctx, ui);
+            ui.separator();
+            self.render_toolbar(ui);
+            ui.separator();
+            self.render_drive_bar(ui);
+        });
+
+        // Bottom panel: Command line + F3..F8 Function Key Bar + Status
+        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
+            self.render_bottom_bars(ctx, ui);
+        });
+
+        if self.config.show_tree {
+            if self.config.separate_trees {
+                self.render_tree_panel(ctx, PaneSide::Left, false);
+                self.render_tree_panel(ctx, PaneSide::Right, true);
+            } else {
+                self.render_tree_panel(ctx, self.active_side, false);
+            }
+        }
+
+        // Central panel: Dual 50/50 Panes
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(self.palette.panel_bg)
+                    .inner_margin(4.0),
+            )
+            .show(ctx, |ui| {
+                let total_w = ui.available_width();
+                let total_h = ui.available_height();
+                let gap = 6.0;
+                let half_w = ((total_w - gap) * 0.5).max(200.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(half_w, total_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            self.render_pane(ctx, ui, PaneSide::Left);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(half_w, total_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            self.render_pane(ctx, ui, PaneSide::Right);
+                        },
+                    );
+                });
+            });
+
+        self.render_lister_window(ctx);
+        self.render_transfer_window(ctx);
+        self.render_dialogs(ctx);
+
+        if self.config_dirty {
+            self.persist_config();
+        }
+        if let Some(started) = self.first_frame_started.take() {
+            startup::trace("first UI frame prepared", started);
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_config();
+    }
+}

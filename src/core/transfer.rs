@@ -1,0 +1,221 @@
+use crate::core::operations::{self, OpSummary, OverwritePolicy};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    Copy,
+    Move,
+}
+
+impl TransferKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TransferKind::Copy => "Copy",
+            TransferKind::Move => "Move",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferItem {
+    pub id: u64,
+    pub kind: TransferKind,
+    pub sources: Vec<PathBuf>,
+    pub dest: PathBuf,
+    pub policy: OverwritePolicy,
+    pub state: TransferState,
+    pub summary: Option<OpSummary>,
+    pub error: Option<String>,
+}
+
+impl TransferItem {
+    pub fn display_name(&self) -> String {
+        let first = self
+            .sources
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "-".to_string());
+        if self.sources.len() > 1 {
+            format!("{} (+{} more)", first, self.sources.len() - 1)
+        } else {
+            first
+        }
+    }
+}
+
+enum TransferEvent {
+    Started(u64),
+    Finished {
+        id: u64,
+        summary: OpSummary,
+        error: Option<String>,
+    },
+}
+
+/// Background copy/move queue processed sequentially by a single worker thread.
+///
+/// The UI polls [`TransferQueue::poll`] once per frame and can keep working while
+/// large transfers continue in the background.
+pub struct TransferQueue {
+    items: Vec<TransferItem>,
+    job_tx: Sender<TransferItem>,
+    event_rx: Receiver<TransferEvent>,
+    next_id: u64,
+}
+
+impl Default for TransferQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransferQueue {
+    pub fn new() -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<TransferItem>();
+        let (event_tx, event_rx) = mpsc::channel::<TransferEvent>();
+
+        thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let _ = event_tx.send(TransferEvent::Started(job.id));
+                let summary = match job.kind {
+                    TransferKind::Copy => {
+                        operations::copy_paths(&job.sources, &job.dest, job.policy)
+                    }
+                    TransferKind::Move => {
+                        operations::move_paths(&job.sources, &job.dest, job.policy)
+                    }
+                };
+                let error = summary.errors.first().cloned();
+                let _ = event_tx.send(TransferEvent::Finished {
+                    id: job.id,
+                    summary,
+                    error,
+                });
+            }
+        });
+
+        Self {
+            items: Vec::new(),
+            job_tx,
+            event_rx,
+            next_id: 1,
+        }
+    }
+
+    pub fn enqueue(
+        &mut self,
+        kind: TransferKind,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        policy: OverwritePolicy,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let item = TransferItem {
+            id,
+            kind,
+            sources,
+            dest,
+            policy,
+            state: TransferState::Queued,
+            summary: None,
+            error: None,
+        };
+        self.items.push(item.clone());
+        let _ = self.job_tx.send(item);
+        id
+    }
+
+    /// Apply worker-thread events. Returns true while any job is still pending/running.
+    pub fn poll(&mut self) -> bool {
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                TransferEvent::Started(id) => {
+                    if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                        item.state = TransferState::Running;
+                    }
+                }
+                TransferEvent::Finished { id, summary, error } => {
+                    if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                        item.summary = Some(summary);
+                        item.error = error;
+                        item.state = if item.error.is_some() {
+                            TransferState::Failed
+                        } else {
+                            TransferState::Completed
+                        };
+                    }
+                }
+            }
+        }
+        self.is_busy()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i.state, TransferState::Queued | TransferState::Running))
+    }
+
+    pub fn items(&self) -> &[TransferItem] {
+        &self.items
+    }
+
+    pub fn clear_finished(&mut self) {
+        self.items
+            .retain(|i| matches!(i.state, TransferState::Queued | TransferState::Running));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn queued_copy_runs_and_completes() {
+        let base =
+            std::env::temp_dir().join(format!("velocommand_queue_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), b"queued copy").unwrap();
+
+        let mut queue = TransferQueue::new();
+        let id = queue.enqueue(
+            TransferKind::Copy,
+            vec![src.join("a.txt")],
+            dst.clone(),
+            OverwritePolicy::Overwrite,
+        );
+        assert_eq!(id, 1);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut busy = true;
+        while busy && std::time::Instant::now() < deadline {
+            busy = queue.poll();
+            if busy {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(!busy, "transfer did not finish before timeout");
+        let item = &queue.items()[0];
+        assert_eq!(item.state, TransferState::Completed);
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"queued copy");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

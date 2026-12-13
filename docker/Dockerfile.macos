@@ -1,0 +1,62 @@
+# Cross-compilation Docker image for building VeloCommand (macOS arm64 / x86_64)
+# from Linux using Rust + osxcross + MacOSX14.5.sdk
+FROM rust:1-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang \
+    cmake \
+    git \
+    patch \
+    libssl-dev \
+    liblzma-dev \
+    libxml2-dev \
+    xz-utils \
+    bzip2 \
+    cpio \
+    zlib1g-dev \
+    pkg-config \
+    python3 \
+    python3-pil \
+    curl \
+    ca-certificates \
+    make \
+    file \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build osxcross with MacOSX 14.5 SDK
+WORKDIR /opt
+RUN git clone --depth 1 https://github.com/tpoechtrager/osxcross.git /opt/osxcross
+
+WORKDIR /opt/osxcross
+RUN curl -fSL -o tarballs/MacOSX14.5.sdk.tar.xz \
+    https://github.com/joseluisq/macosx-sdks/releases/download/14.5/MacOSX14.5.sdk.tar.xz \
+    && UNATTENDED=1 OSX_VERSION_MIN=11.0 TARGET_DIR=/opt/osxcross/target ./build.sh \
+    && rm -rf /opt/osxcross/build /opt/osxcross/tarballs
+
+# Add Rust targets for macOS (Apple Silicon & Intel)
+RUN rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+# Configure osxcross environment for Cargo & cc-rs
+ENV PATH="/opt/osxcross/target/bin:${PATH}"
+ENV OSXCROSS_TARGET_DIR="/opt/osxcross/target"
+ENV OSXCROSS_NO_INCLUDE_PATH_WARNINGS="1"
+ENV MACOSX_DEPLOYMENT_TARGET="11.0"
+ENV SDKROOT="/opt/osxcross/target/SDK/MacOSX14.5.sdk"
+
+ENV CC_aarch64_apple_darwin="oa64-clang"
+ENV CXX_aarch64_apple_darwin="oa64-clang++"
+ENV AR_aarch64_apple_darwin="aarch64-apple-darwin23.5-ar"
+ENV RANLIB_aarch64_apple_darwin="aarch64-apple-darwin23.5-ranlib"
+ENV CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="oa64-clang"
+ENV CARGO_TARGET_AARCH64_APPLE_DARWIN_AR="aarch64-apple-darwin23.5-ar"
+
+ENV CC_x86_64_apple_darwin="o64-clang"
+ENV CXX_x86_64_apple_darwin="o64-clang++"
+ENV AR_x86_64_apple_darwin="x86_64-apple-darwin23.5-ar"
+ENV RANLIB_x86_64_apple_darwin="x86_64-apple-darwin23.5-ranlib"
+ENV CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="o64-clang"
+ENV CARGO_TARGET_X86_64_APPLE_DARWIN_AR="x86_64-apple-darwin23.5-ar"
+
+WORKDIR /workspace

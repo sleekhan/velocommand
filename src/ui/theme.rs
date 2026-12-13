@@ -1,0 +1,344 @@
+use egui::{Color32, Stroke, Visuals};
+
+#[derive(Debug, Clone)]
+pub struct ThemePalette {
+    pub name: &'static str,
+    pub dark: bool,
+    pub panel_bg: Color32,
+    pub alt_row_bg: Color32,
+    pub active_header_bg: Color32,
+    pub inactive_header_bg: Color32,
+    pub active_header_fg: Color32,
+    pub inactive_header_fg: Color32,
+    pub cursor_active_bg: Color32,
+    pub cursor_inactive_bg: Color32,
+    pub selected_fg: Color32,
+    pub dir_fg: Color32,
+    pub archive_fg: Color32,
+    pub symlink_fg: Color32,
+    pub hidden_fg: Color32,
+    pub file_fg: Color32,
+    pub muted_fg: Color32,
+    pub border: Color32,
+    pub accent: Color32,
+}
+
+pub const THEME_NAMES: &[&str] = &[
+    "Commander Dark",
+    "Midnight Blue",
+    "Classic Light",
+    "Solarized Dark",
+    "Graphite",
+    "Nord",
+    "Dracula",
+    "Forest",
+    "Ember",
+    "Paper",
+    "Mist",
+    "Solarized Light",
+];
+
+/// A compact theme definition. The selected row and widget tints follow the accent.
+struct ThemeColors {
+    background: u32,
+    surface: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    archive: u32,
+    link: u32,
+}
+
+fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+fn modern(name: &'static str, dark: bool, colors: ThemeColors) -> ThemePalette {
+    let background = rgb(colors.background);
+    let surface = rgb(colors.surface);
+    let text = rgb(colors.text);
+    let muted = rgb(colors.muted);
+    let accent = rgb(colors.accent);
+    ThemePalette {
+        name,
+        dark,
+        panel_bg: background,
+        alt_row_bg: background.lerp_to_gamma(surface, 0.46),
+        active_header_bg: surface.lerp_to_gamma(accent, 0.19),
+        inactive_header_bg: surface,
+        active_header_fg: text,
+        inactive_header_fg: muted,
+        cursor_active_bg: surface.lerp_to_gamma(accent, 0.26),
+        cursor_inactive_bg: surface.lerp_to_gamma(muted, 0.11),
+        selected_fg: if dark {
+            Color32::from_rgb(252, 221, 151)
+        } else {
+            rgb(0x984020)
+        },
+        dir_fg: if dark {
+            accent.lerp_to_gamma(text, 0.34)
+        } else {
+            accent
+        },
+        archive_fg: rgb(colors.archive),
+        symlink_fg: rgb(colors.link),
+        hidden_fg: muted,
+        file_fg: text,
+        muted_fg: muted,
+        border: surface.lerp_to_gamma(muted, 0.28),
+        accent,
+    }
+}
+
+pub fn palette_by_name(name: &str) -> ThemePalette {
+    match name {
+        "Midnight Blue" => ThemePalette {
+            name: "Midnight Blue",
+            dark: true,
+            panel_bg: Color32::from_rgb(10, 25, 68),
+            alt_row_bg: Color32::from_rgb(14, 32, 82),
+            active_header_bg: Color32::from_rgb(14, 116, 144),
+            inactive_header_bg: Color32::from_rgb(20, 42, 92),
+            active_header_fg: Color32::from_rgb(255, 255, 255),
+            inactive_header_fg: Color32::from_rgb(180, 205, 235),
+            cursor_active_bg: Color32::from_rgb(20, 148, 178),
+            cursor_inactive_bg: Color32::from_rgb(30, 56, 115),
+            selected_fg: Color32::from_rgb(255, 230, 80),
+            dir_fg: Color32::from_rgb(255, 255, 255),
+            archive_fg: Color32::from_rgb(253, 164, 175),
+            symlink_fg: Color32::from_rgb(103, 232, 249),
+            hidden_fg: Color32::from_rgb(148, 163, 184),
+            file_fg: Color32::from_rgb(186, 230, 253),
+            muted_fg: Color32::from_rgb(148, 184, 224),
+            border: Color32::from_rgb(56, 108, 176),
+            accent: Color32::from_rgb(250, 204, 21),
+        },
+        "Classic Light" => ThemePalette {
+            name: "Classic Light",
+            dark: false,
+            panel_bg: Color32::from_rgb(252, 253, 255),
+            alt_row_bg: Color32::from_rgb(244, 247, 252),
+            active_header_bg: Color32::from_rgb(37, 99, 235),
+            inactive_header_bg: Color32::from_rgb(226, 232, 240),
+            active_header_fg: Color32::from_rgb(255, 255, 255),
+            inactive_header_fg: Color32::from_rgb(51, 65, 85),
+            cursor_active_bg: Color32::from_rgb(219, 234, 254),
+            cursor_inactive_bg: Color32::from_rgb(226, 232, 240),
+            selected_fg: Color32::from_rgb(220, 38, 38),
+            dir_fg: Color32::from_rgb(15, 23, 42),
+            archive_fg: Color32::from_rgb(180, 83, 9),
+            symlink_fg: Color32::from_rgb(13, 148, 136),
+            hidden_fg: Color32::from_rgb(148, 163, 184),
+            file_fg: Color32::from_rgb(30, 41, 59),
+            muted_fg: Color32::from_rgb(100, 116, 139),
+            border: Color32::from_rgb(203, 213, 225),
+            accent: Color32::from_rgb(37, 99, 235),
+        },
+        "Solarized Dark" => ThemePalette {
+            name: "Solarized Dark",
+            dark: true,
+            panel_bg: Color32::from_rgb(0, 43, 54),
+            alt_row_bg: Color32::from_rgb(7, 54, 66),
+            active_header_bg: Color32::from_rgb(38, 139, 210),
+            inactive_header_bg: Color32::from_rgb(7, 54, 66),
+            active_header_fg: Color32::from_rgb(253, 246, 227),
+            inactive_header_fg: Color32::from_rgb(147, 161, 161),
+            cursor_active_bg: Color32::from_rgb(24, 92, 118),
+            cursor_inactive_bg: Color32::from_rgb(14, 66, 80),
+            selected_fg: Color32::from_rgb(181, 137, 0),
+            dir_fg: Color32::from_rgb(238, 232, 213),
+            archive_fg: Color32::from_rgb(211, 54, 130),
+            symlink_fg: Color32::from_rgb(42, 161, 152),
+            hidden_fg: Color32::from_rgb(101, 123, 131),
+            file_fg: Color32::from_rgb(147, 161, 161),
+            muted_fg: Color32::from_rgb(101, 123, 131),
+            border: Color32::from_rgb(22, 82, 98),
+            accent: Color32::from_rgb(38, 139, 210),
+        },
+        "Graphite" => modern(
+            "Graphite",
+            true,
+            ThemeColors {
+                background: 0x1d2025,
+                surface: 0x292d35,
+                text: 0xe9ecf3,
+                muted: 0xb0b8c7,
+                accent: 0x8ab4ff,
+                archive: 0xf5a6cf,
+                link: 0x76d8cd,
+            },
+        ),
+        "Nord" => modern(
+            "Nord",
+            true,
+            ThemeColors {
+                background: 0x28303e,
+                surface: 0x394456,
+                text: 0xeceff4,
+                muted: 0xb8c8dc,
+                accent: 0x88c0d0,
+                archive: 0xd6a5cb,
+                link: 0xa3d5b3,
+            },
+        ),
+        "Dracula" => modern(
+            "Dracula",
+            true,
+            ThemeColors {
+                background: 0x282735,
+                surface: 0x393448,
+                text: 0xf6f2fc,
+                muted: 0xc4bbd7,
+                accent: 0xbeb0ff,
+                archive: 0xff9bd4,
+                link: 0x86e6b1,
+            },
+        ),
+        "Forest" => modern(
+            "Forest",
+            true,
+            ThemeColors {
+                background: 0x182722,
+                surface: 0x23392f,
+                text: 0xe7f2e9,
+                muted: 0xb2c6b9,
+                accent: 0x88d5aa,
+                archive: 0xebb889,
+                link: 0x8ed6dc,
+            },
+        ),
+        "Ember" => modern(
+            "Ember",
+            true,
+            ThemeColors {
+                background: 0x29221f,
+                surface: 0x3a2d27,
+                text: 0xf8ede3,
+                muted: 0xd2bbae,
+                accent: 0xf5b279,
+                archive: 0xefa4b6,
+                link: 0x9ed4c4,
+            },
+        ),
+        "Paper" => modern(
+            "Paper",
+            false,
+            ThemeColors {
+                background: 0xfaf6ef,
+                surface: 0xede6d9,
+                text: 0x362f29,
+                muted: 0x66584c,
+                accent: 0x85432c,
+                archive: 0x8a3462,
+                link: 0x276752,
+            },
+        ),
+        "Mist" => modern(
+            "Mist",
+            false,
+            ThemeColors {
+                background: 0xf5f8fc,
+                surface: 0xe4edf7,
+                text: 0x25364a,
+                muted: 0x51637a,
+                accent: 0x245b9c,
+                archive: 0x8c3c6a,
+                link: 0x146762,
+            },
+        ),
+        "Solarized Light" => modern(
+            "Solarized Light",
+            false,
+            ThemeColors {
+                background: 0xfdf6e3,
+                surface: 0xeee8d5,
+                text: 0x344e54,
+                muted: 0x50636a,
+                accent: 0x176584,
+                archive: 0x942355,
+                link: 0x1b6d65,
+            },
+        ),
+        _ => ThemePalette {
+            name: "Commander Dark",
+            dark: true,
+            panel_bg: Color32::from_rgb(22, 26, 35),
+            alt_row_bg: Color32::from_rgb(27, 32, 43),
+            active_header_bg: Color32::from_rgb(37, 99, 235),
+            inactive_header_bg: Color32::from_rgb(38, 45, 60),
+            active_header_fg: Color32::from_rgb(255, 255, 255),
+            inactive_header_fg: Color32::from_rgb(168, 179, 200),
+            cursor_active_bg: Color32::from_rgb(36, 72, 138),
+            cursor_inactive_bg: Color32::from_rgb(42, 49, 64),
+            selected_fg: Color32::from_rgb(251, 191, 36),
+            dir_fg: Color32::from_rgb(147, 197, 253),
+            archive_fg: Color32::from_rgb(244, 114, 182),
+            symlink_fg: Color32::from_rgb(94, 234, 212),
+            hidden_fg: Color32::from_rgb(120, 132, 154),
+            file_fg: Color32::from_rgb(226, 232, 240),
+            muted_fg: Color32::from_rgb(148, 163, 184),
+            border: Color32::from_rgb(51, 61, 82),
+            accent: Color32::from_rgb(56, 189, 248),
+        },
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, palette: &ThemePalette) {
+    let mut visuals = if palette.dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    visuals.panel_fill = palette.panel_bg;
+    visuals.window_fill = palette.alt_row_bg;
+    visuals.extreme_bg_color = palette.panel_bg;
+    visuals.faint_bg_color = palette.alt_row_bg;
+    visuals.window_rounding = 12.0.into();
+    visuals.menu_rounding = 8.0.into();
+    visuals.window_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.selection.bg_fill = palette.cursor_active_bg;
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.file_fg);
+    visuals.hyperlink_color = palette.accent;
+
+    let surface = palette.inactive_header_bg;
+    let hover = surface.lerp_to_gamma(palette.accent, 0.16);
+    let pressed = surface.lerp_to_gamma(palette.accent, 0.27);
+    let widgets = &mut visuals.widgets;
+    widgets.noninteractive.bg_fill = palette.alt_row_bg;
+    widgets.noninteractive.weak_bg_fill = palette.alt_row_bg;
+    widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.file_fg);
+    for (widget, fill, border, text) in [
+        (
+            &mut widgets.inactive,
+            surface,
+            palette.border,
+            palette.file_fg,
+        ),
+        (
+            &mut widgets.hovered,
+            hover,
+            palette.accent.gamma_multiply(0.62),
+            palette.file_fg,
+        ),
+        (
+            &mut widgets.active,
+            pressed,
+            palette.accent,
+            palette.file_fg,
+        ),
+        (&mut widgets.open, hover, palette.border, palette.file_fg),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, border);
+        widget.fg_stroke = Stroke::new(1.0_f32, text);
+        widget.rounding = 7.0.into();
+        widget.expansion = 0.0;
+    }
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.button_padding = egui::vec2(9.0, 4.0);
+        style.spacing.interact_size.y = 23.0;
+    });
+}
