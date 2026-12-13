@@ -12,6 +12,15 @@ use std::path::PathBuf;
 
 type SearchReply = (PathBuf, Result<Vec<SearchHit>, String>);
 
+pub(super) fn dialog_window<'open>(
+    ctx: &egui::Context,
+    title: impl Into<egui::WidgetText>,
+) -> egui::Window<'open> {
+    egui::Window::new(title)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
+}
+
 pub enum ActiveDialog {
     CopyMove {
         is_move: bool,
@@ -162,4 +171,61 @@ pub enum ActiveDialog {
     Preferences(Box<crate::ui::preferences::SettingsWindow>),
     About,
     Updates,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dialog_window;
+    use egui::{pos2, vec2, Context, Event, Id, Modifiers, PointerButton, Rect};
+
+    #[test]
+    fn dialogs_start_centered_and_reopen_where_they_were_moved() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let id = Id::new("dialog_position");
+        let render = |title, visible, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    if visible {
+                        dialog_window(ctx, title)
+                            .id(id)
+                            .default_size([360.0, 180.0])
+                            .show(ctx, |ui| {
+                                ui.label("Dialog content");
+                            });
+                    }
+                },
+            );
+            ctx.memory(|memory| memory.area_rect(id)).unwrap()
+        };
+
+        render("First title", true, vec![]);
+        let original = render("First title", true, vec![]);
+        assert!((original.center() - screen.center()).length() < 2.0);
+
+        let grab = pos2(original.center().x, original.top() + 12.0);
+        let moved = grab + vec2(120.0, 70.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(
+            "First title",
+            true,
+            vec![Event::PointerMoved(grab), button(grab, true)],
+        );
+        render("First title", true, vec![Event::PointerMoved(moved)]);
+        let dragged = render("First title", true, vec![button(moved, false)]);
+        assert!((dragged.center() - original.center() - vec2(120.0, 70.0)).length() < 2.0);
+        render("First title", false, vec![]);
+        let reopened = render("Renamed title", true, vec![]);
+        assert_eq!(reopened.center(), dragged.center());
+    }
 }

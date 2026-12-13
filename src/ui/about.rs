@@ -1,4 +1,5 @@
 use crate::i18n::{tr, Lang};
+use crate::ui::dialogs::dialog_window;
 use crate::ui::theme::ThemePalette;
 use egui::{Context, RichText, TextureHandle};
 
@@ -13,13 +14,12 @@ pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> Action {
     let mut open = true;
     let mut close = false;
     let mut check_for_updates = false;
-    egui::Window::new(t("About VeloCommand"))
+    dialog_window(ctx, t("About VeloCommand"))
         .id(egui::Id::new("about_velocommand"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .default_width(465.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some(icon) = app_icon(ctx) {

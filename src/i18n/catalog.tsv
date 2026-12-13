@@ -566,7 +566,13 @@ No proxy	프록시 사용 안 함	プロキシなし	不使用代理	不使用�
 Manual proxy	프록시 직접 지정	プロキシを手動で指定	手动设置代理	手動設定代理
 Proxy URL	프록시 URL	プロキシ URL	代理 URL	代理 URL
 Enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials.	인증 정보가 없는 HTTP, HTTPS 또는 SOCKS5 프록시 URL을 입력하세요.	認証情報を含まない HTTP、HTTPS、または SOCKS5 プロキシ URL を入力してください。	请输入不含身份验证信息的 HTTP、HTTPS 或 SOCKS5 代理 URL。	請輸入不含驗證資訊的 HTTP、HTTPS 或 SOCKS5 代理 URL。
-Downloading update…	업데이트 다운로드 중…	アップデートをダウンロード中…	正在下载更新…	正在下載更新…
-The update will install when you quit VeloCommand.	VeloCommand를 종료하면 업데이트가 설치됩니다.	VeloCommand の終了時にアップデートがインストールされます。	退出 VeloCommand 时将安装更新。	結束 VeloCommand 時將安裝更新。
-Version {0} will install when you quit VeloCommand.	VeloCommand를 종료하면 {0} 버전이 설치됩니다.	VeloCommand の終了時にバージョン {0} がインストールされます。	退出 VeloCommand 时将安装版本 {0}。	結束 VeloCommand 時將安裝版本 {0}。
 Automatic installation is unavailable.	자동 설치를 사용할 수 없습니다.	自動インストールは利用できません。	无法自动安装。	無法自動安裝。
+Check for updates on startup	시작 시 업데이트 확인	起動時にアップデートを確認	启动时检查更新	啟動時檢查更新
+Release Notes	릴리스 노트	リリースノート	发行说明	發行說明
+Update & Restart	지금 업데이트 및 재시작	アップデートして再起動	立即更新并重启	立即更新並重新啟動
+Later	나중에	あとで	稍后	稍後
+Skip This Version	이 버전 건너뛰기	このバージョンをスキップ	跳过此版本	略過此版本
+Downloading and installing the update…	업데이트를 다운로드하고 설치하는 중…	アップデートをダウンロードしてインストール中…	正在下载并安装更新…	正在下載並安裝更新…
+The update is ready. VeloCommand will restart when work is finished.	업데이트가 준비되었습니다. 진행 중인 작업을 마치면 VeloCommand가 재시작됩니다.	アップデートの準備ができました。作業が完了すると VeloCommand が再起動します。	更新已就绪。当前操作完成后，VeloCommand 将重启。	更新已就緒。目前作業完成後，VeloCommand 將重新啟動。
+Could not install the update.	업데이트를 설치할 수 없습니다.	アップデートをインストールできませんでした。	无法安装更新。	無法安裝更新。
+Wait for background transfers to finish before updating.	백그라운드 전송이 끝난 뒤 업데이트하세요.	バックグラウンド転送が完了してからアップデートしてください。	请等待后台传输完成后再更新。	請等待背景傳輸完成後再更新。

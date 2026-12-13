@@ -9,10 +9,10 @@ use std::process::{Command, Output, Stdio};
 const APP_NAME: &str = "VeloCommand.app";
 const APP_ID: &str = "dev.velocommand.filemanager";
 
-pub(in crate::ui) struct PreparedUpdate {
+pub(super) struct PreparedUpdate {
     dmg: File,
     destination: PathBuf,
-    pub(super) version: Version,
+    version: Version,
 }
 
 pub(super) fn current_bundle() -> Option<PathBuf> {
@@ -67,7 +67,7 @@ impl PreparedUpdate {
         })
     }
 
-    pub(super) fn install(mut self) -> io::Result<()> {
+    pub(super) fn install(mut self) -> io::Result<PathBuf> {
         let parent = self
             .destination
             .parent()
@@ -77,7 +77,7 @@ impl PreparedUpdate {
             .cmp_precedence(&bundle_version(&self.destination)?)
             .is_gt()
         {
-            return Ok(());
+            return Ok(self.destination);
         }
         let staging = tempfile::Builder::new()
             .prefix(".velocommand-update-")
@@ -89,7 +89,8 @@ impl PreparedUpdate {
             &staging.path().join(APP_NAME),
             &self.destination,
             &self.version,
-        )
+        )?;
+        Ok(self.destination)
     }
 }
 

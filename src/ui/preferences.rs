@@ -1,6 +1,7 @@
 use crate::core::operations::OverwritePolicy;
 use crate::i18n::{tr, Lang};
 use crate::storage::config::{AppConfig, RemoteProfile, RemoteProtocol, UpdateProxy};
+use crate::ui::dialogs::dialog_window;
 use crate::ui::fonts::monospace_font_names;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{palette_by_name, ThemePalette, THEME_NAMES};
@@ -85,7 +86,7 @@ impl Category {
                 default_background_transfer
             ),
             Self::Editor => fields!(external_editor, quick_view_at_startup),
-            Self::Connections => fields!(remote_profiles, update_proxy),
+            Self::Connections => fields!(remote_profiles, update_proxy, auto_check_updates),
         }
         changed
     }
@@ -151,7 +152,7 @@ impl SettingsWindow {
         let label = |key| tr(lang, key);
         let mut open = true;
         let mut result = SettingsResult::default();
-        egui::Window::new(label("Preferences..."))
+        dialog_window(ctx, label("Preferences..."))
             .id(egui::Id::new("settings_window"))
             .open(&mut open)
             .collapsible(false)
@@ -457,6 +458,10 @@ impl SettingsWindow {
 
     fn show_connections(&mut self, ui: &mut Ui, lang: Lang) {
         let t = |key| tr(lang, key);
+        ui.checkbox(
+            &mut self.draft.auto_check_updates,
+            t("Check for updates on startup"),
+        );
         let proxy = &mut self.draft.update_proxy;
         let mode = match proxy {
             UpdateProxy::Environment => "Use environment settings",

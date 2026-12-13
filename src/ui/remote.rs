@@ -4,6 +4,7 @@ use crate::core::ftps::FtpsSession;
 use crate::core::sftp::SftpSession;
 use crate::i18n::{message, tr, Lang};
 use crate::storage::config::{RemoteProfile, RemoteProtocol as Protocol};
+use crate::ui::dialogs::dialog_window;
 use crate::ui::icons::{file_icon_kind, paint_icon};
 use egui::{Color32, Context, Ui};
 use std::path::{Component, Path, PathBuf};
@@ -491,7 +492,7 @@ impl RemoteBrowser {
         let mut open = true;
         let mut action = None;
         let mut disconnect = false;
-        egui::Window::new(title)
+        dialog_window(ctx, title)
             .open(&mut open)
             .default_size([760.0, 510.0])
             .show(ctx, |ui| {

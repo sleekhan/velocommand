@@ -50,7 +50,7 @@ make build
 # Build the Intel app
 make build-intel
 
-# Package the Apple Silicon app as dist/VeloCommand-1.0.0-arm64.dmg
+# Package the Apple Silicon app as dist/VeloCommand-0.1.4-arm64.dmg
 make dmg
 
 # Run tests in Docker
@@ -67,9 +67,9 @@ For a manual build, enter a `version` such as `1.2.3` to set the app version and
 
 ## Software updates
 
-VeloCommand checks for stable releases at launch and downloads eligible updates in the background. It verifies the release's SHA-256 digest and the app signature, then automatically replaces the app when you quit normally. The next launch uses the new version. You can check again in **Help → Check for Updates…** or **About VeloCommand** and download the DMG from there if automatic installation is unavailable.
+VeloCommand checks for stable releases at launch. When a new version is available, it shows the release notes and offers **Update & Restart**, **Later**, or **Skip This Version**. **Update & Restart** downloads the DMG, verifies its SHA-256 digest and app signature, installs the update, and relaunches VeloCommand. You can also check from **Help → Check for Updates…** or **About VeloCommand**, and download the DMG when automatic installation is unavailable.
 
-The update checker and automatic downloads use the proxy set in **Preferences → Connections**. You can use the process environment, connect directly, or enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials. Manual DMG links open in your browser.
+In **Preferences → Connections**, you can turn off checks at startup and set the proxy used for update checks and downloads. You can use the process environment, connect directly, or enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials. Manual DMG links open in your browser.
 
 To publish an update, open **Actions → macOS build → Run workflow**, select `main`, enter a `version` such as `1.1.0`, and select `publish`. You can also run `gh workflow run macos-build.yml --ref main -f version=1.1.0 -f publish=true`. After both builds pass, the workflow creates `v1.1.0` at the built commit or reuses the tag if it already points to that commit. It then publishes both DMGs and their SHA-256 checksums to [GitHub Releases](https://github.com/sleekhan/velocommand/releases).
 

@@ -19,7 +19,7 @@ use crate::platform::macos_bridge;
 use crate::storage::config::{
     load_config, save_config, AppConfig, BookmarkEntry, RenamePreset, UserCommand,
 };
-use crate::ui::dialogs::ActiveDialog;
+use crate::ui::dialogs::{dialog_window, ActiveDialog};
 use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
@@ -53,6 +53,7 @@ pub struct VeloCommandApp {
     lister: FileViewerState,
     dialog: Option<ActiveDialog>,
     updates: super::updates::UpdateCheck,
+    update_notice_pending: bool,
     cmd_input: String,
     cmd_output: String,
     show_cmd_output: bool,
@@ -94,8 +95,8 @@ impl VeloCommandApp {
         }
         let status_message = tr(lang, "VeloCommand ready").to_string();
         let mut updates = super::updates::UpdateCheck::default();
-        if cfg!(target_os = "macos") {
-            updates.start(&cc.egui_ctx, &config.update_proxy);
+        if cfg!(target_os = "macos") && config.auto_check_updates {
+            updates.start(&cc.egui_ctx, &config.update_proxy, true);
         }
 
         Self {
@@ -115,6 +116,7 @@ impl VeloCommandApp {
             lister: FileViewerState::default(),
             dialog: None,
             updates,
+            update_notice_pending: false,
             cmd_input: String::new(),
             cmd_output: String::new(),
             show_cmd_output: false,
@@ -951,6 +953,10 @@ impl VeloCommandApp {
         }
         if self.dialog.is_some() || ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if matches!(self.dialog, Some(ActiveDialog::Updates)) && self.updates.is_installing()
+                {
+                    return;
+                }
                 if let Some(ActiveDialog::CompareFiles { editor: Some(editor), .. }) = &self.dialog {
                     if editor.changed() {
                         return;
@@ -1610,7 +1616,7 @@ impl VeloCommandApp {
 
             ui.menu_button(self.t("Help"), |ui| {
                 if ui.button(t("Check for Updates…")).clicked() {
-                    self.updates.start(ctx, &self.config.update_proxy);
+                    self.updates.start(ctx, &self.config.update_proxy, false);
                     self.dialog = Some(ActiveDialog::Updates);
                     ui.close_menu();
                 }
@@ -1854,8 +1860,6 @@ impl VeloCommandApp {
             return;
         }
 
-        let border_col = if is_active { pal.accent } else { pal.border };
-
         // Deferred actions from inside pane closure
         let mut trigger_view = false;
         let mut trigger_edit = false;
@@ -1873,7 +1877,7 @@ impl VeloCommandApp {
 
         egui::Frame::none()
             .fill(pal.panel_bg)
-            .stroke(Stroke::new(if is_active { 1.5_f32 } else { 1.0_f32 }, border_col))
+            .stroke(Stroke::new(1.0_f32, pal.border))
             .inner_margin(4.0)
             .show(ui, |ui| {
                 // 1. Tab Bar
@@ -1929,20 +1933,11 @@ impl VeloCommandApp {
                     }
                 }
 
-                // 2. Active Path Header Bar
-                let hdr_bg = if is_active {
-                    pal.active_header_bg
-                } else {
-                    pal.inactive_header_bg
-                };
-                let hdr_fg = if is_active {
-                    pal.active_header_fg
-                } else {
-                    pal.inactive_header_fg
-                };
+                // 2. Path Header Bar
+                let hdr_fg = pal.inactive_header_fg;
 
                 egui::Frame::none()
-                    .fill(hdr_bg)
+                    .fill(pal.inactive_header_bg)
                     .inner_margin(egui::Margin::symmetric(6.0, 3.0))
                     .rounding(7.0)
                     .show(ui, |ui| {
@@ -2661,7 +2656,7 @@ impl VeloCommandApp {
         let mut clear_finished = false;
         let busy = self.transfers.is_busy();
 
-        egui::Window::new(t("Background Transfers"))
+        dialog_window(ctx, t("Background Transfers"))
             .open(&mut open)
             .default_size([760.0, 340.0])
             .resizable(true)
@@ -3080,7 +3075,8 @@ impl VeloCommandApp {
         };
         let mut open = self.lister_open;
         let font_size = self.config.font_size;
-        egui::Window::new(title)
+        dialog_window(ctx, title)
+            .id(egui::Id::new("lister_window"))
             .open(&mut open)
             .default_size([860.0, 580.0])
             .resizable(true)
@@ -3110,10 +3106,9 @@ impl VeloCommandApp {
                 background,
             } => {
                 let title = if *is_move { t("Move (F6)") } else { t("Copy (F5)") };
-                egui::Window::new(title)
+                dialog_window(ctx, title)
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(crate::i18n::message(lang, if *is_move { "Move {0} items to:" } else { "Copy {0} items to:" }, &[&sources.len().to_string()]));
                         ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
@@ -3183,10 +3178,9 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::RenameInPlace { target, new_name } => {
-                egui::Window::new(t("Rename In-Place (⇧ F6)"))
+                dialog_window(ctx, t("Rename In-Place (⇧ F6)"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(t("New name:"));
                         ui.add(egui::TextEdit::singleline(new_name).desired_width(360.0));
@@ -3212,10 +3206,9 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::NewFolder { base_dir, name } => {
-                egui::Window::new(t("New Folder (F7)"))
+                dialog_window(ctx, t("New Folder (F7)"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(t("Folder name (supports nested a/b/c or multiple a|b):"));
                         ui.add(egui::TextEdit::singleline(name).desired_width(380.0));
@@ -3242,10 +3235,9 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::NewFile { base_dir, name } => {
-                egui::Window::new(t("New File (⇧ F4)"))
+                dialog_window(ctx, t("New File (⇧ F4)"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(t("File name:"));
                         ui.add(egui::TextEdit::singleline(name).desired_width(360.0));
@@ -3277,10 +3269,9 @@ impl VeloCommandApp {
                 } else {
                     t("Move to Trash (F8)")
                 };
-                egui::Window::new(title)
+                dialog_window(ctx, title)
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(crate::i18n::message(lang, if *permanent { "Permanently delete {0} selected items?" } else { "Move {0} selected items to the Trash?" }, &[&paths.len().to_string()]));
                         for p in paths.iter().take(6) {
@@ -3320,10 +3311,9 @@ impl VeloCommandApp {
                 } else {
                     t("Unselect Group (-)")
                 };
-                egui::Window::new(title)
+                dialog_window(ctx, title)
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(t("Wildcard pattern (e.g. *.rs;*.toml):"));
                         ui.add(egui::TextEdit::singleline(pattern).desired_width(300.0));
@@ -3356,7 +3346,7 @@ impl VeloCommandApp {
                 let mut save_preset: Option<String> = None;
                 let mut delete_preset: Option<String> = None;
                 let mut open = true;
-                egui::Window::new(t("Multi-Rename Tool (⌘ M)"))
+                dialog_window(ctx, t("Multi-Rename Tool (⌘ M)"))
                     .open(&mut open)
                     .default_size([780.0, 520.0])
                     .resizable(true)
@@ -3563,7 +3553,7 @@ impl VeloCommandApp {
                     }
                 }
 
-                egui::Window::new(t("Find Files (⌥ F7)"))
+                dialog_window(ctx, t("Find Files (⌥ F7)"))
                     .open(&mut open)
                     .default_size([780.0, 540.0])
                     .resizable(true)
@@ -3725,7 +3715,7 @@ impl VeloCommandApp {
             ActiveDialog::NetworkShare { address } => {
                 let mut open = true;
                 let mut connect = false;
-                egui::Window::new(self.t("Connect to SMB Server")).open(&mut open).show(ctx, |ui| {
+                dialog_window(ctx, self.t("Connect to SMB Server")).open(&mut open).show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(address).desired_width(330.0).hint_text("smb://server/share"));
                     connect = ui.button(self.t("Connect")).clicked();
                 });
@@ -3743,7 +3733,7 @@ impl VeloCommandApp {
 
             ActiveDialog::CompareFiles { result, only_diffs, editor, error } => {
                 let mut open = true;
-                let window = egui::Window::new(t("Compare By Content (Diff)"));
+                let window = dialog_window(ctx, t("Compare By Content (Diff)"));
                 let window = if editor.is_some() { window } else { window.open(&mut open) };
                 window
                     .default_size([860.0, 560.0])
@@ -3856,7 +3846,7 @@ impl VeloCommandApp {
                 error,
             } => {
                 let mut open = true;
-                egui::Window::new(t("Synchronize Directories"))
+                dialog_window(ctx, t("Synchronize Directories"))
                     .open(&mut open)
                     .default_size([840.0, 540.0])
                     .resizable(true)
@@ -3934,10 +3924,9 @@ impl VeloCommandApp {
                 output_path,
                 format,
             } => {
-                egui::Window::new(t("Pack Archive (⌥ F5)"))
+                dialog_window(ctx, t("Pack Archive (⌥ F5)"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(crate::i18n::message(lang, "Pack {0} items into an archive:", &[&(sources.len()).to_string()]));
                         ui.add(egui::TextEdit::singleline(output_path).desired_width(440.0));
@@ -3981,10 +3970,9 @@ impl VeloCommandApp {
                 archive_path,
                 dest_dir,
             } => {
-                egui::Window::new(t("Unpack Archive (⌥ F9)"))
+                dialog_window(ctx, t("Unpack Archive (⌥ F9)"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(format!("{} {}", t("Archive:"), archive_path.display()));
                         ui.label(t("Extract to:"));
@@ -4013,7 +4001,7 @@ impl VeloCommandApp {
                 verify_input,
             } => {
                 let mut open = true;
-                egui::Window::new(t("Checksums (CRC32 / MD5 / SHA-256)"))
+                dialog_window(ctx, t("Checksums (CRC32 / MD5 / SHA-256)"))
                     .open(&mut open)
                     .default_size([700.0, 380.0])
                     .resizable(true)
@@ -4054,10 +4042,9 @@ impl VeloCommandApp {
                 dest_dir,
                 chunk_mb,
             } => {
-                egui::Window::new(t("Split File"))
+                dialog_window(ctx, t("Split File"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(format!("{} {}", t("Source:"), source.display()));
                         ui.label(t("Destination directory:"));
@@ -4090,10 +4077,9 @@ impl VeloCommandApp {
                 first_part,
                 dest_file,
             } => {
-                egui::Window::new(t("Combine Files"))
+                dialog_window(ctx, t("Combine Files"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(format!("{} {}", t("Starting from:"), first_part.display()));
                         ui.label(t("Output file:"));
@@ -4128,7 +4114,7 @@ impl VeloCommandApp {
                 let mut select_here: Vec<String> = Vec::new();
                 let current_dir = self.active_pane().tab().current_dir.clone();
 
-                egui::Window::new(t("Find Duplicate Files (⇧ ⌘ D)"))
+                dialog_window(ctx, t("Find Duplicate Files (⇧ ⌘ D)"))
                     .open(&mut open)
                     .default_size([780.0, 540.0])
                     .resizable(true)
@@ -4255,7 +4241,7 @@ impl VeloCommandApp {
             ActiveDialog::History { entries } => {
                 let mut open = true;
                 let mut target: Option<PathBuf> = None;
-                egui::Window::new(t("Directory History (⌥ ↓)"))
+                dialog_window(ctx, t("Directory History (⌥ ↓)"))
                     .open(&mut open)
                     .default_size([560.0, 420.0])
                     .resizable(true)
@@ -4289,7 +4275,7 @@ impl VeloCommandApp {
 
             ActiveDialog::Properties { props } => {
                 let mut open = true;
-                egui::Window::new(t("Properties (⌥ Enter)"))
+                dialog_window(ctx, t("Properties (⌥ Enter)"))
                     .open(&mut open)
                     .default_size([560.0, 420.0])
                     .resizable(true)
@@ -4389,11 +4375,10 @@ impl VeloCommandApp {
             } => {
                 let mut open = true;
                 let mut apply = false;
-                egui::Window::new(t("Change Attributes / Permissions"))
+                dialog_window(ctx, t("Change Attributes / Permissions"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(crate::i18n::message(lang, "{0} items selected", &[&(paths.len()).to_string()]));
                         ui.horizontal(|ui| {
@@ -4489,11 +4474,10 @@ impl VeloCommandApp {
                 error,
             } => {
                 let mut open = true;
-                egui::Window::new(t("Encode / Decode (UUE, Base64)"))
+                dialog_window(ctx, t("Encode / Decode (UUE, Base64)"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(format!("{} {}", t("Source:"), source.display()));
                         ui.horizontal(|ui| {
@@ -4544,7 +4528,7 @@ impl VeloCommandApp {
                 let mut open = true;
                 let mut run_cmd: Option<String> = None;
                 let mut remove_idx: Option<usize> = None;
-                egui::Window::new(t("User Commands"))
+                dialog_window(ctx, t("User Commands"))
                     .open(&mut open)
                     .default_size([600.0, 420.0])
                     .resizable(true)
@@ -4634,7 +4618,7 @@ impl VeloCommandApp {
             } => {
                 let mut open = true;
                 let mut refresh_preview = false;
-                egui::Window::new(t("Print / Export File List"))
+                dialog_window(ctx, t("Print / Export File List"))
                     .open(&mut open)
                     .collapsible(false)
                     .default_size([760.0, 560.0])
@@ -4695,11 +4679,11 @@ impl VeloCommandApp {
 
             ActiveDialog::Comment { dir, name, text, error } => {
                 let mut open = true;
-                egui::Window::new(format!("{} — {}", t("File Comment"), name))
+                dialog_window(ctx, format!("{} — {}", t("File Comment"), name))
+                    .id(egui::Id::new("file_comment"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(t("Description (stored in descript.ion):"));
                         ui.add(egui::TextEdit::multiline(text).desired_width(420.0).desired_rows(4));
@@ -4735,7 +4719,7 @@ impl VeloCommandApp {
 
             ActiveDialog::SelectionFile { save, path } => {
                 let mut open = true;
-                egui::Window::new(if *save {
+                dialog_window(ctx, if *save {
                     t("Save Selection to File")
                 } else {
                     t("Load Selection from File")
@@ -4743,7 +4727,6 @@ impl VeloCommandApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(t("Selection file (one file name per line):"));
                     ui.add(egui::TextEdit::singleline(path).desired_width(460.0));
@@ -4809,7 +4792,7 @@ impl VeloCommandApp {
                 let mut navigate_target: Option<PathBuf> = None;
                 let mut remove_idx: Option<usize> = None;
 
-                egui::Window::new(t("Directory Hotlist (⌘ D)"))
+                dialog_window(ctx, t("Directory Hotlist (⌘ D)"))
                     .open(&mut open)
                     .default_size([520.0, 380.0])
                     .resizable(true)
@@ -4889,14 +4872,27 @@ impl VeloCommandApp {
                     super::about::Action::KeepOpen => {}
                     super::about::Action::Close => keep_open = false,
                     super::about::Action::CheckForUpdates => {
-                        self.updates.start(ctx, &self.config.update_proxy);
+                        self.updates.start(ctx, &self.config.update_proxy, false);
                         dlg = ActiveDialog::Updates;
                     }
                 }
             }
 
             ActiveDialog::Updates => {
-                keep_open = self.updates.show(ctx, lang, &self.config.update_proxy);
+                match self.updates.show(
+                    ctx,
+                    lang,
+                    &self.config.update_proxy,
+                    self.transfers.is_busy(),
+                ) {
+                    super::updates::DialogAction::KeepOpen => {}
+                    super::updates::DialogAction::Close => keep_open = false,
+                    super::updates::DialogAction::Skip(version) => {
+                        self.config.skipped_update_version = Some(version.to_string());
+                        self.config_dirty = true;
+                        keep_open = false;
+                    }
+                }
             }
         }
 
@@ -5038,12 +5034,10 @@ impl eframe::App for VeloCommandApp {
             self.refresh_both();
         }
 
-        if let Some(version) = self.updates.poll(ctx, &self.config.update_proxy) {
-            self.status_message = crate::i18n::message(
-                self.lang,
-                "Version {0} will install when you quit VeloCommand.",
-                &[&version.to_string()],
-            );
+        if let Some(version) = self.updates.poll() {
+            let version = version.to_string();
+            self.update_notice_pending =
+                self.config.skipped_update_version.as_deref() != Some(version.as_str());
         }
 
         self.handle_shortcuts(ctx);
@@ -5096,7 +5090,24 @@ impl eframe::App for VeloCommandApp {
 
         self.render_lister_window(ctx);
         self.render_transfer_window(ctx);
+        if self.update_notice_pending {
+            if !self.config.auto_check_updates || matches!(self.dialog, Some(ActiveDialog::Updates)) {
+                self.update_notice_pending = false;
+            } else if self.dialog.is_none() {
+                self.dialog = Some(ActiveDialog::Updates);
+                self.update_notice_pending = false;
+            }
+        }
         self.render_dialogs(ctx);
+
+        if self.updates.is_installing() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if self.updates.restart_pending().is_some()
+            && !self.transfers.is_busy()
+            && matches!(self.dialog, None | Some(ActiveDialog::Updates))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         if self.config_dirty {
             self.persist_config();
@@ -5109,7 +5120,15 @@ impl eframe::App for VeloCommandApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_config();
-        self.updates.install_on_exit();
+        if let Some(bundle) = self.updates.restart_pending() {
+            if let Err(error) = Command::new("/usr/bin/open")
+                .args(["-n", "-a"])
+                .arg(bundle)
+                .spawn()
+            {
+                eprintln!("Could not restart VeloCommand: {error}");
+            }
+        }
     }
 }
 

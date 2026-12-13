@@ -100,7 +100,7 @@ make build
 # Intel Mac 빌드
 make build-intel
 
-# Apple Silicon 배포 이미지 (dist/VeloCommand-1.0.0-arm64.dmg)
+# Apple Silicon 배포 이미지 (dist/VeloCommand-0.1.4-arm64.dmg)
 make dmg
 
 # Docker 안에서 단위 테스트 실행
@@ -115,9 +115,9 @@ make test
 
 ## 소프트웨어 업데이트
 
-VeloCommand는 실행 시 정식 릴리스를 확인하고, 설치 가능한 새 버전을 백그라운드에서 다운로드합니다. 릴리스의 SHA-256 체크섬과 앱 서명을 검증한 뒤 정상 종료 시 자동으로 앱을 교체합니다. 다음 실행부터 새 버전이 적용됩니다. **도움말 → 업데이트 확인…** 또는 **VeloCommand 정보**에서 다시 확인하거나, 자동 설치가 어려울 때 DMG를 내려받을 수 있습니다.
+VeloCommand는 실행 시 정식 릴리스를 확인합니다. 새 버전이 있으면 릴리스 노트와 함께 **지금 업데이트 및 재시작**, **나중에**, **이 버전 건너뛰기**를 표시합니다. **지금 업데이트 및 재시작**을 누르면 DMG를 내려받아 SHA-256 체크섬과 앱 서명을 검증한 뒤 새 버전을 설치하고 재시작합니다. **도움말 → 업데이트 확인…** 또는 **VeloCommand 정보**에서 다시 확인하거나, 자동 설치가 어려울 때 DMG를 내려받을 수 있습니다.
 
-업데이트 확인과 자동 다운로드에는 **환경설정 → 연결**의 프록시 설정이 적용됩니다. 환경 변수 설정을 사용하거나, 프록시 없이 연결하거나, 인증 정보가 없는 HTTP, HTTPS 또는 SOCKS5 프록시 URL을 직접 입력하세요. 수동 DMG 다운로드 링크는 브라우저에서 열립니다.
+**환경설정 → 연결**에서 시작 시 업데이트 확인 여부와 업데이트에 사용할 프록시를 설정할 수 있습니다. 환경 변수 설정을 사용하거나, 프록시 없이 연결하거나, 인증 정보가 없는 HTTP, HTTPS 또는 SOCKS5 프록시 URL을 직접 입력하세요. 수동 DMG 다운로드 링크는 브라우저에서 열립니다.
 
 새 버전을 배포하려면 **Actions → macOS build → Run workflow**에서 `main`을 선택하고, `version`에 `1.1.0`처럼 입력한 뒤 `publish`를 체크하세요. CLI에서는 `gh workflow run macos-build.yml --ref main -f version=1.1.0 -f publish=true`를 실행하면 됩니다. 두 빌드가 통과하면 빌드한 커밋에 `v1.1.0` 태그를 만들거나 같은 커밋의 기존 태그를 재사용합니다. 두 DMG와 SHA-256 체크섬은 [GitHub Releases](https://github.com/sleekhan/velocommand/releases)에 게시됩니다.
 

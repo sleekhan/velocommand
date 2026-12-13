@@ -1,8 +1,10 @@
 use crate::i18n::{message, tr, Lang};
 use crate::storage::config::UpdateProxy;
+use crate::ui::dialogs::dialog_window;
 use egui::{Context, OpenUrl};
 use semver::Version;
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -16,7 +18,10 @@ const RELEASES: &str = "https://github.com/sleekhan/velocommand/releases";
 pub(super) enum UpdateCheck {
     #[default]
     Idle,
-    Checking(Receiver<Outcome>),
+    Checking {
+        worker: Receiver<Outcome>,
+        notify: bool,
+    },
     Finished(Outcome),
 }
 
@@ -26,6 +31,7 @@ pub(super) enum Outcome {
     Available {
         version: Version,
         release_url: String,
+        notes: String,
         download_url: Option<String>,
         digest: Option<[u8; 32]>,
         installation: Installation,
@@ -34,44 +40,24 @@ pub(super) enum Outcome {
 }
 
 pub(super) enum Installation {
-    Unavailable,
-    Downloading(Receiver<std::io::Result<install::PreparedUpdate>>),
-    Ready(install::PreparedUpdate),
+    Idle,
+    Installing(Receiver<std::io::Result<PathBuf>>),
+    RestartPending(PathBuf),
     Failed,
 }
 
-impl Installation {
-    fn poll(&mut self) -> Option<Version> {
-        let Self::Downloading(worker) = self else {
-            return None;
-        };
-        match worker.try_recv() {
-            Ok(Ok(update)) => {
-                let version = update.version.clone();
-                *self = Self::Ready(update);
-                Some(version)
-            }
-            Ok(Err(error)) => {
-                eprintln!("VeloCommand update preparation failed: {error}");
-                *self = Self::Failed;
-                None
-            }
-            Err(TryRecvError::Disconnected) => {
-                *self = Self::Failed;
-                None
-            }
-            Err(TryRecvError::Empty) => None,
-        }
-    }
+pub(super) enum DialogAction {
+    KeepOpen,
+    Close,
+    Skip(Version),
 }
 
 impl UpdateCheck {
-    pub(super) fn start(&mut self, ctx: &Context, proxy: &UpdateProxy) {
-        if !matches!(self, Self::Checking(_)) && !self.has_pending_update() {
+    pub(super) fn start(&mut self, ctx: &Context, proxy: &UpdateProxy, notify: bool) {
+        if !matches!(self, Self::Checking { .. }) && !self.has_pending_update() {
             let proxy = proxy.clone();
-            *self = Self::Checking(super::startup::background(ctx, "update check", move || {
-                check(&proxy)
-            }));
+            let worker = super::startup::background(ctx, "update check", move || check(&proxy));
+            *self = Self::Checking { worker, notify };
         }
     }
 
@@ -79,75 +65,79 @@ impl UpdateCheck {
         matches!(
             self,
             Self::Finished(Outcome::Available {
-                installation: Installation::Downloading(_) | Installation::Ready(_),
+                installation: Installation::Installing(_) | Installation::RestartPending(_),
                 ..
             })
         )
     }
 
-    pub(super) fn poll(&mut self, ctx: &Context, proxy: &UpdateProxy) -> Option<Version> {
-        if let Self::Checking(worker) = self {
+    pub(super) fn poll(&mut self) -> Option<Version> {
+        if let Self::Checking { worker, notify } = self {
             match worker.try_recv() {
-                Ok(mut result) => {
-                    if let Outcome::Available {
-                        version,
-                        download_url: Some(url),
-                        digest: Some(digest),
-                        installation,
-                        ..
-                    } = &mut result
-                    {
-                        if let Some(destination) = install::current_bundle() {
-                            let (version, url, digest, proxy) =
-                                (version.clone(), url.clone(), *digest, proxy.clone());
-                            *installation = Installation::Downloading(super::startup::background(
-                                ctx,
-                                "update download",
-                                move || {
-                                    install::PreparedUpdate::download(
-                                        destination,
-                                        version,
-                                        &url,
-                                        digest,
-                                        &proxy,
-                                    )
-                                },
-                            ));
-                        }
-                    }
+                Ok(result) => {
+                    let available = match &result {
+                        Outcome::Available { version, .. } if *notify => Some(version.clone()),
+                        _ => None,
+                    };
                     *self = Self::Finished(result);
+                    return available;
                 }
                 Err(TryRecvError::Disconnected) => *self = Self::Finished(Outcome::Failed),
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Self::Finished(Outcome::Available { installation, .. }) = self {
-            return installation.poll();
+            let Installation::Installing(worker) = installation else {
+                return None;
+            };
+            *installation = match worker.try_recv() {
+                Ok(Ok(path)) => Installation::RestartPending(path),
+                Ok(Err(error)) => {
+                    eprintln!("VeloCommand update installation failed: {error}");
+                    Installation::Failed
+                }
+                Err(TryRecvError::Disconnected) => Installation::Failed,
+                Err(TryRecvError::Empty) => return None,
+            };
         }
         None
     }
 
-    pub(super) fn install_on_exit(&mut self) {
-        if let Self::Finished(Outcome::Available { installation, .. }) = self {
-            installation.poll();
-            if let Installation::Ready(update) =
-                std::mem::replace(installation, Installation::Unavailable)
-            {
-                if let Err(error) = update.install() {
-                    eprintln!("VeloCommand update installation failed: {error}");
-                }
-            }
+    pub(super) fn is_installing(&self) -> bool {
+        matches!(
+            self,
+            Self::Finished(Outcome::Available {
+                installation: Installation::Installing(_),
+                ..
+            })
+        )
+    }
+
+    pub(super) fn restart_pending(&self) -> Option<&Path> {
+        match self {
+            Self::Finished(Outcome::Available {
+                installation: Installation::RestartPending(path),
+                ..
+            }) => Some(path),
+            _ => None,
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &Context, lang: Lang, proxy: &UpdateProxy) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        lang: Lang,
+        proxy: &UpdateProxy,
+        busy: bool,
+    ) -> DialogAction {
         let t = |key| tr(lang, key);
         let mut open = true;
         let mut close = false;
         let mut retry = false;
-        egui::Window::new(t("Software Update"))
+        let mut skip = None;
+        let mut install_request = None;
+        dialog_window(ctx, t("Software Update"))
             .id(egui::Id::new("velocommand_software_update"))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
             .resizable(false)
             .default_width(390.0)
@@ -156,7 +146,7 @@ impl UpdateCheck {
                 ui.label(message(lang, "Installed version: {0}", &[CURRENT_VERSION]));
                 ui.add_space(6.0);
                 match self {
-                    Self::Checking(_) | Self::Idle => {
+                    Self::Checking { .. } | Self::Idle => {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(t("Checking for updates…"));
@@ -171,9 +161,10 @@ impl UpdateCheck {
                     Self::Finished(Outcome::Available {
                         version,
                         release_url,
+                        notes,
                         download_url,
+                        digest,
                         installation,
-                        ..
                     }) => {
                         ui.strong(message(
                             lang,
@@ -181,50 +172,110 @@ impl UpdateCheck {
                             &[&version.to_string()],
                         ));
                         match installation {
-                            Installation::Downloading(_) => {
+                            Installation::Installing(_) => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(t("Downloading update…"));
+                                    ui.label(t("Downloading and installing the update…"));
                                 });
                             }
-                            Installation::Ready(_) => {
-                                ui.label(t("The update will install when you quit VeloCommand."));
+                            Installation::RestartPending(_) => {
+                                ui.label(t(
+                                    "The update is ready. VeloCommand will restart when work is finished.",
+                                ));
                             }
-                            Installation::Failed | Installation::Unavailable
-                                if download_url.is_some() =>
-                            {
-                                ui.label(t("Automatic installation is unavailable."));
+                            Installation::Idle | Installation::Failed => {
+                                if !notes.trim().is_empty() {
+                                    ui.strong(t("Release Notes"));
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("update_release_notes")
+                                        .max_height(140.0)
+                                        .show(ui, |ui| {
+                                            ui.label(notes.as_str());
+                                        });
+                                }
+                                if matches!(installation, Installation::Failed) {
+                                    ui.label(t("Could not install the update."));
+                                }
+                                if let Some(url) = download_url {
+                                    if let (Some(digest), Some(destination)) =
+                                        (*digest, install::current_bundle())
+                                    {
+                                        if ui.add_enabled(!busy, egui::Button::new(t("Update & Restart"))).clicked() {
+                                            install_request =
+                                                Some((destination, version.clone(), url.clone(), digest));
+                                        }
+                                        if busy {
+                                            ui.label(t(
+                                                "Wait for background transfers to finish before updating.",
+                                            ));
+                                        }
+                                    } else {
+                                        ui.label(t("Automatic installation is unavailable."));
+                                    }
+                                    if ui.button(t("Download macOS DMG")).clicked() {
+                                        ctx.open_url(OpenUrl::new_tab(url.as_str()));
+                                    }
+                                } else {
+                                    ui.label(t("This release has no DMG for your Mac."));
+                                }
+                                ui.hyperlink_to(t("View release on GitHub"), release_url.as_str());
                             }
-                            _ => {}
                         }
-                        if let Some(url) = download_url {
-                            if ui.button(t("Download macOS DMG")).clicked() {
-                                ctx.open_url(OpenUrl::new_tab(url.as_str()));
-                            }
-                        } else {
-                            ui.label(t("This release has no DMG for your Mac."));
-                        }
-                        ui.hyperlink_to(t("View release on GitHub"), release_url.as_str());
                     }
                     Self::Finished(Outcome::Failed) => {
                         ui.label(t("Could not check for updates."));
                         ui.hyperlink_to(t("View releases on GitHub"), RELEASES);
                     }
                 }
+                if self.has_pending_update() {
+                    return;
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui.button(t("Close")).clicked();
-                        if matches!(self, Self::Finished(_)) && !self.has_pending_update() {
+                        if let Self::Finished(Outcome::Available { version, .. }) = self {
+                            close = ui.button(t("Later")).clicked();
+                            if ui.button(t("Skip This Version")).clicked() {
+                                skip = Some(version.clone());
+                            }
+                        } else {
+                            close = ui.button(t("Close")).clicked();
+                        }
+                        if matches!(self, Self::Finished(_)) {
                             retry = ui.button(t("Check Again")).clicked();
                         }
                     });
                 });
             });
-        if retry {
-            self.start(ctx, proxy);
+        if let Some((destination, version, url, digest)) = install_request {
+            if let Self::Finished(Outcome::Available { installation, .. }) = self {
+                let proxy = proxy.clone();
+                *installation = Installation::Installing(super::startup::background(
+                    ctx,
+                    "install update",
+                    move || {
+                        install::PreparedUpdate::download(
+                            destination,
+                            version,
+                            &url,
+                            digest,
+                            &proxy,
+                        )?
+                        .install()
+                    },
+                ));
+            }
         }
-        open && !close
+        if retry {
+            self.start(ctx, proxy, false);
+        }
+        if let Some(version) = skip {
+            DialogAction::Skip(version)
+        } else if self.has_pending_update() || (open && !close) {
+            DialogAction::KeepOpen
+        } else {
+            DialogAction::Close
+        }
     }
 }
 
@@ -303,6 +354,7 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -360,9 +412,10 @@ fn interpret_response(response: &[u8], current_version: &str, arch: Option<&str>
     Outcome::Available {
         version,
         release_url: format!("{RELEASES}/tag/{tag}"),
+        notes: release.body.unwrap_or_default(),
         download_url: download.map(|(url, _)| url),
         digest,
-        installation: Installation::Unavailable,
+        installation: Installation::Idle,
     }
 }
 
@@ -393,16 +446,17 @@ mod tests {
         let mut update = UpdateCheck::Finished(Outcome::Available {
             version: Version::new(2, 0, 0),
             release_url: RELEASES.into(),
+            notes: String::new(),
             download_url: Some(RELEASES.into()),
             digest: None,
-            installation: Installation::Unavailable,
+            installation: Installation::Idle,
         });
         let available = height(&ctx, "velocommand_software_update", |ctx| {
-            update.show(ctx, Lang::En, &UpdateProxy::Environment);
+            update.show(ctx, Lang::En, &UpdateProxy::Environment, false);
         });
         update = UpdateCheck::Finished(Outcome::UpToDate);
         let up_to_date = height(&ctx, "velocommand_software_update", |ctx| {
-            update.show(ctx, Lang::En, &UpdateProxy::Environment);
+            update.show(ctx, Lang::En, &UpdateProxy::Environment, false);
         });
         let palette = super::super::theme::palette_by_name("Commander Dark");
         let about = height(&ctx, "about_velocommand", |ctx| {
@@ -464,12 +518,64 @@ mod tests {
                 "tag_name": tag,
                 "draft": false,
                 "prerelease": prerelease,
+                "body": "Improved file browsing",
                 "assets": [
                     {"name": "VeloCommand-1.10.0-arm64.dmg", "state": "uploaded", "digest": format!("sha256:{}", "ab".repeat(32))},
                     {"name": "VeloCommand-1.10.0-x86_64.dmg", "state": "open"}
                 ]
             })
         )
+    }
+
+    #[test]
+    fn new_release_notifies_once_at_startup_and_waits_for_user_action() {
+        let (sender, worker) = std::sync::mpsc::channel();
+        let result = interpret_response(
+            response("v1.10.0", false).as_bytes(),
+            "1.9.0",
+            Some("arm64"),
+        );
+        assert!(sender.send(result).is_ok());
+        let mut update = UpdateCheck::Checking {
+            worker,
+            notify: true,
+        };
+        assert_eq!(update.poll(), Some(Version::new(1, 10, 0)));
+        assert!(matches!(&update, UpdateCheck::Finished(Outcome::Available {
+            notes, installation: Installation::Idle, ..
+        }) if notes == "Improved file browsing"));
+        assert_eq!(update.poll(), None);
+        assert!(update.restart_pending().is_none());
+    }
+
+    #[test]
+    fn restart_is_requested_only_after_installation_succeeds() {
+        let path = PathBuf::from("/Applications/VeloCommand.app");
+        for result in [
+            Err(std::io::Error::other("installation failed")),
+            Ok(path.clone()),
+        ] {
+            let (sender, worker) = std::sync::mpsc::channel();
+            let mut update = UpdateCheck::Finished(Outcome::Available {
+                version: Version::new(2, 0, 0),
+                release_url: RELEASES.into(),
+                notes: String::new(),
+                download_url: None,
+                digest: None,
+                installation: Installation::Installing(worker),
+            });
+            update.poll();
+            assert!(update.is_installing());
+            assert!(update.restart_pending().is_none());
+            let successful = result.is_ok();
+            assert!(sender.send(result).is_ok());
+            update.poll();
+            assert!(!update.is_installing());
+            assert_eq!(
+                update.restart_pending(),
+                successful.then_some(path.as_path())
+            );
+        }
     }
 
     #[test]
