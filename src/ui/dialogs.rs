@@ -2,15 +2,20 @@ use crate::core::archive::ArchiveFormat;
 use crate::core::diff::{ComparisonEditor, FileDiffResult, SyncEntry};
 use crate::core::duplicates::{DuplicateGroup, DuplicateQuery};
 use crate::core::encode::EncodeFormat;
+use crate::core::fs_entry::FileEntry;
 use crate::core::fs_meta::FileProperties;
 use crate::core::multi_rename::{MultiRenameConfig, RenamePreviewItem};
 use crate::core::operations::OverwritePolicy;
 use crate::core::search::{SearchHit, SearchQuery};
 use crate::core::tools::FileChecksums;
+use crate::i18n::{message, Lang};
+use crate::ui::icons::{file_icon_kind, paint_icon, IconKind};
 use crate::ui::remote::RemoteBrowser;
+use crate::ui::theme::ThemePalette;
 use std::path::PathBuf;
 
 type SearchReply = (PathBuf, Result<Vec<SearchHit>, String>);
+type RenamePreviewReply = Result<Vec<RenamePreviewItem>, String>;
 
 pub(super) fn dialog_window<'open>(
     ctx: &egui::Context,
@@ -21,10 +26,106 @@ pub(super) fn dialog_window<'open>(
         .default_pos(ctx.screen_rect().center())
 }
 
+pub struct FileTarget {
+    pub path: PathBuf,
+    icon: IconKind,
+}
+
+impl From<&FileEntry> for FileTarget {
+    fn from(entry: &FileEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            icon: file_icon_kind(
+                false,
+                entry.is_dir,
+                entry.is_symlink,
+                entry.is_archive,
+                &entry.extension,
+            ),
+        }
+    }
+}
+
+pub(super) fn target_list(
+    ui: &mut egui::Ui,
+    targets: &[FileTarget],
+    lang: Lang,
+    palette: &ThemePalette,
+) {
+    ui.strong(message(
+        lang,
+        "{0} items selected",
+        &[&targets.len().to_string()],
+    ));
+    egui::Frame::none()
+        .stroke(egui::Stroke::new(1.0_f32, palette.border))
+        .rounding(6.0)
+        .inner_margin(5.0)
+        .show(ui, |ui| {
+            ui.set_min_width(380.0);
+            egui::ScrollArea::vertical()
+                .max_height(174.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, 35.0, targets.len(), |ui, rows| {
+                    for index in rows {
+                        let target = &targets[index];
+                        egui::Frame::none()
+                            .fill(palette.alt_row_bg)
+                            .rounding(4.0)
+                            .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.set_min_height(31.0);
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(23.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        rect,
+                                        target.icon,
+                                        palette.file_fg,
+                                        palette.accent,
+                                    );
+                                    ui.vertical(|ui| {
+                                        let name = target
+                                            .path
+                                            .file_name()
+                                            .unwrap_or(target.path.as_os_str());
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(name.to_string_lossy())
+                                                    .strong(),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if let Some(parent) = target.path.parent() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(
+                                                        parent.display().to_string(),
+                                                    )
+                                                    .small()
+                                                    .color(palette.muted_fg),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                });
+                            })
+                            .response
+                            .on_hover_text(target.path.display().to_string());
+                    }
+                });
+        });
+}
+
 pub enum ActiveDialog {
     CopyMove {
         is_move: bool,
-        sources: Vec<PathBuf>,
+        sources: Vec<FileTarget>,
         dest_dir: String,
         policy: OverwritePolicy,
         background: bool,
@@ -42,7 +143,7 @@ pub enum ActiveDialog {
         name: String,
     },
     DeleteConfirm {
-        paths: Vec<PathBuf>,
+        paths: Vec<FileTarget>,
         permanent: bool,
     },
     SelectPattern {
@@ -54,6 +155,8 @@ pub enum ActiveDialog {
         config: MultiRenameConfig,
         preview: Vec<RenamePreviewItem>,
         preview_error: Option<String>,
+        preview_worker: Option<std::sync::mpsc::Receiver<RenamePreviewReply>>,
+        preview_dirty: bool,
         last_undo: Vec<(PathBuf, PathBuf)>,
         preset_name: String,
     },

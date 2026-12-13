@@ -6,6 +6,7 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -27,6 +28,7 @@ pub struct FileViewerState {
     pub error: Option<String>,
     pub search_query: String,
     pub wrap_lines: bool,
+    loading: Option<Receiver<FileViewerState>>,
 }
 
 impl Default for FileViewerState {
@@ -44,6 +46,7 @@ impl Default for FileViewerState {
             error: None,
             search_query: String::new(),
             wrap_lines: false,
+            loading: None,
         }
     }
 }
@@ -53,6 +56,17 @@ impl FileViewerState {
         if self.path.as_deref() == Some(path) {
             return;
         }
+        let path = path.to_path_buf();
+        self.path = Some(path.clone());
+        let textures = ctx.clone();
+        self.loading = Some(super::startup::background(ctx, "preview", move || {
+            let mut viewer = Self::default();
+            viewer.read_path(&textures, &path);
+            viewer
+        }));
+    }
+
+    fn read_path(&mut self, ctx: &egui::Context, path: &Path) {
         self.path = Some(path.to_path_buf());
         self.text_content.clear();
         self.hex_content.clear();
@@ -158,6 +172,30 @@ impl FileViewerState {
         if self.path.as_ref() == Some(&label) {
             return;
         }
+        self.path = Some(label.clone());
+        let (textures, archive, member) = (
+            ctx.clone(),
+            archive_path.to_path_buf(),
+            internal_path.to_owned(),
+        );
+        self.loading = Some(super::startup::background(
+            ctx,
+            "archive preview",
+            move || {
+                let mut viewer = Self::default();
+                viewer.read_archive_entry(&textures, &archive, &member, label);
+                viewer
+            },
+        ));
+    }
+
+    fn read_archive_entry(
+        &mut self,
+        ctx: &egui::Context,
+        archive_path: &Path,
+        internal_path: &str,
+        label: PathBuf,
+    ) {
         match crate::core::archive::read_archive_entry(
             archive_path,
             internal_path,
@@ -187,6 +225,7 @@ impl FileViewerState {
         bytes: Vec<u8>,
         total_size: u64,
     ) {
+        self.loading = None;
         self.load_bytes_internal(ctx, label.to_path_buf(), bytes, total_size, false);
     }
 
@@ -247,6 +286,26 @@ impl FileViewerState {
 
     pub fn render_body(&mut self, ui: &mut egui::Ui, font_size: f32, lang: Lang) {
         let t = |key| tr(lang, key);
+        if let Some(worker) = &self.loading {
+            match worker.try_recv() {
+                Ok(mut loaded) => {
+                    loaded.wrap_lines = self.wrap_lines;
+                    loaded.search_query = std::mem::take(&mut self.search_query);
+                    *self = loaded;
+                }
+                Err(TryRecvError::Empty) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(t("Loading preview…"));
+                    });
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.loading = None;
+                    self.error = Some(t("Operation interrupted.").into());
+                }
+            }
+        }
         if let Some(ref err) = self.error {
             ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
             return;

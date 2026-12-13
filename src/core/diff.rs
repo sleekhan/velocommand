@@ -71,6 +71,7 @@ fn first_byte_difference(left: &Path, right: &Path) -> Result<Option<u64>, Strin
     }
 }
 
+#[derive(Clone)]
 pub struct ComparisonEditor {
     pub path: PathBuf,
     original: String,

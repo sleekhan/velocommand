@@ -6,6 +6,18 @@ use walkdir::WalkDir;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+pub fn read_mode(path: &Path) -> std::io::Result<u32> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    return Ok(metadata.permissions().mode());
+    #[cfg(not(unix))]
+    return Ok(if metadata.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    });
+}
+
 /// Detailed metadata shown by the Total Commander style "Properties" dialog.
 #[derive(Debug, Clone)]
 pub struct FileProperties {

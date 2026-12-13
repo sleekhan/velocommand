@@ -19,7 +19,7 @@ use crate::platform::macos_bridge;
 use crate::storage::config::{
     load_config, save_config, AppConfig, BookmarkEntry, RenamePreset, UserCommand,
 };
-use crate::ui::dialogs::{dialog_window, ActiveDialog};
+use crate::ui::dialogs::{dialog_window, target_list, ActiveDialog, FileTarget};
 use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
@@ -33,8 +33,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+type WorkResult = Box<dyn FnOnce(&mut VeloCommandApp) + Send>;
+
+struct ForegroundWork {
+    label: &'static str,
+    result: Receiver<WorkResult>,
+    progress: Receiver<operations::CopyProgress>,
+    latest: Option<operations::CopyProgress>,
+}
 
 pub struct VeloCommandApp {
     config: AppConfig,
@@ -52,6 +61,7 @@ pub struct VeloCommandApp {
     lister_open: bool,
     lister: FileViewerState,
     dialog: Option<ActiveDialog>,
+    foreground_work: Option<ForegroundWork>,
     updates: super::updates::UpdateCheck,
     update_notice_pending: bool,
     cmd_input: String,
@@ -115,6 +125,7 @@ impl VeloCommandApp {
             lister_open: false,
             lister: FileViewerState::default(),
             dialog: None,
+            foreground_work: None,
             updates,
             update_notice_pending: false,
             cmd_input: String::new(),
@@ -136,6 +147,120 @@ impl VeloCommandApp {
 
     fn t(&self, key: &'static str) -> &'static str {
         tr(self.lang, key)
+    }
+
+    fn run_work<T: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        label: &'static str,
+        job: impl FnOnce(Sender<operations::CopyProgress>) -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        if self.foreground_work.is_some() {
+            return;
+        }
+        let (sender, progress) = mpsc::channel();
+        let result = startup::background(ctx, label, move || {
+            let value = job(sender);
+            Box::new(move |app: &mut Self| apply(app, value)) as WorkResult
+        });
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+        self.foreground_work = Some(ForegroundWork {
+            label,
+            result,
+            progress,
+            latest: None,
+        });
+    }
+
+    fn poll_work(&mut self) {
+        let Some(work) = &mut self.foreground_work else {
+            return;
+        };
+        if let Some(progress) = work.progress.try_iter().last() {
+            work.latest = Some(progress);
+        }
+        match work.result.try_recv() {
+            Ok(apply) => {
+                self.foreground_work = None;
+                apply(self);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.foreground_work = None;
+                self.status_message = self.t("Operation interrupted.").into();
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn run_file_work(
+        &mut self,
+        ctx: &egui::Context,
+        label: &'static str,
+        job: impl FnOnce(Sender<operations::CopyProgress>) -> Result<String, String> + Send + 'static,
+    ) {
+        self.run_work(ctx, label, job, |app, result| {
+            match result {
+                Ok(message) => {
+                    app.status_message = message;
+                    app.log_op(app.status_message.clone());
+                }
+                Err(error) => app.status_message = error,
+            }
+            app.refresh_both();
+        });
+    }
+
+    fn render_work(&self, ctx: &egui::Context) {
+        let Some(work) = &self.foreground_work else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("operation_progress"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen, Sense::click_and_drag());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+                let content = egui::Rect::from_center_size(screen.center(), egui::vec2(430.0, 112.0));
+                let mut card = ui.new_child(egui::UiBuilder::new().max_rect(content));
+                egui::Frame::popup(card.style()).inner_margin(16.0).show(&mut card, |ui| {
+                    ui.set_width(398.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.heading(self.t(work.label));
+                    });
+                    ui.add_space(6.0);
+                    if let Some(progress) = &work.latest {
+                        let ratio = if progress.total_bytes > 0 {
+                            progress.processed_bytes as f64 / progress.total_bytes as f64
+                        } else if progress.total_items > 0 {
+                            progress.processed_items as f64 / progress.total_items as f64
+                        } else {
+                            return;
+                        };
+                        // Completion is confirmed by the worker, after the final file is committed.
+                        ui.add(egui::ProgressBar::new(ratio.min(0.99) as f32).show_percentage());
+                        if let Some((path, name)) = progress.current.as_deref()
+                            .and_then(|path| path.file_name().map(|name| (path, name)))
+                        {
+                            ui.add(egui::Label::new(name.to_string_lossy()).truncate())
+                                .on_hover_text(path.display().to_string());
+                        }
+                        if progress.total_bytes > 0 {
+                            let processed = progress.processed_bytes.min(progress.total_bytes);
+                            ui.small(format!("{} / {}", format_size(processed), format_size(progress.total_bytes)));
+                        } else {
+                            ui.small(format!("{} / {}", progress.processed_items.min(progress.total_items), progress.total_items));
+                        }
+                    }
+                });
+            });
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
 
     fn reload_fonts(&mut self, ctx: &egui::Context) {
@@ -212,42 +337,46 @@ impl VeloCommandApp {
     }
 
     /// Execute a user-defined command in the active directory and capture its output.
-    fn run_user_command(&mut self, command: &str) {
-        let cmd = command.trim();
-        if cmd.is_empty() {
-            return;
+    fn run_user_command(&mut self, ctx: &egui::Context, command: &str) {
+        let command = command.trim();
+        if !command.is_empty() {
+            self.run_shell_command(ctx, command.to_owned(), true);
         }
+    }
+
+    fn run_shell_command(&mut self, ctx: &egui::Context, command: String, from_menu: bool) {
         let cwd = self.active_pane().tab().current_dir.clone();
-        self.log_op(format!("User command in {}: {}", cwd.display(), cmd));
-        match Command::new("/bin/zsh")
-            .arg("-lc")
-            .arg(cmd)
-            .current_dir(&cwd)
-            .output()
-        {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                self.cmd_output = format!(
-                    "$ {}\n{}{}",
-                    cmd,
-                    stdout,
-                    if stderr.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n[stderr]\n{}", stderr)
-                    }
-                );
-                self.show_cmd_output = true;
-                self.status_message = crate::i18n::message(self.lang, "User command exited with {0}", &[&(out.status).to_string()]);
-                self.log_op(format!("User command finished: {}", out.status));
-                self.refresh_both();
-            }
-            Err(e) => {
-                self.status_message = crate::i18n::message(self.lang, "Failed to run command: {0}", &[&(e).to_string()]);
-                self.log_op(format!("User command failed: {}", e));
-            }
+        if from_menu {
+            self.log_op(format!("User command in {}: {}", cwd.display(), command));
         }
+        self.run_work(ctx, "Running command…", move |_| {
+            let result = Command::new("/bin/zsh").arg("-lc").arg(&command).current_dir(cwd).output();
+            (command, result)
+        }, move |app, (command, result)| {
+            match result {
+                Ok(output) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stderr = if stderr.is_empty() { String::new() } else { format!("\n[stderr]\n{stderr}") };
+                    app.cmd_output = format!("$ {command}\n{stdout}{stderr}");
+                    app.show_cmd_output = true;
+                    let label = if from_menu { "User command exited with {0}" } else { "Command exited with {0}" };
+                    app.status_message = crate::i18n::message(app.lang, label, &[&output.status.to_string()]);
+                    if from_menu {
+                        app.log_op(format!("User command finished: {}", output.status));
+                    } else {
+                        app.cmd_input.clear();
+                    }
+                    app.refresh_both();
+                }
+                Err(error) => {
+                    app.status_message = crate::i18n::message(app.lang, "Failed to run command: {0}", &[&error.to_string()]);
+                    if from_menu {
+                        app.log_op(format!("User command failed: {error}"));
+                    }
+                }
+            }
+        });
     }
 
     // ---- Core Actions ----
@@ -287,7 +416,7 @@ impl VeloCommandApp {
     }
 
     fn action_open_copy_move(&mut self, is_move: bool) {
-        let sources = self.active_pane().tab().target_paths();
+        let sources: Vec<_> = self.active_pane().tab().target_entries().into_iter().map(FileTarget::from).collect();
         if sources.is_empty() {
             self.status_message = self.t("No files selected.").to_string();
             return;
@@ -343,44 +472,55 @@ impl VeloCommandApp {
         });
     }
 
-    fn action_open_delete(&mut self, permanent: bool) {
-        let paths = self.active_pane().tab().target_paths();
+    fn action_open_delete(&mut self, ctx: &egui::Context, permanent: bool) {
+        let paths: Vec<_> = self.active_pane().tab().target_entries().into_iter().map(FileTarget::from).collect();
         if paths.is_empty() {
             return;
         }
         self.snapshot_active_selection();
         if !self.config.confirm_delete && !permanent {
-            let summary = operations::delete_paths(&paths, false);
-            self.status_message = format!(
-                "Moved to Trash: {} files, {} dirs",
-                summary.files_processed, summary.dirs_processed
-            );
-            self.log_op(format!(
-                "Moved to Trash: {} files, {} dirs",
-                summary.files_processed, summary.dirs_processed
-            ));
-            self.refresh_both();
+            self.run_delete(ctx, paths.into_iter().map(|target| target.path).collect(), false);
         } else {
             self.dialog = Some(ActiveDialog::DeleteConfirm { paths, permanent });
         }
     }
 
-    fn action_open_multi_rename(&mut self) {
+    fn run_delete(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, permanent: bool) {
+        self.run_work(ctx, if permanent { "Deleting files…" } else { "Moving items to Trash…" },
+            move |_| operations::delete_paths(&paths, permanent),
+            |app, summary| {
+                app.status_message = if let Some(error) = summary.errors.first() {
+                    format!("Delete error: {error}")
+                } else {
+                    format!("Deleted {} files, {} dirs", summary.files_processed, summary.dirs_processed)
+                };
+                app.log_op(app.status_message.clone());
+                app.refresh_both();
+            },
+        );
+    }
+
+    fn action_open_multi_rename(&mut self, ctx: &egui::Context) {
         let paths = self.active_pane().tab().target_paths();
         if paths.is_empty() {
             self.status_message = self.t("Select files for Multi-Rename Tool.").to_string();
             return;
         }
-        let config = MultiRenameConfig::default();
-        let preview = multi_rename::build_rename_preview(&paths, &config).unwrap_or_default();
         self.snapshot_active_selection();
-        self.dialog = Some(ActiveDialog::MultiRename {
-            paths,
-            config,
-            preview,
-            preview_error: None,
-            last_undo: Vec::new(),
-            preset_name: String::new(),
+        self.run_work(ctx, "Preparing rename preview…", move |_| {
+            let config = MultiRenameConfig::default();
+            let preview = multi_rename::build_rename_preview(&paths, &config);
+            (paths, config, preview)
+        }, |app, (paths, config, result)| {
+            let (preview, preview_error) = match result {
+                Ok(preview) => (preview, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            app.dialog = Some(ActiveDialog::MultiRename {
+                paths, config, preview, preview_error,
+                preview_worker: None, preview_dirty: false,
+                last_undo: Vec::new(), preset_name: String::new(),
+            });
         });
     }
 
@@ -421,33 +561,36 @@ impl VeloCommandApp {
         });
     }
 
-    fn action_show_properties(&mut self) {
+    fn action_show_properties(&mut self, ctx: &egui::Context) {
         let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
             return;
         };
         if entry.is_parent {
             return;
         }
-        match fs_meta::read_properties(&entry.path) {
-            Ok(props) => self.dialog = Some(ActiveDialog::Properties { props }),
-            Err(e) => self.status_message = e,
-        }
+        self.run_work(ctx, "Reading properties…", move |_| fs_meta::read_properties(&entry.path),
+            |app, result| match result {
+                Ok(props) => app.dialog = Some(ActiveDialog::Properties { props }),
+                Err(error) => app.status_message = error,
+            },
+        );
     }
 
-    fn action_open_attributes(&mut self) {
+    fn action_open_attributes(&mut self, ctx: &egui::Context) {
         let paths = self.active_pane().tab().target_paths();
         if paths.is_empty() {
             return;
         }
-        let mode = fs_meta::read_properties(&paths[0])
-            .map(|p| p.mode)
-            .unwrap_or(0o644);
         self.snapshot_active_selection();
-        self.dialog = Some(ActiveDialog::Attributes {
-            paths,
-            mode,
-            mode_text: fs_meta::mode_to_octal(mode),
-            recursive: false,
+        self.run_work(ctx, "Reading properties…", move |_| {
+            (fs_meta::read_mode(&paths[0]).unwrap_or(0o644), paths)
+        }, |app, (mode, paths)| {
+            app.dialog = Some(ActiveDialog::Attributes {
+                paths,
+                mode,
+                mode_text: fs_meta::mode_to_octal(mode),
+                recursive: false,
+            });
         });
     }
 
@@ -650,7 +793,7 @@ impl VeloCommandApp {
         }
     }
 
-    fn action_compare_by_content(&mut self) {
+    fn action_compare_by_content(&mut self, ctx: &egui::Context) {
         let active_paths = self.active_pane().tab().target_paths();
         let (left_p, right_p) = if active_paths.len() >= 2 {
             (active_paths[0].clone(), active_paths[1].clone())
@@ -666,17 +809,12 @@ impl VeloCommandApp {
                 }
             }
         };
-        match diff::compare_files(&left_p, &right_p) {
-            Ok(result) => {
-                self.dialog = Some(ActiveDialog::CompareFiles {
-                    result,
-                    only_diffs: false,
-                    editor: None,
-                    error: None,
-                });
-            }
-            Err(e) => self.status_message = e,
-        }
+        self.run_work(ctx, "Comparing files…", move |_| diff::compare_files(&left_p, &right_p),
+            |app, result| match result {
+                Ok(result) => app.dialog = Some(ActiveDialog::CompareFiles { result, only_diffs: false, editor: None, error: None }),
+                Err(error) => app.status_message = error,
+            },
+        );
     }
 
     fn action_open_sync_dirs(&mut self) {
@@ -751,7 +889,7 @@ impl VeloCommandApp {
         });
     }
 
-    fn action_checksums(&mut self) {
+    fn action_checksums(&mut self, ctx: &egui::Context) {
         let paths: Vec<PathBuf> = self
             .active_pane()
             .tab()
@@ -763,19 +901,24 @@ impl VeloCommandApp {
             self.status_message = self.t("Select at least one file for checksums.").to_string();
             return;
         }
-        let mut results = Vec::new();
-        for p in paths {
-            match tools::compute_checksums(&p) {
-                Ok(c) => results.push(c),
-                Err(e) => self.status_message = e,
+        self.run_work(ctx, "Calculating checksums…", move |_| {
+            let mut results = Vec::new();
+            let mut error = None;
+            for path in paths {
+                match tools::compute_checksums(&path) {
+                    Ok(result) => results.push(result),
+                    Err(reason) => error = Some(reason),
+                }
             }
-        }
-        if !results.is_empty() {
-            self.dialog = Some(ActiveDialog::Checksums {
-                results,
-                verify_input: String::new(),
-            });
-        }
+            (results, error)
+        }, |app, (results, error)| {
+            if let Some(reason) = error {
+                app.status_message = reason;
+            }
+            if !results.is_empty() {
+                app.dialog = Some(ActiveDialog::Checksums { results, verify_input: String::new() });
+            }
+        });
     }
 
     fn action_open_split(&mut self) {
@@ -884,7 +1027,7 @@ impl VeloCommandApp {
         );
     }
 
-    fn run_command_line(&mut self) {
+    fn run_command_line(&mut self, ctx: &egui::Context) {
         let cmd = self.cmd_input.trim().to_string();
         if cmd.is_empty() {
             return;
@@ -914,39 +1057,13 @@ impl VeloCommandApp {
             return;
         }
 
-        match Command::new("/bin/zsh")
-            .arg("-lc")
-            .arg(&cmd)
-            .current_dir(&cwd)
-            .output()
-        {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                self.cmd_output = format!(
-                    "$ {}\n{}{}",
-                    cmd,
-                    stdout,
-                    if stderr.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n[stderr]\n{}", stderr)
-                    }
-                );
-                self.show_cmd_output = true;
-                self.status_message = crate::i18n::message(self.lang, "Command exited with {0}", &[&(out.status).to_string()]);
-                self.cmd_input.clear();
-                self.refresh_both();
-            }
-            Err(e) => {
-                self.status_message = crate::i18n::message(self.lang, "Failed to run command: {0}", &[&(e).to_string()]);
-            }
-        }
+        self.run_shell_command(ctx, cmd, false);
     }
 
     // ---- Keyboard Shortcuts ----
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.foreground_work.is_some() { return; }
         if self.dialog.is_none() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
             self.open_preferences();
             return;
@@ -1128,7 +1245,7 @@ impl VeloCommandApp {
             self.config_dirty = true;
         }
         if toggle_space {
-            self.active_pane_mut().tab_mut().toggle_select_current(true);
+            self.active_pane_mut().tab_mut().toggle_select_current(ctx, true);
         }
 
         if let Some(k) = action_key {
@@ -1142,8 +1259,8 @@ impl VeloCommandApp {
                 "SF6" => self.action_open_rename(),
                 "F7" => self.action_open_mkdir(),
                 "AF7" | "FIND" => self.action_open_find_files(),
-                "F8" => self.action_open_delete(false),
-                "SF8" => self.action_open_delete(true),
+                "F8" => self.action_open_delete(ctx, false),
+                "SF8" => self.action_open_delete(ctx, true),
                 "AF9" => self.action_open_unpack(),
                 "REFRESH" => self.refresh_both(),
                 "NEWTAB" => {
@@ -1167,7 +1284,7 @@ impl VeloCommandApp {
                         new_path: dir.to_string_lossy().into_owned(),
                     });
                 }
-                "MULTIRENAME" => self.action_open_multi_rename(),
+                "MULTIRENAME" => self.action_open_multi_rename(ctx),
                 "QUICKVIEW" => self.quick_view = !self.quick_view,
                 "SELECTALL" => self.active_pane_mut().tab_mut().select_all(),
                 "HIDDEN" => {
@@ -1195,7 +1312,7 @@ impl VeloCommandApp {
                 "BRANCH" => self.action_toggle_branch(),
                 "DUPLICATES" => self.action_open_duplicates(),
                 "ENCODE" => self.action_open_encode(),
-                "PROPERTIES" => self.action_show_properties(),
+                "PROPERTIES" => self.action_show_properties(ctx),
                 "HISTORY" => self.action_open_history(),
                 "RESTORESELECTION" => self.action_restore_selection(),
                 "TREE" => {
@@ -1252,11 +1369,11 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 if ui.button(format!("{} (Delete / F8)", self.t("Delete (Trash)"))).clicked() {
-                    self.action_open_delete(false);
+                    self.action_open_delete(ctx, false);
                     ui.close_menu();
                 }
                 if ui.button(format!("{} (⇧ F8)", self.t("Delete Permanently"))).clicked() {
-                    self.action_open_delete(true);
+                    self.action_open_delete(ctx, true);
                     ui.close_menu();
                 }
                 ui.separator();
@@ -1270,11 +1387,11 @@ impl VeloCommandApp {
                 }
                 ui.separator();
                 if ui.button(format!("{} (⌘ M)", self.t("Multi-Rename Tool..."))).clicked() {
-                    self.action_open_multi_rename();
+                    self.action_open_multi_rename(ctx);
                     ui.close_menu();
                 }
                 if ui.button(self.t("Compare By Content...")).clicked() {
-                    self.action_compare_by_content();
+                    self.action_compare_by_content(ctx);
                     ui.close_menu();
                 }
                 if ui.button(self.t("Split File...")).clicked() {
@@ -1286,7 +1403,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 if ui.button(self.t("Calculate Checksums...")).clicked() {
-                    self.action_checksums();
+                    self.action_checksums(ctx);
                     ui.close_menu();
                 }
                 if ui.button(self.t("Print / Export File List...")).clicked() {
@@ -1295,11 +1412,11 @@ impl VeloCommandApp {
                 }
                 ui.separator();
                 if ui.button(format!("{} (⌥ Enter)", self.t("Properties..."))).clicked() {
-                    self.action_show_properties();
+                    self.action_show_properties(ctx);
                     ui.close_menu();
                 }
                 if ui.button(self.t("Change Attributes / Permissions...")).clicked() {
-                    self.action_open_attributes();
+                    self.action_open_attributes(ctx);
                     ui.close_menu();
                 }
                 if ui.button(format!("{} (⇧ ⌘ E)", self.t("Encode / Decode (UUE, Base64)..."))).clicked() {
@@ -1459,7 +1576,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 if ui.button(self.t("Calculate Dir Size")).clicked() {
-                    self.active_pane_mut().tab_mut().calc_current_dir_size();
+                    self.active_pane_mut().tab_mut().calc_current_dir_size(ctx);
                     ui.close_menu();
                 }
                 ui.separator();
@@ -1653,13 +1770,13 @@ impl VeloCommandApp {
                 self.action_open_duplicates();
             }
             if toolbar_icon_btn(ui, IconKind::MultiRename, false, accent, fg, t("Multi-Rename Tool (⌘ M)")).clicked() {
-                self.action_open_multi_rename();
+                self.action_open_multi_rename(ui.ctx());
             }
             if toolbar_icon_btn(ui, IconKind::SyncDirs, false, accent, fg, t("Synchronize Directories")).clicked() {
                 self.action_open_sync_dirs();
             }
             if toolbar_icon_btn(ui, IconKind::CompareDiff, false, accent, fg, t("Compare By Content")).clicked() {
-                self.action_compare_by_content();
+                self.action_compare_by_content(ui.ctx());
             }
             ui.separator();
             if toolbar_icon_btn(ui, IconKind::Pack, false, accent, fg, t("Pack Archive (⌥ F5)")).clicked() {
@@ -1669,10 +1786,10 @@ impl VeloCommandApp {
                 self.action_open_unpack();
             }
             if toolbar_icon_btn(ui, IconKind::Checksum, false, accent, fg, t("Checksums: CRC32 / MD5 / SHA-256")).clicked() {
-                self.action_checksums();
+                self.action_checksums(ui.ctx());
             }
             if toolbar_icon_btn(ui, IconKind::Attributes, false, accent, fg, t("Change Attributes / Permissions")).clicked() {
-                self.action_open_attributes();
+                self.action_open_attributes(ui.ctx());
             }
             if toolbar_icon_btn(ui, IconKind::EncodeDecode, false, accent, fg, t("Encode / Decode UUE or Base64 (⇧ ⌘ E)")).clicked() {
                 self.action_open_encode();
@@ -1758,7 +1875,7 @@ impl VeloCommandApp {
             });
         });
         if let Some(cmd) = pending_cmd {
-            self.run_user_command(&cmd);
+            self.run_user_command(ui.ctx(), &cmd);
         }
     }
 
@@ -2174,9 +2291,21 @@ impl VeloCommandApp {
 
                 // 4. Listing status
                 if self.pane_mut(side).tab().listing_pending() {
+                    let label = if self.pane_mut(side).tab().archive_ctx.is_some() {
+                        "Reading archive…"
+                    } else {
+                        "Loading folder…"
+                    };
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.weak(self.t("Loading folder…"));
+                        ui.weak(self.t(label));
+                    });
+                    return;
+                }
+                if self.pane_mut(side).tab().size_pending() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak(self.t("Calculating folder size…"));
                     });
                 }
                 if let Some(err) = self.pane_mut(side).tab().last_error.clone() {
@@ -2409,7 +2538,7 @@ impl VeloCommandApp {
                     if modifiers.shift {
                         tab.select_range(previous, pos);
                     } else if modifiers.command {
-                        tab.toggle_select_current(false);
+                        tab.toggle_select_current(ctx, false);
                     } else if dbl {
                         if let Some(file_path) = tab.activate_current(sh, df) {
                             macos_bridge::open_with_default_app(&file_path);
@@ -2471,7 +2600,7 @@ impl VeloCommandApp {
             self.action_open_rename();
         }
         if trigger_delete {
-            self.action_open_delete(false);
+            self.action_open_delete(ctx, false);
         }
         if trigger_pack {
             self.action_open_pack();
@@ -2480,7 +2609,7 @@ impl VeloCommandApp {
             self.action_open_unpack();
         }
         if trigger_checksum {
-            self.action_checksums();
+            self.action_checksums(ctx);
         }
         if open_hotlist {
             let dir = self.active_pane().tab().current_dir.clone();
@@ -2879,7 +3008,7 @@ impl VeloCommandApp {
             if modifiers.shift {
                 tab.select_range(previous, n);
             } else if modifiers.command {
-                tab.toggle_select_current(false);
+                tab.toggle_select_current(ctx, false);
             }
         }
         if let Some(n) = double_clicked {
@@ -3000,10 +3129,10 @@ impl VeloCommandApp {
                         .hint_text(t("Shell command (e.g. git status, ls -la, cd /tmp)...")),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    self.run_command_line();
+                    self.run_command_line(ctx);
                 }
                 if ui.button(t("Run")).clicked() {
-                    self.run_command_line();
+                    self.run_command_line(ctx);
                 }
                 if ui.button(t("Term")).on_hover_text(t("Open macOS Terminal here")).clicked() {
                     macos_bridge::open_terminal_at(&self.active_pane().tab().current_dir);
@@ -3020,7 +3149,7 @@ impl VeloCommandApp {
                 ("F5 Copy", |app, _| app.action_open_copy_move(false)),
                 ("F6 Move", |app, _| app.action_open_copy_move(true)),
                 ("F7 MkDir", |app, _| app.action_open_mkdir()),
-                ("F8 Delete", |app, _| app.action_open_delete(false)),
+                ("F8 Delete", |app, ctx| app.action_open_delete(ctx, false)),
             ];
             ui.horizontal(|ui| {
                 let width = ((ui.available_width() - ui.spacing().item_spacing.x * 5.0) / 6.0).max(66.0);
@@ -3087,6 +3216,7 @@ impl VeloCommandApp {
     }
 
     fn render_dialogs(&mut self, ctx: &egui::Context) {
+        if self.foreground_work.is_some() { return; }
         let lang = self.lang;
         let t = |key| tr(lang, key);
         let Some(mut dlg) = self.dialog.take() else {
@@ -3110,8 +3240,14 @@ impl VeloCommandApp {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(crate::i18n::message(lang, if *is_move { "Move {0} items to:" } else { "Copy {0} items to:" }, &[&sources.len().to_string()]));
-                        ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
+                        target_list(ui, sources, lang, &self.palette);
+                        ui.add_space(4.0);
+                        ui.strong(t("Destination directory"));
+                        ui.horizontal(|ui| {
+                            let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(19.0), Sense::hover());
+                            paint_icon(ui.painter(), icon, IconKind::Folder, self.palette.dir_fg, self.palette.accent);
+                            ui.add(egui::TextEdit::singleline(dest_dir).desired_width(394.0));
+                        });
                         ui.horizontal(|ui| {
                             ui.label(t("If target exists:"));
                             ui.radio_value(policy, OverwritePolicy::Overwrite, t("Overwrite"));
@@ -3125,18 +3261,11 @@ impl VeloCommandApp {
                                 || ui.input(|i| i.key_pressed(Key::Enter));
                             if go {
                                 let dst = PathBuf::from(dest_dir.trim());
+                                let paths: Vec<_> = sources.iter().map(|target| target.path.clone()).collect();
+                                let kind = if *is_move { TransferKind::Move } else { TransferKind::Copy };
+                                let policy = *policy;
                                 if *background {
-                                    let kind = if *is_move {
-                                        TransferKind::Move
-                                    } else {
-                                        TransferKind::Copy
-                                    };
-                                    let id = self.transfers.enqueue(
-                                        kind,
-                                        sources.clone(),
-                                        dst.clone(),
-                                        *policy,
-                                    );
+                                    let id = self.transfers.enqueue(kind, paths, dst.clone(), policy);
                                     self.status_message = format!(
                                         "Queued background #{}: {} item(s) -> {}",
                                         id,
@@ -3145,29 +3274,32 @@ impl VeloCommandApp {
                                     );
                                     self.log_op(self.status_message.clone());
                                     self.show_transfers = true;
-                                    need_refresh = false;
-                                    keep_open = false;
-                                    return;
+                                } else {
+                                    let label = if *is_move { "Moving files…" } else { "Copying files…" };
+                                    self.run_work(ctx, label, move |progress| {
+                                        match kind {
+                                            TransferKind::Move => operations::move_paths(&paths, &dst, policy),
+                                            TransferKind::Copy => operations::copy_paths_with_progress(
+                                                &paths, &dst, policy, &mut |update| { let _ = progress.send(update); },
+                                            ),
+                                        }
+                                    }, move |app, sum| {
+                                        app.status_message = if let Some(error) = sum.errors.first() {
+                                            format!("Completed with errors: {error}")
+                                        } else {
+                                            format!(
+                                                "{} complete: {} files, {} dirs ({}), {} skipped",
+                                                app.t(kind.label()),
+                                                sum.files_processed,
+                                                sum.dirs_processed,
+                                                format_size(sum.bytes_processed),
+                                                sum.skipped
+                                            )
+                                        };
+                                        app.log_op(app.status_message.clone());
+                                        app.refresh_both();
+                                    });
                                 }
-                                let sum = if *is_move {
-                                    operations::move_paths(sources, &dst, *policy)
-                                } else {
-                                    operations::copy_paths(sources, &dst, *policy)
-                                };
-                                self.status_message = if sum.errors.is_empty() {
-                                    format!(
-                                        "{} complete: {} files, {} dirs ({}), {} skipped",
-                                        if *is_move { t("Move") } else { t("Copy") },
-                                        sum.files_processed,
-                                        sum.dirs_processed,
-                                        format_size(sum.bytes_processed),
-                                        sum.skipped
-                                    )
-                                } else {
-                                    format!("Completed with errors: {}", sum.errors[0])
-                                };
-                                self.log_op(self.status_message.clone());
-                                need_refresh = true;
                                 keep_open = false;
                             }
                             if ui.button(t("Cancel")).clicked() {
@@ -3274,28 +3406,17 @@ impl VeloCommandApp {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(crate::i18n::message(lang, if *permanent { "Permanently delete {0} selected items?" } else { "Move {0} selected items to the Trash?" }, &[&paths.len().to_string()]));
-                        for p in paths.iter().take(6) {
-                            ui.label(
-                                RichText::new(format!("  • {}", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()))
-                                    .small(),
-                            );
-                        }
-                        if paths.len() > 6 {
-                            ui.label(crate::i18n::message(lang, "… and {0} more", &[&(paths.len() - 6).to_string()]));
-                        }
+                        target_list(ui, paths, lang, &self.palette);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.button(t("Delete")).clicked() {
-                                let sum = operations::delete_paths(paths, *permanent);
-                                self.status_message = if sum.errors.is_empty() {
-                                    format!(
-                                        "Deleted {} files, {} dirs",
-                                        sum.files_processed, sum.dirs_processed
-                                    )
-                                } else {
-                                    format!("Delete error: {}", sum.errors[0])
-                                };
-                                need_refresh = true;
+                            let action = if *permanent {
+                                RichText::new(t("Delete Permanently")).color(Color32::from_rgb(248, 113, 113))
+                            } else {
+                                RichText::new(t("Move to Trash"))
+                            };
+                            if ui.button(action).clicked() {
+                                let targets = paths.iter().map(|target| target.path.clone()).collect();
+                                self.run_delete(ctx, targets, *permanent);
                                 keep_open = false;
                             }
                             if ui.button(t("Cancel")).clicked() {
@@ -3338,6 +3459,8 @@ impl VeloCommandApp {
                 config,
                 preview,
                 preview_error,
+                preview_worker,
+                preview_dirty,
                 last_undo,
                 preset_name,
             } => {
@@ -3426,14 +3549,37 @@ impl VeloCommandApp {
                             }
                         });
 
-                        if changed {
-                            match multi_rename::build_rename_preview(paths, config) {
-                                Ok(p) => {
-                                    *preview = p;
-                                    *preview_error = None;
+                        *preview_dirty |= changed;
+                        if let Some(worker) = preview_worker {
+                            match worker.try_recv() {
+                                Ok(result) => {
+                                    *preview_worker = None;
+                                    if !*preview_dirty {
+                                        match result {
+                                            Ok(result) => { *preview = result; *preview_error = None; }
+                                            Err(reason) => *preview_error = Some(reason),
+                                        }
+                                    }
                                 }
-                                Err(e) => *preview_error = Some(e),
+                                Err(TryRecvError::Disconnected) => {
+                                    *preview_worker = None;
+                                    *preview_error = Some(t("Operation interrupted.").into());
+                                }
+                                Err(TryRecvError::Empty) => {}
                             }
+                        }
+                        if *preview_dirty && preview_worker.is_none() {
+                            let (paths, config) = (paths.clone(), config.clone());
+                            *preview_worker = Some(startup::background(ctx, "rename preview", move || {
+                                multi_rename::build_rename_preview(&paths, &config)
+                            }));
+                            *preview_dirty = false;
+                        }
+                        if preview_worker.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(t("Preparing rename preview…"));
+                            });
                         }
 
                         if let Some(ref err) = preview_error {
@@ -3465,27 +3611,40 @@ impl VeloCommandApp {
 
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.button(t("Start Rename")).clicked() {
-                                match multi_rename::execute_multi_rename(preview) {
-                                    Ok(log) => {
-                                        let n = log.len();
-                                        *last_undo = log;
-                                        self.status_message = format!("Multi-Rename: renamed {} item(s)", n);
-                                        self.log_op(self.status_message.clone());
-                                        need_refresh = true;
-                                    }
-                                    Err(e) => *preview_error = Some(e),
-                                }
+                            if ui.add_enabled(preview_worker.is_none() && preview_error.is_none(), egui::Button::new(t("Start Rename"))).clicked() {
+                                let preview = preview.clone();
+                                self.run_work(ctx, "Renaming files…", move |_| multi_rename::execute_multi_rename(&preview),
+                                    |app, result| {
+                                        if let Some(ActiveDialog::MultiRename { last_undo, preview_error, .. }) = &mut app.dialog {
+                                            match result {
+                                                Ok(log) => {
+                                                    app.status_message = format!("Multi-Rename: renamed {} item(s)", log.len());
+                                                    *last_undo = log;
+                                                    app.log_op(app.status_message.clone());
+                                                }
+                                                Err(reason) => *preview_error = Some(reason),
+                                            }
+                                        }
+                                        app.refresh_both();
+                                    },
+                                );
                             }
                             if !last_undo.is_empty() && ui.button(t("Undo Last")).clicked() {
-                                match multi_rename::undo_multi_rename(last_undo) {
-                                    Ok(n) => {
-                                        self.status_message = format!("Undid {} rename(s)", n);
-                                        last_undo.clear();
-                                        need_refresh = true;
-                                    }
-                                    Err(e) => *preview_error = Some(e),
-                                }
+                                let undo = last_undo.clone();
+                                self.run_work(ctx, "Undoing file renames…", move |_| multi_rename::undo_multi_rename(&undo),
+                                    |app, result| {
+                                        if let Some(ActiveDialog::MultiRename { last_undo, preview_error, .. }) = &mut app.dialog {
+                                            match result {
+                                                Ok(count) => {
+                                                    app.status_message = format!("Undid {} rename(s)", count);
+                                                    last_undo.clear();
+                                                }
+                                                Err(reason) => *preview_error = Some(reason),
+                                            }
+                                        }
+                                        app.refresh_both();
+                                    },
+                                );
                             }
                             if ui.button(t("Close")).clicked() {
                                 keep_open = false;
@@ -3747,15 +3906,30 @@ impl VeloCommandApp {
                             let mut close_editor = false;
                             ui.horizontal(|ui| {
                                 if ui.add_enabled(buffer.changed(), egui::Button::new(self.t("Save and compare again"))).clicked() {
-                                    match buffer.save().and_then(|()| diff::compare_files(&result.left_path, &result.right_path)) {
-                                        Ok(compared) => {
-                                            *result = compared;
-                                            close_editor = true;
-                                            *error = None;
-                                            need_refresh = true;
-                                        }
-                                        Err(message) => *error = Some(message),
-                                    }
+                                    let mut buffer = buffer.clone();
+                                    let (left, right) = (result.left_path.clone(), result.right_path.clone());
+                                    self.run_work(ctx, "Saving and comparing files…",
+                                        move |_| {
+                                            let outcome = buffer.save().and_then(|()| diff::compare_files(&left, &right));
+                                            (buffer, outcome)
+                                        },
+                                        |app, (buffer, outcome)| {
+                                            if let Some(ActiveDialog::CompareFiles { result, editor, error, .. }) = &mut app.dialog {
+                                                match outcome {
+                                                    Ok(compared) => {
+                                                        *result = compared;
+                                                        *editor = None;
+                                                        *error = None;
+                                                        app.refresh_both();
+                                                    }
+                                                    Err(reason) => {
+                                                        *editor = Some(buffer);
+                                                        *error = Some(reason);
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
                                 }
                                 let label = if buffer.changed() { "Discard edits" } else { "Back to comparison" };
                                 if ui.button(self.t(label)).clicked() {
@@ -3859,24 +4033,42 @@ impl VeloCommandApp {
                             ui.checkbox(empty_dirs, t("Empty dirs"));
                             ui.checkbox(show_equal, t("Show equal (=)"));
                             if ui.button(t("Compare")).clicked() {
-                                match diff::compare_directories(left_dir, right_dir, *recursive, *by_content, *empty_dirs) {
-                                    Ok(res) => {
-                                        *entries = res;
-                                        *compared = true;
-                                        *error = None;
-                                    }
-                                    Err(e) => *error = Some(e),
-                                }
+                                let (left, right) = (left_dir.clone(), right_dir.clone());
+                                let (recursive, by_content, empty_dirs) = (*recursive, *by_content, *empty_dirs);
+                                self.run_work(ctx, "Comparing folders…",
+                                    move |_| diff::compare_directories(&left, &right, recursive, by_content, empty_dirs),
+                                    |app, result| {
+                                        if let Some(ActiveDialog::SyncDirs { entries, compared, error, .. }) = &mut app.dialog {
+                                            match result {
+                                                Ok(result) => {
+                                                    *entries = result;
+                                                    *compared = true;
+                                                    *error = None;
+                                                }
+                                                Err(reason) => *error = Some(reason),
+                                            }
+                                        }
+                                    },
+                                );
                             }
                             if *compared && ui.button(t("Synchronize Now")).clicked() {
-                                match diff::execute_sync(left_dir, right_dir, entries) {
-                                    Ok(n) => {
-                                        self.status_message = crate::i18n::message(self.lang, "Synchronized {0} files", &[&(n).to_string()]);
-                                        need_refresh = true;
-                                        keep_open = false;
-                                    }
-                                    Err(e) => *error = Some(e),
-                                }
+                                let (left, right, plan) = (left_dir.clone(), right_dir.clone(), entries.clone());
+                                self.run_work(ctx, "Synchronizing folders…", move |_| diff::execute_sync(&left, &right, &plan),
+                                    move |app, result| {
+                                        match result {
+                                            Ok(count) => {
+                                                app.dialog = None;
+                                                app.status_message = crate::i18n::message(lang, "Synchronized {0} files", &[&count.to_string()]);
+                                            }
+                                            Err(reason) => {
+                                                if let Some(ActiveDialog::SyncDirs { error, .. }) = &mut app.dialog {
+                                                    *error = Some(reason);
+                                                }
+                                            }
+                                        }
+                                        app.refresh_both();
+                                    },
+                                );
                             }
                         });
                         if let Some(ref e) = error {
@@ -3949,14 +4141,14 @@ impl VeloCommandApp {
                         });
                         ui.horizontal(|ui| {
                             if ui.button(t("Pack")).clicked() {
-                                match archive::pack_files(sources, &PathBuf::from(output_path.trim()), *format) {
-                                    Ok(n) => {
-                                        self.status_message = crate::i18n::message(self.lang, "Packed {0} files → {1}", &[&(n).to_string(), &(output_path).to_string()]);
-                                        self.log_op(self.status_message.clone());
-                                        need_refresh = true;
-                                    }
-                                    Err(e) => self.status_message = e,
-                                }
+                                let sources = sources.clone();
+                                let output = PathBuf::from(output_path.trim());
+                                let format = *format;
+                                self.run_file_work(ctx, "Creating archive…", move |progress| {
+                                    archive::pack_files_with_progress(&sources, &output, format, Some(&mut |update| { let _ = progress.send(update); })).map(|count| {
+                                        crate::i18n::message(lang, "Packed {0} files → {1}", &[&count.to_string(), &output.display().to_string()])
+                                    })
+                                });
                                 keep_open = false;
                             }
                             if ui.button(t("Cancel")).clicked() {
@@ -3979,14 +4171,13 @@ impl VeloCommandApp {
                         ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
                         ui.horizontal(|ui| {
                             if ui.button(t("Extract")).clicked() {
-                                match archive::unpack_archive(archive_path, &PathBuf::from(dest_dir.trim())) {
-                                    Ok(n) => {
-                                        self.status_message = crate::i18n::message(self.lang, "Extracted {0} items to {1}", &[&(n).to_string(), &(dest_dir).to_string()]);
-                                        self.log_op(self.status_message.clone());
-                                        need_refresh = true;
-                                    }
-                                    Err(e) => self.status_message = e,
-                                }
+                                let archive_path = archive_path.clone();
+                                let destination = PathBuf::from(dest_dir.trim());
+                                self.run_file_work(ctx, "Extracting archive…", move |progress| {
+                                    archive::unpack_archive_with_progress(&archive_path, &destination, Some(&mut |update| { let _ = progress.send(update); })).map(|count| {
+                                        crate::i18n::message(lang, "Extracted {0} items to {1}", &[&count.to_string(), &destination.display().to_string()])
+                                    })
+                                });
                                 keep_open = false;
                             }
                             if ui.button(t("Cancel")).clicked() {
@@ -4057,13 +4248,13 @@ impl VeloCommandApp {
                             if ui.button(t("Split")).clicked() {
                                 let mb: f64 = chunk_mb.trim().parse::<f64>().unwrap_or(10.0_f64).max(0.01);
                                 let bytes = (mb * 1024.0 * 1024.0) as u64;
-                                match tools::split_file(source, &PathBuf::from(dest_dir.trim()), bytes) {
-                                    Ok(parts) => {
-                                        self.status_message = crate::i18n::message(self.lang, "Split into {0} parts", &[&(parts.len()).to_string()]);
-                                        need_refresh = true;
-                                    }
-                                    Err(e) => self.status_message = e,
-                                }
+                                let source = source.clone();
+                                let destination = PathBuf::from(dest_dir.trim());
+                                self.run_file_work(ctx, "Splitting file…", move |_| {
+                                    tools::split_file(&source, &destination, bytes).map(|parts| {
+                                        crate::i18n::message(lang, "Split into {0} parts", &[&parts.len().to_string()])
+                                    })
+                                });
                                 keep_open = false;
                             }
                             if ui.button(t("Cancel")).clicked() {
@@ -4086,13 +4277,13 @@ impl VeloCommandApp {
                         ui.add(egui::TextEdit::singleline(dest_file).desired_width(420.0));
                         ui.horizontal(|ui| {
                             if ui.button(t("Combine")).clicked() {
-                                match tools::combine_files(first_part, &PathBuf::from(dest_file.trim())) {
-                                    Ok(n) => {
-                                        self.status_message = crate::i18n::message(self.lang, "Combined {0} into {1}", &[&(format_size(n)).to_string(), &(dest_file).to_string()]);
-                                        need_refresh = true;
-                                    }
-                                    Err(e) => self.status_message = e,
-                                }
+                                let first_part = first_part.clone();
+                                let destination = PathBuf::from(dest_file.trim());
+                                self.run_file_work(ctx, "Combining files…", move |_| {
+                                    tools::combine_files(&first_part, &destination).map(|bytes| {
+                                        crate::i18n::message(lang, "Combined {0} into {1}", &[&format_size(bytes), &destination.display().to_string()])
+                                    })
+                                });
                                 keep_open = false;
                             }
                             if ui.button(t("Cancel")).clicked() {
@@ -4153,14 +4344,22 @@ impl VeloCommandApp {
                                     .map(|k| k.saturating_mul(1024))
                                     .unwrap_or(1)
                                     .max(1);
-                                match duplicates::find_duplicates(query) {
-                                    Ok(res) => {
-                                        *groups = res;
-                                        *searched = true;
-                                        *error = None;
-                                    }
-                                    Err(e) => *error = Some(e),
-                                }
+                                let query = query.clone();
+                                self.run_work(ctx, "Finding duplicate files…",
+                                    move |_| duplicates::find_duplicates(&query),
+                                    |app, result| {
+                                        if let Some(ActiveDialog::DuplicateFiles { groups, searched, error, .. }) = &mut app.dialog {
+                                            match result {
+                                                Ok(result) => {
+                                                    *groups = result;
+                                                    *searched = true;
+                                                    *error = None;
+                                                }
+                                                Err(reason) => *error = Some(reason),
+                                            }
+                                        }
+                                    },
+                                );
                             }
                             if *searched {
                                 let redundant = duplicates::redundant_bytes(groups);
@@ -4447,19 +4646,19 @@ impl VeloCommandApp {
                     let mode_to_apply = *mode;
                     let rec = *recursive;
                     let targets = paths.clone();
-                    match fs_meta::apply_mode(&targets, mode_to_apply, rec) {
-                        Ok(n) => {
-                            self.status_message = format!(
-                                "Permissions set to {} on {} item(s)",
-                                fs_meta::mode_to_octal(mode_to_apply),
-                                n
-                            );
-                            self.log_op(self.status_message.clone());
-                            need_refresh = true;
-                            keep_open = false;
-                        }
-                        Err(e) => self.status_message = e,
-                    }
+                    self.run_work(ctx, "Updating permissions…", move |_| fs_meta::apply_mode(&targets, mode_to_apply, rec),
+                        move |app, result| {
+                            match result {
+                                Ok(count) => {
+                                    app.dialog = None;
+                                    app.status_message = format!("Permissions set to {} on {} item(s)", fs_meta::mode_to_octal(mode_to_apply), count);
+                                    app.log_op(app.status_message.clone());
+                                }
+                                Err(reason) => app.status_message = reason,
+                            }
+                            app.refresh_both();
+                        },
+                    );
                 }
                 if !open {
                     keep_open = false;
@@ -4495,21 +4694,32 @@ impl VeloCommandApp {
                         }
                         ui.horizontal(|ui| {
                             if ui.button(if *decoding { t("Decode") } else { t("Encode") }).clicked() {
-                                let result = if *decoding {
-                                    encode::decode_file(source, &PathBuf::from(dest.trim()), *format)
-                                } else {
-                                    encode::encode_file(source, &PathBuf::from(dest.trim()), *format)
-                                };
-                                match result {
-                                    Ok(n) => {
-                                        self.status_message =
-                                            format!("Wrote {} ({})", dest, format_size(n));
-                                        self.log_op(self.status_message.clone());
-                                        need_refresh = true;
-                                        keep_open = false;
+                                let source = source.clone();
+                                let destination = PathBuf::from(dest.trim());
+                                let (decoding, format) = (*decoding, *format);
+                                let label = if decoding { "Decoding file…" } else { "Encoding file…" };
+                                self.run_work(ctx, label, move |_| {
+                                    let result = if decoding {
+                                        encode::decode_file(&source, &destination, format)
+                                    } else {
+                                        encode::encode_file(&source, &destination, format)
+                                    };
+                                    result.map(|bytes| format!("Wrote {} ({})", destination.display(), format_size(bytes)))
+                                }, |app, result| {
+                                    match result {
+                                        Ok(message) => {
+                                            app.dialog = None;
+                                            app.status_message = message;
+                                            app.log_op(app.status_message.clone());
+                                            app.refresh_both();
+                                        }
+                                        Err(reason) => {
+                                            if let Some(ActiveDialog::EncodeDecode { error, .. }) = &mut app.dialog {
+                                                *error = Some(reason);
+                                            }
+                                        }
                                     }
-                                    Err(e) => *error = Some(e),
-                                }
+                                });
                             }
                             if ui.button(t("Cancel")).clicked() {
                                 keep_open = false;
@@ -4597,7 +4807,7 @@ impl VeloCommandApp {
                     self.config_dirty = true;
                 }
                 if let Some(cmd) = run_cmd {
-                    self.run_user_command(&cmd);
+                    self.run_user_command(ctx, &cmd);
                 }
                 if !open {
                     keep_open = false;
@@ -4649,14 +4859,19 @@ impl VeloCommandApp {
                                 self.status_message = self.t("File list copied to clipboard.").to_string();
                             }
                             if ui.button(t("Save File")).clicked() {
-                                match fs::write(PathBuf::from(dest.trim()), text.as_bytes()) {
+                                let destination = dest.trim().to_string();
+                                let contents = text.clone();
+                                self.run_work(ctx, "Saving file list…", move |_| {
+                                    let result = fs::write(&destination, contents);
+                                    (result, destination)
+                                }, |app, (result, destination)| match result {
                                     Ok(()) => {
-                                        self.status_message = crate::i18n::message(self.lang, "File list saved to {0}", &[&(dest.trim()).to_string()]);
-                                        self.log_op(self.status_message.clone());
-                                        keep_open = false;
+                                        app.status_message = crate::i18n::message(app.lang, "File list saved to {0}", &[&destination]);
+                                        app.log_op(app.status_message.clone());
+                                        app.dialog = None;
                                     }
-                                    Err(e) => self.status_message = crate::i18n::message(self.lang, "Could not save file list: {0}", &[&(e).to_string()]),
-                                }
+                                    Err(error) => app.status_message = crate::i18n::message(app.lang, "Could not save file list: {0}", &[&error.to_string()]),
+                                });
                             }
                             if *copied {
                                 ui.label(RichText::new(t("Copied")).small().color(self.palette.accent));
@@ -4974,6 +5189,7 @@ fn scroll_to_visible_row(
 
 impl eframe::App for VeloCommandApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_work();
         if !self.delegate_attached {
             macos_bridge::attach_delegate_open_methods();
             self.delegate_attached = true;
@@ -5099,10 +5315,13 @@ impl eframe::App for VeloCommandApp {
             }
         }
         self.render_dialogs(ctx);
+        self.render_work(ctx);
 
-        if self.updates.is_installing() && ctx.input(|i| i.viewport().close_requested()) {
+        if (self.foreground_work.is_some() || self.updates.is_installing())
+            && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if self.updates.restart_pending().is_some()
+            && self.foreground_work.is_none()
             && !self.transfers.is_busy()
             && matches!(self.dialog, None | Some(ActiveDialog::Updates))
         {

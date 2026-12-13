@@ -1,4 +1,5 @@
 use crate::core::fs_entry::{split_stem_ext, FileEntry};
+use crate::core::operations::{CopyMeter, CopyProgress};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -419,6 +420,15 @@ pub fn pack_files(
     output_archive: &Path,
     format: ArchiveFormat,
 ) -> Result<usize, String> {
+    pack_files_with_progress(sources, output_archive, format, None)
+}
+
+pub(crate) fn pack_files_with_progress(
+    sources: &[PathBuf],
+    output_archive: &Path,
+    format: ArchiveFormat,
+    report: Option<&mut dyn FnMut(CopyProgress)>,
+) -> Result<usize, String> {
     let parent = output_archive
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -448,7 +458,7 @@ pub fn pack_files(
         .path()
         .join(format!("archive{}", format.extension()));
     let count = match format {
-        ArchiveFormat::Zip => pack_zip(sources, &temporary),
+        ArchiveFormat::Zip => pack_zip(sources, &temporary, CopyMeter::new(report)),
         ArchiveFormat::Tar => pack_tar(sources, &temporary),
         ArchiveFormat::TarGz => pack_tar_gz(sources, &temporary),
         ArchiveFormat::SevenZip => pack_seven_zip(sources, &temporary),
@@ -505,7 +515,12 @@ fn pack_tar(sources: &[PathBuf], output_archive: &Path) -> Result<usize, String>
     Ok(count)
 }
 
-fn pack_zip(sources: &[PathBuf], output_archive: &Path) -> Result<usize, String> {
+fn pack_zip(
+    sources: &[PathBuf],
+    output_archive: &Path,
+    mut meter: CopyMeter<'_>,
+) -> Result<usize, String> {
+    meter.prepare(sources);
     let file = File::create(output_archive).map_err(|e| format!("Create zip: {}", e))?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -528,12 +543,16 @@ fn pack_zip(sources: &[PathBuf], output_archive: &Path) -> Result<usize, String>
                         format!("{}/", rel)
                     };
                     let _ = zip.add_directory(dir_name, options);
+                    meter.finish_item(path, 0);
                 } else {
-                    zip.start_file(rel, options)
-                        .map_err(|e| format!("zip entry: {}", e))?;
                     let mut f =
                         File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
-                    io::copy(&mut f, &mut zip).map_err(|e| format!("write zip: {}", e))?;
+                    let size = f.metadata().map_err(|e| e.to_string())?.len();
+                    zip.start_file(rel, options.large_file(size >= 4_000_000_000))
+                        .map_err(|e| format!("zip entry: {}", e))?;
+                    meter
+                        .copy_stream(path, &mut f, &mut zip)
+                        .map_err(|e| format!("write zip: {}", e))?;
                     count += 1;
                 }
             }
@@ -542,15 +561,19 @@ fn pack_zip(sources: &[PathBuf], output_archive: &Path) -> Result<usize, String>
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "file".to_string());
-            zip.start_file(name, options)
-                .map_err(|e| format!("zip entry: {}", e))?;
             let mut f = File::open(src).map_err(|e| format!("open {}: {}", src.display(), e))?;
-            io::copy(&mut f, &mut zip).map_err(|e| format!("write zip: {}", e))?;
+            let size = f.metadata().map_err(|e| e.to_string())?.len();
+            zip.start_file(name, options.large_file(size >= 4_000_000_000))
+                .map_err(|e| format!("zip entry: {}", e))?;
+            meter
+                .copy_stream(src, &mut f, &mut zip)
+                .map_err(|e| format!("write zip: {}", e))?;
             count += 1;
         }
     }
 
     zip.finish().map_err(|e| format!("Finish zip: {}", e))?;
+    meter.finish();
     Ok(count)
 }
 
@@ -583,6 +606,14 @@ fn pack_tar_gz(sources: &[PathBuf], output_archive: &Path) -> Result<usize, Stri
 
 /// Extract an entire archive (.zip, .tar.gz, .tgz, .tar) to `dest_dir` (Alt+F9).
 pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<usize, String> {
+    unpack_archive_with_progress(archive_path, dest_dir, None)
+}
+
+pub(crate) fn unpack_archive_with_progress(
+    archive_path: &Path,
+    dest_dir: &Path,
+    report: Option<&mut dyn FnMut(CopyProgress)>,
+) -> Result<usize, String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("Create dest dir: {}", e))?;
     let lower = archive_path
         .file_name()
@@ -592,6 +623,12 @@ pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<usize, Str
     if lower.ends_with(".zip") || lower.ends_with(".jar") || lower.ends_with(".epub") {
         let file = File::open(archive_path).map_err(|e| format!("Open zip: {}", e))?;
         let mut archive = ZipArchive::new(file).map_err(|e| format!("Read zip: {}", e))?;
+        let mut meter = CopyMeter::new(report);
+        let bytes = archive
+            .decompressed_size()
+            .and_then(|size| u64::try_from(size).ok())
+            .unwrap_or(0);
+        meter.set_totals(bytes, archive.len());
         let mut count = 0usize;
         for i in 0..archive.len() {
             let mut f = archive
@@ -603,16 +640,20 @@ pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<usize, Str
             let out_path = dest_dir.join(enclosed);
             if f.is_dir() {
                 fs::create_dir_all(&out_path).map_err(|e| format!("mkdir: {}", e))?;
+                meter.finish_item(&out_path, 0);
             } else {
                 if let Some(p) = out_path.parent() {
                     fs::create_dir_all(p).map_err(|e| format!("mkdir: {}", e))?;
                 }
                 let mut out_file = File::create(&out_path)
                     .map_err(|e| format!("create {}: {}", out_path.display(), e))?;
-                io::copy(&mut f, &mut out_file).map_err(|e| format!("extract: {}", e))?;
+                meter
+                    .copy_stream(&out_path, &mut f, &mut out_file)
+                    .map_err(|e| format!("extract: {}", e))?;
                 count += 1;
             }
         }
+        meter.finish();
         Ok(count)
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path).map_err(|e| format!("Open tar.gz: {}", e))?;
@@ -684,8 +725,18 @@ mod tests {
         fs::write(src.join("a.txt"), b"hello zip").unwrap();
 
         let zip_path = base.join("out.zip");
-        let count = pack_files(&[src.clone()], &zip_path, ArchiveFormat::Zip).unwrap();
+        let mut packed_progress = Vec::new();
+        let count = pack_files_with_progress(
+            &[src],
+            &zip_path,
+            ArchiveFormat::Zip,
+            Some(&mut |progress| packed_progress.push(progress)),
+        )
+        .unwrap();
         assert_eq!(count, 1);
+        let packed = packed_progress.last().unwrap();
+        assert_eq!((packed.processed_bytes, packed.total_bytes), (9, 9));
+        assert_eq!((packed.processed_items, packed.total_items), (2, 2));
 
         let root = list_archive_entries(&zip_path, "").unwrap();
         assert!(root.iter().any(|e| e.name == "sample" && e.is_dir));
@@ -694,8 +745,17 @@ mod tests {
         assert!(inner.iter().any(|e| e.name == "a.txt" && !e.is_dir));
 
         let unpacked = base.join("unpacked");
-        let ucount = unpack_archive(&zip_path, &unpacked).unwrap();
+        let mut unpacked_progress = Vec::new();
+        let ucount = unpack_archive_with_progress(
+            &zip_path,
+            &unpacked,
+            Some(&mut |progress| unpacked_progress.push(progress)),
+        )
+        .unwrap();
         assert_eq!(ucount, 1);
+        let extracted = unpacked_progress.last().unwrap();
+        assert_eq!((extracted.processed_bytes, extracted.total_bytes), (9, 9));
+        assert_eq!((extracted.processed_items, extracted.total_items), (2, 2));
         assert_eq!(
             fs::read_to_string(unpacked.join("sample/a.txt")).unwrap(),
             "hello zip"

@@ -83,7 +83,9 @@ pub struct TabState {
     search_results: Option<Vec<PathBuf>>,
     branch_roots: Vec<PathBuf>,
     initial_listing: InitialListing,
+    listing_focus: Option<String>,
     open_path: Option<PathBuf>,
+    pending_sizes: Vec<(PathBuf, Receiver<u64>)>,
     /// Selection captured before the last destructive file operation (TC `Num /`).
     pub last_selection_snapshot: Option<HashSet<String>>,
 }
@@ -133,7 +135,9 @@ impl TabState {
             search_results: None,
             branch_roots: Vec::new(),
             initial_listing: InitialListing::Unloaded,
+            listing_focus: None,
             open_path: None,
+            pending_sizes: Vec::new(),
             last_selection_snapshot: None,
         }
     }
@@ -145,6 +149,7 @@ impl TabState {
             std::env::current_dir().map_or(path.clone(), |dir| dir.join(&path))
         });
         self.initial_listing = InitialListing::Unloaded;
+        self.listing_focus = None;
         self.archive_ctx = None;
         self.branch_view = false;
         self.branch_roots.clear();
@@ -164,9 +169,26 @@ impl TabState {
         }
         let path = self.current_dir.clone();
         let open_path = self.open_path.clone();
+        let archive = self.archive_ctx.clone();
+        let branch_roots = self.branch_roots.clone();
         let (field, order, branch) = (self.sort_field, self.sort_order, self.branch_view);
         self.initial_listing =
             InitialListing::Loading(super::startup::background(ctx, "directory", move || {
+                if let Some(archive) = archive {
+                    let entries =
+                        archive::list_archive_entries(&archive.archive_path, &archive.inner_dir)
+                            .map(|mut entries| {
+                                sort_entries(&mut entries, field, order, dirs_first);
+                                entries
+                            });
+                    return LoadedDirectory {
+                        path,
+                        entries,
+                        disk: None,
+                        field,
+                        order,
+                    };
+                }
                 let path = open_path
                     .as_deref()
                     .and_then(|target| {
@@ -186,7 +208,14 @@ impl TabState {
                     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
                 };
                 let entries = if branch {
-                    list_directory_branch(&path, &[], show_hidden, field, order, dirs_first)
+                    list_directory_branch(
+                        &path,
+                        &branch_roots,
+                        show_hidden,
+                        field,
+                        order,
+                        dirs_first,
+                    )
                 } else {
                     list_directory(&path, show_hidden, field, order, dirs_first)
                 };
@@ -229,6 +258,9 @@ impl TabState {
             self.current_dir = loaded.path;
         }
         self.open_path = None;
+        if loaded.entries.is_err() {
+            self.archive_ctx = None;
+        }
         if (loaded.field, loaded.order) != (self.sort_field, self.sort_order) {
             if let Ok(entries) = &mut loaded.entries {
                 sort_entries(entries, self.sort_field, self.sort_order, dirs_first);
@@ -236,6 +268,9 @@ impl TabState {
         }
         self.apply_listing(loaded.entries, loaded.disk);
         self.update_listing_state();
+        if let Some(name) = self.listing_focus.take() {
+            self.focus_by_name(&name);
+        }
     }
 
     pub fn title(&self, lang: crate::i18n::Lang) -> String {
@@ -283,64 +318,46 @@ impl TabState {
     }
 
     pub fn refresh(&mut self, show_hidden: bool, dirs_first: bool) {
-        self.initial_listing = InitialListing::Ready;
         self.open_path = None;
+        self.listing_focus = None;
         self.last_error = None;
-        if let Some(ref arc) = self.archive_ctx {
-            match archive::list_archive_entries(&arc.archive_path, &arc.inner_dir) {
-                Ok(mut list) => {
-                    sort_entries(&mut list, self.sort_field, self.sort_order, dirs_first);
-                    self.entries = list;
-                }
-                Err(e) => {
-                    self.last_error = Some(e);
-                    self.entries.clear();
-                    self.archive_ctx = None;
+        if self.archive_ctx.is_some() || self.branch_view {
+            self.initial_listing = InitialListing::Unloaded;
+            return;
+        }
+        self.initial_listing = InitialListing::Ready;
+        let listing = if let Some(paths) = &self.search_results {
+            let mut entries = vec![FileEntry::parent_entry(self.current_dir.clone())];
+            for path in paths {
+                if let Some(mut entry) = FileEntry::from_path(path) {
+                    if let Ok(relative) = path.strip_prefix(&self.current_dir) {
+                        let name = relative.to_string_lossy().into_owned();
+                        entry.stem = if entry.extension.is_empty() {
+                            name.clone()
+                        } else {
+                            name[..name.len() - entry.extension.len() - 1].to_string()
+                        };
+                        entry.name = name;
+                    }
+                    entries.push(entry);
                 }
             }
+            sort_entries(&mut entries, self.sort_field, self.sort_order, dirs_first);
+            Ok(entries)
         } else {
-            let listing = if let Some(paths) = &self.search_results {
-                let mut entries = vec![FileEntry::parent_entry(self.current_dir.clone())];
-                for path in paths {
-                    if let Some(mut entry) = FileEntry::from_path(path) {
-                        if let Ok(relative) = path.strip_prefix(&self.current_dir) {
-                            let name = relative.to_string_lossy().into_owned();
-                            entry.stem = if entry.extension.is_empty() {
-                                name.clone()
-                            } else {
-                                name[..name.len() - entry.extension.len() - 1].to_string()
-                            };
-                            entry.name = name;
-                        }
-                        entries.push(entry);
-                    }
-                }
-                sort_entries(&mut entries, self.sort_field, self.sort_order, dirs_first);
-                Ok(entries)
-            } else if self.branch_view {
-                list_directory_branch(
-                    &self.current_dir,
-                    &self.branch_roots,
-                    show_hidden,
-                    self.sort_field,
-                    self.sort_order,
-                    dirs_first,
-                )
-            } else {
-                list_directory(
-                    &self.current_dir,
-                    show_hidden,
-                    self.sort_field,
-                    self.sort_order,
-                    dirs_first,
-                )
-            };
-            let disk = listing
-                .as_ref()
-                .ok()
-                .and_then(|_| disk_space(&self.current_dir));
-            self.apply_listing(listing, disk);
-        }
+            list_directory(
+                &self.current_dir,
+                show_hidden,
+                self.sort_field,
+                self.sort_order,
+                dirs_first,
+            )
+        };
+        let disk = listing
+            .as_ref()
+            .ok()
+            .and_then(|_| disk_space(&self.current_dir));
+        self.apply_listing(listing, disk);
         self.update_listing_state();
     }
 
@@ -432,6 +449,9 @@ impl TabState {
     }
 
     pub fn current_entry(&self) -> Option<&FileEntry> {
+        if self.listing_pending() {
+            return None;
+        }
         let vis = self.visible_indices();
         let idx = *vis.get(self.cursor)?;
         self.entries.get(idx)
@@ -439,7 +459,14 @@ impl TabState {
 
     /// Return selected paths (or the entry under cursor if nothing is explicitly selected).
     pub fn target_paths(&self) -> Vec<PathBuf> {
-        if self.archive_ctx.is_some() {
+        self.target_entries()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    pub(super) fn target_entries(&self) -> Vec<&FileEntry> {
+        if self.archive_ctx.is_some() || self.listing_pending() {
             return Vec::new();
         }
         if !self.selected.is_empty() {
@@ -455,7 +482,7 @@ impl TabState {
                     .map(|entry| entry.path.as_path())
                     .collect();
                 return selected
-                    .iter()
+                    .into_iter()
                     .filter(|entry| {
                         !entry
                             .path
@@ -463,14 +490,13 @@ impl TabState {
                             .skip(1)
                             .any(|ancestor| dirs.contains(ancestor))
                     })
-                    .map(|entry| entry.path.clone())
                     .collect();
             }
-            return selected.iter().map(|entry| entry.path.clone()).collect();
+            return selected;
         }
         if let Some(e) = self.current_entry() {
             if !e.is_parent {
-                return vec![e.path.clone()];
+                return vec![e];
             }
         }
         Vec::new()
@@ -614,6 +640,10 @@ impl TabState {
     }
 
     pub fn focus_by_name(&mut self, name: &str) {
+        if self.listing_pending() {
+            self.listing_focus = Some(name.to_string());
+            return;
+        }
         let vis = self.visible_indices();
         for (vis_pos, &entry_idx) in vis.iter().enumerate() {
             if self.entries[entry_idx].name == name {
@@ -625,7 +655,7 @@ impl TabState {
     }
 
     /// Total Commander Space/Insert behavior: toggle selection, calculate dir size, and advance cursor.
-    pub fn toggle_select_current(&mut self, advance: bool) {
+    pub fn toggle_select_current(&mut self, ctx: &egui::Context, advance: bool) {
         let vis = self.visible_indices();
         let Some(&entry_idx) = vis.get(self.cursor) else {
             return;
@@ -637,9 +667,11 @@ impl TabState {
                 self.selected.remove(&name);
             } else {
                 self.selected.insert(name);
-                if self.entries[entry_idx].is_dir && self.archive_ctx.is_none() {
-                    let (sz, _, _) = calculate_dir_size(&self.entries[entry_idx].path);
-                    self.entries[entry_idx].calculated_dir_size = Some(sz);
+                if self.entries[entry_idx].is_dir
+                    && self.archive_ctx.is_none()
+                    && self.entries[entry_idx].calculated_dir_size.is_none()
+                {
+                    self.queue_dir_size(ctx, self.entries[entry_idx].path.clone());
                 }
             }
         }
@@ -714,17 +746,49 @@ impl TabState {
         }
     }
 
-    pub fn calc_current_dir_size(&mut self) {
+    pub fn calc_current_dir_size(&mut self, ctx: &egui::Context) {
         let vis = self.visible_indices();
         if let Some(&idx) = vis.get(self.cursor) {
             if self.entries[idx].is_dir
                 && !self.entries[idx].is_parent
                 && self.archive_ctx.is_none()
             {
-                let (sz, _, _) = calculate_dir_size(&self.entries[idx].path);
-                self.entries[idx].calculated_dir_size = Some(sz);
+                self.queue_dir_size(ctx, self.entries[idx].path.clone());
             }
         }
+    }
+
+    fn queue_dir_size(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self
+            .pending_sizes
+            .iter()
+            .any(|(pending, _)| *pending == path)
+        {
+            return;
+        }
+        let directory = path.clone();
+        let worker = super::startup::background(ctx, "folder size", move || {
+            calculate_dir_size(&directory).0
+        });
+        self.pending_sizes.push((path, worker));
+    }
+
+    pub(super) fn size_pending(&self) -> bool {
+        !self.pending_sizes.is_empty()
+    }
+
+    fn poll_dir_sizes(&mut self) {
+        self.pending_sizes
+            .retain(|(path, worker)| match worker.try_recv() {
+                Ok(bytes) => {
+                    if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == *path) {
+                        entry.calculated_dir_size = Some(bytes);
+                    }
+                    false
+                }
+                Err(TryRecvError::Disconnected) => false,
+                Err(TryRecvError::Empty) => true,
+            });
     }
 
     pub fn set_view_mode(&mut self, mode: PaneViewMode) {
@@ -911,6 +975,7 @@ impl PaneState {
         let tab = self.tab_mut();
         tab.start_listing(ctx, show_hidden, dirs_first);
         tab.poll_listing(dirs_first);
+        tab.poll_dir_sizes();
     }
 
     pub fn tab(&self) -> &TabState {
@@ -960,7 +1025,7 @@ impl PaneState {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("/"));
-        let mut t = TabState::new(parent, sf, so, false, show_hidden, dirs_first);
+        let mut t = TabState::unloaded(parent, sf, so, false);
         t.view_mode = PaneViewMode::List;
         t.branch_view = false;
         t.archive_ctx = Some(ArchiveContext {
@@ -1023,7 +1088,7 @@ mod startup_tests {
         // and then listed branch tabs a second time with recursion.
         let start = Instant::now();
         for saved in &saved {
-            let mut tab = TabState::new(
+            let tab = TabState::new(
                 saved.path.clone(),
                 saved.sort_field,
                 saved.sort_order,
@@ -1031,8 +1096,14 @@ mod startup_tests {
                 false,
                 true,
             );
-            tab.branch_view = true;
-            tab.refresh(false, true);
+            let _ = list_directory_branch(
+                &tab.current_dir,
+                &[],
+                false,
+                tab.sort_field,
+                tab.sort_order,
+                true,
+            );
         }
         let eager = start.elapsed();
 
@@ -1063,5 +1134,23 @@ mod startup_tests {
             pane.poll_active(ctx, false, true);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn archive_listing_restores_requested_focus_after_loading() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("sample.txt");
+        let archive_path = fixture.path().join("sample.zip");
+        fs::write(&source, b"archive entry").unwrap();
+        archive::pack_files(&[source], &archive_path, archive::ArchiveFormat::Zip).unwrap();
+
+        let mut pane = PaneState::from_saved(&[], 0);
+        pane.new_archive_tab(archive_path, false, true);
+        pane.tab_mut().focus_by_name("sample.txt");
+        assert!(pane.tab().listing_pending());
+        assert!(pane.tab().current_entry().is_none());
+
+        wait_for_active(&mut pane, &egui::Context::default());
+        assert_eq!(pane.tab().current_entry().unwrap().name, "sample.txt");
     }
 }
