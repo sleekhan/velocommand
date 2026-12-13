@@ -15,7 +15,7 @@ if [[ ! -d "$APP_SRC" ]]; then
     echo "==> Building $APP_SRC"
     "$ROOT_DIR/scripts/build-docker.sh" "$target"
 fi
-lipo -verify_arch "$ARCH" "$APP_SRC/Contents/MacOS/velocommand"
+lipo "$APP_SRC/Contents/MacOS/velocommand" -verify_arch "$ARCH"
 VERSION="${VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_SRC/Contents/Info.plist")}"
 DMG_NAME="VeloCommand-${VERSION}-${ARCH}.dmg"
 DMG_OUT="$ROOT_DIR/dist/$DMG_NAME"

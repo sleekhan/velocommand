@@ -101,7 +101,7 @@ jobs:
           EXPECTED_VERSION: ${{ steps.version.outputs.value }}
         run: |
           codesign --verify --strict dist/VeloCommand.app
-          lipo -verify_arch "${{ matrix.arch }}" dist/VeloCommand.app/Contents/MacOS/velocommand
+          lipo dist/VeloCommand.app/Contents/MacOS/velocommand -verify_arch "${{ matrix.arch }}"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/VeloCommand.app/Contents/Info.plist)" = "$EXPECTED_VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/VeloCommand.app/Contents/Info.plist)" = "$EXPECTED_VERSION"
           cd dist
