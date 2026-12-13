@@ -1,4 +1,6 @@
-use crate::core::fs_entry::{format_size, is_supported_archive_path, split_stem_ext};
+use crate::core::fs_entry::{
+    display_filename, format_size, is_supported_archive_path, split_stem_ext,
+};
 use crate::core::ftp::{FtpEntry, FtpSession};
 use crate::core::ftps::FtpsSession;
 use crate::core::sftp::SftpSession;
@@ -554,7 +556,7 @@ impl RemoteBrowser {
                                     }
                                     let response = ui.selectable_label(
                                         self.selected == Some(index),
-                                        &entry.name,
+                                        display_filename(&entry.name).into_owned(),
                                     );
                                     if response.clicked() {
                                         self.selected = Some(index);

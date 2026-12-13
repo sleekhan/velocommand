@@ -1,5 +1,7 @@
 use chrono::{DateTime, Local};
+use icu_normalizer::ComposingNormalizer;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -141,6 +143,11 @@ impl FileEntry {
             None => String::new(),
         }
     }
+}
+
+/// Compose decomposed characters for display while preserving the stored name and path.
+pub(crate) fn display_filename(name: &str) -> Cow<'_, str> {
+    ComposingNormalizer::new_nfc().normalize(name)
 }
 
 pub fn split_stem_ext(name: &str) -> (String, String) {
@@ -464,6 +471,14 @@ pub fn discover_volumes() -> Vec<VolumeShortcut> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_filename_composes_decomposed_hangul() {
+        let name = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt";
+        assert_eq!(display_filename(name), "한글.txt");
+        assert_eq!(display_filename("한글.txt"), "한글.txt");
+        assert_eq!(display_filename("ㄱ_①.txt"), "ㄱ_①.txt");
+    }
 
     #[test]
     fn split_stem_ext_cases() {

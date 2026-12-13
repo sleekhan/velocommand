@@ -54,6 +54,7 @@ Case sensitive	대소문자 구분	大文字と小文字を区別	区分大小�
 Case:	대소문자:	大文字と小文字:	大小写:	大小寫:
 Change Attributes / Permissions	속성 / 권한 변경	属性／アクセス権を変更	更改属性／权限	更改屬性／權限
 Change Attributes / Permissions...	속성 / 권한 변경…	属性／アクセス権を変更…	更改属性／权限…	更改屬性／權限…
+Change Permissions...	권한 변경…	アクセス権を変更…	更改权限…	更改權限…
 Checksums (CRC32 / MD5 / SHA-256)	체크섬 (CRC32 / MD5 / SHA-256)	チェックサム (CRC32／MD5／SHA-256)	校验和（CRC32／MD5／SHA-256）	校驗和（CRC32／MD5／SHA-256）
 Checksums: CRC32 / MD5 / SHA-256	체크섬: CRC32 / MD5 / SHA-256	チェックサム：CRC32／MD5／SHA-256	校验和：CRC32／MD5／SHA-256	校驗和：CRC32／MD5／SHA-256
 Chunk size (MB)	조각 크기 (MB)	分割サイズ (MB)	分块大小（MB）	分塊大小（MB）
@@ -170,6 +171,7 @@ Encode / Decode UUE or Base64	UUE 또는 Base64 인코딩 / 디코딩	UUE また
 Encode / Decode UUE or Base64 (⇧ ⌘ E)	UUE 또는 Base64 인코딩 / 디코딩 (⇧ ⌘ E)	UUE または Base64 をエンコード／デコード (⇧ ⌘ E)	编码／解码 UUE 或 Base64 (⇧ ⌘ E)	編碼／解碼 UUE 或 Base64 (⇧ ⌘ E)
 Enter a hostname before applying.	적용하려면 호스트 이름을 입력하세요.	適用する前にホスト名を入力してください。	应用前请输入主机名。	應用前請輸入主機名。
 Enter a port from 1 to 65535.	포트는 1부터 65535까지 입력할 수 있습니다.	1〜65535 のポート番号を入力してください。	请输入 1 至 65535 之间的端口号。	請輸入 1 至 65535 之間的端口號。
+Enter an octal mode from 0000 to 7777.	0000부터 7777까지의 8진수 권한을 입력하세요.	0000 から 7777 までの 8 進数を入力してください。	请输入 0000 到 7777 之间的八进制权限值。	請輸入 0000 到 7777 之間的八進位權限值。
 Execute	실행	実行	执行	執行
 Expand / collapse	펼치기 / 접기	展開／折りたたむ	展开／折叠	展開／折疊
 Ext	확장자	拡張子	扩展名	擴展名
@@ -350,6 +352,7 @@ Permanently delete {0} selected items?	선택한 {0}개 항목을 영구 삭제�
 Permanently delete {0}?	{0}을(를) 영구 삭제할까요?	{0} を完全に削除しますか？	永久删除 {0}？	永久刪除 {0}？
 Permissions	권한	アクセス権	权限	權限
 Permissions:	권한:	アクセス権:	权限:	權限:
+Permissions set to {0} on {1} item(s)	항목 {1}개의 권한을 {0}(으)로 변경했습니다	{1} 項目のアクセス権を {0} に変更しました	已将 {1} 个项目的权限设为 {0}	已將 {1} 個項目的權限設為 {0}
 Port	포트	ポート	端口	端口
 Preferences	환경설정	環境設定	偏好设置	偏好設定
 Preferences...	환경설정…	環境設定…	偏好设置…	偏好設定…

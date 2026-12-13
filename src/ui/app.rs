@@ -5,8 +5,8 @@ use crate::core::duplicates::{self, DuplicateQuery};
 use crate::core::encode::{self, EncodeFormat};
 use crate::core::file_list::{self, FileListOptions};
 use crate::core::fs_entry::{
-    discover_volumes, format_size, is_supported_archive_path, PaneViewMode, SortField, SortOrder,
-    VolumeShortcut,
+    discover_volumes, display_filename, format_size, is_supported_archive_path, PaneViewMode,
+    SortField, SortOrder, VolumeShortcut,
 };
 use crate::core::fs_meta;
 use crate::core::multi_rename::{self, MultiRenameConfig, RenameCase};
@@ -574,10 +574,11 @@ impl VeloCommandApp {
     }
 
     fn action_show_properties(&mut self, ctx: &egui::Context) {
-        let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
+        let tab = self.active_pane().tab();
+        let Some(entry) = tab.current_entry().cloned() else {
             return;
         };
-        if entry.is_parent {
+        if entry.is_parent || tab.archive_ctx.is_some() {
             return;
         }
         self.run_work(ctx, "Reading properties…", move |_| fs_meta::read_properties(&entry.path),
@@ -594,16 +595,28 @@ impl VeloCommandApp {
             return;
         }
         self.snapshot_active_selection();
-        self.run_work(ctx, "Reading properties…", move |_| {
-            (fs_meta::read_mode(&paths[0]).unwrap_or(0o644), paths)
-        }, |app, (mode, paths)| {
-            app.dialog = Some(ActiveDialog::Attributes {
-                paths,
-                mode,
-                mode_text: fs_meta::mode_to_octal(mode),
-                recursive: false,
-            });
-        });
+        self.open_permissions(ctx, paths);
+    }
+
+    fn open_permissions(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.run_work(
+            ctx,
+            "Reading properties…",
+            move |_| (fs_meta::read_mode(&paths[0]), paths),
+            |app, (result, paths)| match result {
+                Ok(mode) => {
+                    app.dialog = Some(ActiveDialog::Attributes {
+                        paths,
+                        mode,
+                        mode_text: fs_meta::mode_to_octal(mode),
+                        recursive: false,
+                    });
+                }
+                Err(error) => {
+                    app.status_message = format!("{}: {}", paths[0].display(), error);
+                }
+            },
+        );
     }
 
     fn action_open_encode(&mut self) {
@@ -2021,6 +2034,7 @@ impl VeloCommandApp {
         let mut trigger_pack = false;
         let mut trigger_unpack = false;
         let mut trigger_checksum = false;
+        let mut permissions_path = None;
         let mut open_hotlist = false;
         let mut open_history = false;
         let mut view_mode_target: Option<PaneViewMode> = None;
@@ -2375,6 +2389,7 @@ impl VeloCommandApp {
                 let tab = self.pane_mut(side).tab_mut();
                 let scroll_flag = std::mem::take(&mut tab.scroll_to_cursor);
                 let cursor = tab.cursor;
+                let is_archive_listing = tab.archive_ctx.is_some();
 
                 let mut clicked_row = None;
                 let mut ctx_menu_row: Option<usize> = None;
@@ -2435,11 +2450,11 @@ impl VeloCommandApp {
                             ui.painter().rect_filled(rect, 0.0, bg);
 
                             let display_name = if entry.is_dir && !entry.is_parent {
-                                format!("[{}]", entry.name)
+                                format!("[{}]", display_filename(&entry.name))
                             } else if !show_ext {
-                                entry.name.clone()
+                                display_filename(&entry.name).into_owned()
                             } else {
-                                entry.stem.clone()
+                                display_filename(&entry.stem).into_owned()
                             };
 
                             let row_ui_rect = rect.shrink2(egui::vec2(4.0, 0.0));
@@ -2471,7 +2486,7 @@ impl VeloCommandApp {
                                     if show_ext { ui.add_sized(
                                         [ext_w, row_h],
                                         egui::Label::new(
-                                            RichText::new(&entry.extension)
+                                            RichText::new(display_filename(&entry.extension).into_owned())
                                                 .color(fg)
                                                 .monospace()
                                                 .size(font_size - 0.5),
@@ -2558,6 +2573,12 @@ impl VeloCommandApp {
                                     trigger_checksum = true;
                                     ui.close_menu();
                                 }
+                                if !entry.is_parent && !is_archive_listing
+                                    && ui.button(t("Change Permissions...")).clicked()
+                                {
+                                    permissions_path = Some(entry.path.clone());
+                                    ui.close_menu();
+                                }
                                 ui.separator();
                                 if ui.button(t("Reveal in Finder")).clicked() {
                                     macos_bridge::reveal_in_finder(&entry.path);
@@ -2625,6 +2646,9 @@ impl VeloCommandApp {
         }
         if trigger_checksum {
             self.action_checksums(ctx);
+        }
+        if let Some(path) = permissions_path {
+            self.open_permissions(ctx, vec![path]);
         }
         if open_hotlist {
             let dir = self.active_pane().tab().current_dir.clone();
@@ -2915,6 +2939,7 @@ impl VeloCommandApp {
         let scroll_flag = std::mem::take(&mut tab.scroll_to_cursor);
         let mut clicked = None;
         let mut double_clicked = None;
+        let mut permissions_target = None;
         let per_row = ((ui.available_width() - 12.0 + spacing) / (cell_w + spacing)).floor().max(1.0) as usize;
         let salt = ("thumbnail_grid", side == PaneSide::Left);
         ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
@@ -2928,8 +2953,7 @@ impl VeloCommandApp {
                         let end = (start + per_row).min(visible.len());
                         for n in start..end {
                             let entry = &tab.entries[visible[n]];
-                            let name = &entry.name;
-                            let is_selected = tab.selected.contains(name);
+                            let is_selected = tab.selected.contains(&entry.name);
                         ui.allocate_ui_with_layout(
                             egui::vec2(cell_w, cell_h),
                             egui::Layout::top_down(egui::Align::Center),
@@ -2943,6 +2967,14 @@ impl VeloCommandApp {
                                 }
                                 if resp.double_clicked() {
                                     double_clicked = Some(n);
+                                }
+                                if !entry.is_parent && tab.archive_ctx.is_none() {
+                                    resp.context_menu(|ui| {
+                                        if ui.button(tr(self.lang, "Change Permissions...")).clicked() {
+                                            permissions_target = Some((n, entry.path.clone()));
+                                            ui.close_menu();
+                                        }
+                                    });
                                 }
                                 let painter = ui.painter_at(rect);
                                 painter.rect_filled(rect, 3.0, pal.alt_row_bg);
@@ -2998,10 +3030,11 @@ impl VeloCommandApp {
                                         ),
                                     );
                                 }
+                                let name = display_filename(&entry.name);
                                 let label = if name.chars().count() > 18 {
                                     format!("{}…", name.chars().take(17).collect::<String>())
                                 } else {
-                                    name.clone()
+                                    name.to_string()
                                 };
                                 let color = if is_selected { pal.accent } else { pal.file_fg };
                                 ui.add(
@@ -3012,7 +3045,7 @@ impl VeloCommandApp {
                                     )
                                     .truncate(),
                                 )
-                                .on_hover_text(name);
+                                .on_hover_text(name.as_ref());
                             },
                         );
                         }
@@ -3020,6 +3053,11 @@ impl VeloCommandApp {
                 }
             });
 
+        if let Some((n, path)) = permissions_target {
+            self.focus_file_pane(ctx, side);
+            self.pane_mut(side).tab_mut().cursor = n;
+            self.open_permissions(ctx, vec![path]);
+        }
         if let Some((n, modifiers)) = clicked {
             ctx.request_repaint();
             self.focus_file_pane(ctx, side);
@@ -4497,6 +4535,7 @@ impl VeloCommandApp {
 
             ActiveDialog::Properties { props } => {
                 let mut open = true;
+                let mut change_permissions = false;
                 dialog_window(ctx, t("Properties (⌥ Enter)"))
                     .open(&mut open)
                     .default_size([560.0, 420.0])
@@ -4574,6 +4613,9 @@ impl VeloCommandApp {
                             });
                         ui.separator();
                         ui.horizontal(|ui| {
+                            if ui.button(t("Change Permissions...")).clicked() {
+                                change_permissions = true;
+                            }
                             if ui.button(t("Copy Path")).clicked() {
                                 if let Ok(mut cb) = arboard::Clipboard::new() {
                                     let _ = cb.set_text(props.path.to_string_lossy().into_owned());
@@ -4584,6 +4626,9 @@ impl VeloCommandApp {
                             }
                         });
                     });
+                if change_permissions {
+                    self.open_permissions(ctx, vec![props.path.clone()]);
+                }
                 if !open {
                     keep_open = false;
                 }
@@ -4596,13 +4641,19 @@ impl VeloCommandApp {
                 recursive,
             } => {
                 let mut open = true;
-                let mut apply = false;
+                let mut apply_mode = None;
                 dialog_window(ctx, t("Change Attributes / Permissions"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(crate::i18n::message(lang, "{0} items selected", &[&(paths.len()).to_string()]));
+                        if let [path] = paths.as_slice() {
+                            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                            ui.strong(display_filename(&name).as_ref())
+                                .on_hover_text(path.to_string_lossy());
+                        } else {
+                            ui.label(crate::i18n::message(lang, "{0} items selected", &[&paths.len().to_string()]));
+                        }
                         ui.horizontal(|ui| {
                             ui.label(t("Octal mode:"));
                             if ui
@@ -4626,15 +4677,11 @@ impl VeloCommandApp {
                                 ui.strong(t("Write"));
                                 ui.strong(t("Execute"));
                                 ui.end_row();
-                                for (row, (label, shifts)) in [
+                                for (label, shifts) in [
                                     ("Owner", [0o400, 0o200, 0o100]),
                                     ("Group", [0o040, 0o020, 0o010]),
                                     ("Other", [0o004, 0o002, 0o001]),
-                                ]
-                                .iter()
-                                .enumerate()
-                                {
-                                    let _ = row;
+                                ] {
                                     ui.label(t(label));
                                     for bit in shifts {
                                         let mut on = *mode & bit != 0;
@@ -4653,20 +4700,23 @@ impl VeloCommandApp {
                         if bits_changed {
                             *mode_text = fs_meta::mode_to_octal(*mode);
                         }
+                        let parsed_mode = fs_meta::parse_octal(mode_text);
+                        if parsed_mode.is_none() {
+                            ui.label(t("Enter an octal mode from 0000 to 7777."));
+                        }
                         ui.add_space(4.0);
                         ui.checkbox(recursive, t("Apply recursively to subdirectories"));
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if confirm_button(ui, true, t("Apply")) {
-                                apply = true;
+                            if confirm_button(ui, parsed_mode.is_some(), t("Apply")) {
+                                apply_mode = parsed_mode;
                             }
                             if ui.button(t("Cancel")).clicked() {
                                 keep_open = false;
                             }
                         });
                     });
-                if apply {
-                    let mode_to_apply = *mode;
+                if let Some(mode_to_apply) = apply_mode {
                     let rec = *recursive;
                     let targets = paths.clone();
                     self.run_work(ctx, "Updating permissions…", move |_| fs_meta::apply_mode(&targets, mode_to_apply, rec),
@@ -4674,7 +4724,11 @@ impl VeloCommandApp {
                             match result {
                                 Ok(count) => {
                                     app.dialog = None;
-                                    app.status_message = format!("Permissions set to {} on {} item(s)", fs_meta::mode_to_octal(mode_to_apply), count);
+                                    app.status_message = crate::i18n::message(
+                                        app.lang,
+                                        "Permissions set to {0} on {1} item(s)",
+                                        &[&fs_meta::mode_to_octal(mode_to_apply), &count.to_string()],
+                                    );
                                     app.log_op(app.status_message.clone());
                                 }
                                 Err(reason) => app.status_message = reason,
@@ -5458,6 +5512,80 @@ impl eframe::App for VeloCommandApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn properties_opens_permissions_editor_and_only_accepts_valid_modes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("sample.sh");
+        fs::write(&path, b"sample").unwrap();
+        fs_meta::apply_mode(std::slice::from_ref(&path), 0o644, false).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut config: AppConfig = serde_json::from_str("{}").unwrap();
+        config.language = "en".to_string();
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        app.dialog = Some(ActiveDialog::Properties {
+            props: fs_meta::read_properties(&path).unwrap(),
+        });
+        let render = |app: &mut VeloCommandApp, events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                app.render_dialogs(ctx);
+            })
+        };
+        let finish_work = |app: &mut VeloCommandApp| {
+            let work = app.foreground_work.take().unwrap();
+            let apply = work.result.recv_timeout(Duration::from_secs(5)).unwrap();
+            apply(app);
+        };
+        render(&mut app, vec![]);
+        let output = render(&mut app, vec![]);
+        let button_pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Change Permissions..." => {
+                Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+            }
+            _ => None,
+        }).expect("Properties should show the permission editor button");
+        let mouse = |pressed| egui::Event::PointerButton {
+            pos: button_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(&mut app, vec![egui::Event::PointerMoved(button_pos), mouse(true)]);
+        render(&mut app, vec![mouse(false)]);
+        finish_work(&mut app);
+
+        let Some(ActiveDialog::Attributes { paths, mode_text, .. }) = &mut app.dialog else {
+            panic!("the permission editor should open");
+        };
+        assert_eq!(paths, std::slice::from_ref(&path));
+        assert_eq!(mode_text, "0644");
+        *mode_text = "10000".to_string();
+
+        let enter = || [true, false].map(|pressed| egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }).to_vec();
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        render(&mut app, enter());
+        assert!(app.foreground_work.is_none());
+        assert_eq!(fs_meta::read_mode(&path).unwrap() & 0o7777, 0o644);
+
+        let Some(ActiveDialog::Attributes { mode_text, .. }) = &mut app.dialog else {
+            panic!("invalid input should leave the editor open");
+        };
+        *mode_text = "0751".to_string();
+        render(&mut app, vec![]);
+        render(&mut app, enter());
+        finish_work(&mut app);
+        assert!(app.dialog.is_none());
+        assert_eq!(fs_meta::read_mode(&path).unwrap() & 0o7777, 0o751);
+    }
 
     #[test]
     fn tab_gives_the_other_file_pane_keyboard_navigation() {

@@ -2488,6 +2488,7 @@ dependencies = [
  "flate2",
  "globset",
  "hex",
+ "icu_normalizer",
  "image",
  "libc",
  "md-5",

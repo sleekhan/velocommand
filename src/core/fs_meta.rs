@@ -7,7 +7,7 @@ use walkdir::WalkDir;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub fn read_mode(path: &Path) -> std::io::Result<u32> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::metadata(path)?;
     #[cfg(unix)]
     return Ok(metadata.permissions().mode());
     #[cfg(not(unix))]
@@ -105,8 +105,12 @@ pub fn mode_to_octal(mode: u32) -> String {
 }
 
 pub fn parse_octal(text: &str) -> Option<u32> {
-    let trimmed = text.trim().trim_start_matches("0o");
-    u32::from_str_radix(trimmed, 8).ok().map(|m| m & 0o7777)
+    let text = text.trim();
+    let digits = text.strip_prefix("0o").unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|digit| matches!(digit, b'0'..=b'7')) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8).ok().filter(|&mode| mode <= 0o7777)
 }
 
 /// Read complete properties, including recursive statistics for directories.
@@ -263,9 +267,8 @@ mod tests {
 
         #[cfg(unix)]
         {
-            apply_mode(&[file.clone()], 0o640, false).unwrap();
-            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o640);
+            apply_mode(std::slice::from_ref(&file), 0o751, false).unwrap();
+            assert_eq!(read_mode(&file).unwrap() & 0o777, 0o751);
         }
 
         let dir_props = read_properties(&base).unwrap();
@@ -280,5 +283,10 @@ mod tests {
         assert_eq!(mode_to_octal(0o755), "0755");
         assert_eq!(parse_octal("0755"), Some(0o755));
         assert_eq!(parse_octal("755"), Some(0o755));
+        assert_eq!(parse_octal("0o4755"), Some(0o4755));
+        assert_eq!(parse_octal("0000"), Some(0));
+        for invalid in ["", "+755", "789", "10000"] {
+            assert_eq!(parse_octal(invalid), None, "{invalid}");
+        }
     }
 }
