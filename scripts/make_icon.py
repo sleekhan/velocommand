@@ -18,171 +18,92 @@ def lerp_color(c1, c2, t: float):
 
 
 def make_master_1024() -> Image.Image:
-    s = 2048
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    size = 2048
+    scale = size // 1024
 
-    # 1. macOS squircle base with deep commander navy -> electric teal-blue gradient
-    pad = int(s * 0.095)
-    radius = int(s * 0.228)
-    mask = Image.new("L", (s, s), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([pad, pad, s - pad, s - pad], radius=radius, fill=255)
+    def box(left, top, right, bottom):
+        return tuple(round(value * scale) for value in (left, top, right, bottom))
 
-    sh_mask = mask.filter(ImageFilter.GaussianBlur(radius=int(s * 0.022)))
-    shadow = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    shadow.paste((0, 0, 0, 92), (0, int(s * 0.016)), sh_mask)
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+
+    # Shared VeloPad background, including the gradient, glass rim and shadow.
+    pad = int(size * 0.095)
+    radius = int(size * 0.228)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([pad, pad, size - pad, size - pad], radius=radius, fill=255)
+
+    # Soft ambient drop shadow
+    sh_mask = mask.filter(ImageFilter.GaussianBlur(radius=int(size * 0.022)))
+    shadow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    shadow.paste((0, 0, 0, 88), (0, int(size * 0.016)), sh_mask)
     img = Image.alpha_composite(img, shadow)
 
-    grad = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    # Smooth diagonal gradient (vibrant sky-cyan -> royal sapphire -> deep midnight indigo)
+    grad = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     gpx = grad.load()
-    c_tl = (14, 165, 233)   # sky blue
-    c_mid = (29, 78, 216)   # commander cobalt
-    c_br = (15, 23, 58)     # midnight slate
-    span = float((s - 2 * pad) * 1.45)
-    for y in range(pad, s - pad):
+    c_tl = (56, 189, 248)   # electric sky cyan
+    c_mid = (37, 99, 235)   # royal sapphire blue
+    c_br = (22, 27, 74)     # deep midnight indigo
+    span = float((size - 2 * pad) * 1.45)
+    for y in range(pad, size - pad):
         dy = y - pad
-        for x in range(pad, s - pad):
+        for x in range(pad, size - pad):
             t = (dy * 0.85 + (x - pad) * 0.60) / span
             if t < 0.50:
                 gpx[x, y] = lerp_color(c_tl, c_mid, t / 0.50)
             else:
                 gpx[x, y] = lerp_color(c_mid, c_br, (t - 0.50) / 0.50)
 
-    bg = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    bg = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     bg.paste(grad, (0, 0), mask)
     img = Image.alpha_composite(img, bg)
 
-    # Top glass highlight
-    glow = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse(
-        [int(s * 0.14), int(s * 0.03), int(s * 0.86), int(s * 0.50)],
-        fill=(186, 235, 255, 48),
-    )
+    # Subtle radial top specular glow for macOS glass depth
+    glow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse([int(size * 0.14), int(size * 0.03), int(size * 0.86), int(size * 0.54)], fill=(186, 235, 255, 50))
     glow = glow.filter(ImageFilter.GaussianBlur(radius=95))
-    glow_clipped = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    glow_clipped = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     glow_clipped.paste(glow, (0, 0), mask)
     img = Image.alpha_composite(img, glow_clipped)
 
+    # Crisp glass inner rim
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle(
-        [pad, pad, s - pad, s - pad],
+        [pad, pad, size - pad, size - pad],
         radius=radius,
-        outline=(200, 235, 255, 96),
-        width=int(s * 0.006),
+        outline=(200, 235, 255, 92),
+        width=int(size * 0.006),
     )
 
-    # 2. Classic Dual-Pane Commander Window Frame
-    wl, wt, wr, wb = int(s * 0.18), int(s * 0.22), int(s * 0.82), int(s * 0.78)
-    w_rad = int(s * 0.048)
+    # VeloCommand's dual-pane file manager.
+    frame = box(170, 198, 854, 796)
+    draw.rounded_rectangle(box(170, 211, 854, 809), radius=90 * scale, fill="#112f50")
+    draw.rounded_rectangle(frame, radius=90 * scale, fill="#10243b", outline="#98cee1", width=5 * scale)
+    draw.rounded_rectangle(box(197, 225, 827, 769), radius=69 * scale, fill="#1b344e")
 
-    w_sh = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    ImageDraw.Draw(w_sh).rounded_rectangle([wl, wt + 18, wr, wb + 18], radius=w_rad, fill=(6, 12, 32, 135))
-    w_sh = w_sh.filter(ImageFilter.GaussianBlur(radius=28))
-    img = Image.alpha_composite(img, w_sh)
+    for left, right in [(220, 497), (527, 804)]:
+        draw.rounded_rectangle(box(left, 248, right, 685), radius=45 * scale, fill="#0d2037")
+        draw.rounded_rectangle(box(left + 29, 280, right - 29, 315), radius=17 * scale, fill="#345975")
 
-    draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([wl, wt, wr, wb], radius=w_rad, fill=(244, 248, 255, 255))
+    # Folder in the left pane and a short file list in the right pane.
+    draw.rounded_rectangle(box(259, 402, 386, 526), radius=24 * scale, fill="#468fb1")
+    draw.rounded_rectangle(box(259, 437, 458, 574), radius=26 * scale, fill="#83cce5")
+    draw.rounded_rectangle(box(281, 460, 436, 472), radius=6 * scale, fill="#b5e7f4")
+    for top, width in [(379, 146), (451, 104), (523, 133)]:
+        draw.rounded_rectangle(box(558, top, 588, top + 30), radius=7 * scale, fill="#58b7cf")
+        draw.rounded_rectangle(box(608, top + 3, 608 + width, top + 27), radius=12 * scale, fill="#8dadc8")
 
-    # Top title bar inside window
-    bar_h = int(s * 0.078)
-    draw.rounded_rectangle([wl, wt, wr, wt + bar_h + w_rad], radius=w_rad, fill=(30, 41, 68, 255))
-    draw.rectangle([wl, wt + bar_h, wr, wt + bar_h + w_rad], fill=(244, 248, 255, 255))
+    # Match VeloPad's shared V badge, including its white and cyan wings.
+    bx, by = int(size * 0.725), int(size * 0.725)
+    br_badge = int(size * 0.180)
 
-    # Traffic lights
-    dot_y = wt + bar_h // 2
-    dot_r = int(s * 0.015)
-    for i, col in enumerate([(248, 113, 113), (251, 191, 36), (52, 211, 153)]):
-        cx = wl + int(s * 0.045) + i * int(s * 0.042)
-        draw.ellipse([cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r], fill=col + (255,))
-
-    # Dual pane divider
-    mid_x = (wl + wr) // 2
-    pane_top = wt + bar_h + int(s * 0.015)
-    pane_bot = wb - int(s * 0.025)
-    draw.line([(mid_x, pane_top), (mid_x, pane_bot)], fill=(196, 210, 232, 255), width=8)
-
-    # Left & Right file rows (with amber folder icons and highlighted selection row)
-    row_h = int(s * 0.056)
-    row_gap = int(s * 0.018)
-    for pane_idx, (px0, px1) in enumerate([(wl + int(s * 0.025), mid_x - int(s * 0.020)), (mid_x + int(s * 0.020), wr - int(s * 0.025))]):
-        for r in range(6):
-            ry = pane_top + int(s * 0.015) + r * (row_h + row_gap)
-            if pane_idx == 0 and r == 2:
-                # Active selection highlight
-                draw.rounded_rectangle([px0, ry - 4, px1, ry + row_h + 4], radius=14, fill=(37, 99, 235, 230))
-                bar_col = (240, 248, 255, 255)
-                ico_col = (251, 191, 36, 255)
-            elif pane_idx == 1 and r == 1:
-                draw.rounded_rectangle([px0, ry - 4, px1, ry + row_h + 4], radius=14, fill=(219, 234, 254, 255))
-                bar_col = (30, 58, 138, 220)
-                ico_col = (245, 158, 11, 255)
-            else:
-                bar_col = (100, 116, 139, 175) if r >= 2 else (51, 65, 85, 215)
-                ico_col = (245, 158, 11, 255) if r < 2 else (56, 189, 248, 220)
-
-            # Mini folder / file icon
-            ic_s = int(s * 0.030)
-            ic_y = ry + (row_h - ic_s) // 2
-            draw.rounded_rectangle([px0 + 10, ic_y, px0 + 10 + ic_s, ic_y + ic_s], radius=6, fill=ico_col)
-
-            # Text bar
-            bw = int((px1 - px0 - ic_s - 48) * (0.55 + ((r * 37 + pane_idx * 19) % 40) / 100.0))
-            bx0 = px0 + 10 + ic_s + 18
-            bh = int(s * 0.020)
-            by0 = ry + (row_h - bh) // 2
-            draw.rounded_rectangle([bx0, by0, bx0 + bw, by0 + bh], radius=bh // 2, fill=bar_col)
-
-    # 2b. Integrated command line: a clear ">_" prompt beneath the dual panes.
-    cmd_l = wl + int(s * 0.025)
-    cmd_r = wr - int(s * 0.025)
-    cmd_t = wb - int(s * 0.066)
-    cmd_b = wb - int(s * 0.022)
-    draw.rounded_rectangle(
-        [cmd_l, cmd_t, cmd_r, cmd_b],
-        radius=int(s * 0.012),
-        fill=(15, 23, 42, 255),
-        outline=(56, 189, 248, 255),
-        width=max(3, int(s * 0.003)),
-    )
-    prompt_y = (cmd_t + cmd_b) // 2
-    prompt_x = cmd_l + int(s * 0.025)
-    prompt_w = int(s * 0.025)
-    prompt_h = int(s * 0.018)
-    prompt_stroke = max(5, int(s * 0.006))
-    draw.line(
-        [
-            (prompt_x, prompt_y - prompt_h),
-            (prompt_x + prompt_w, prompt_y),
-            (prompt_x, prompt_y + prompt_h),
-        ],
-        fill=(103, 232, 249, 255),
-        width=prompt_stroke,
-        joint="curve",
-    )
-    draw.line(
-        [
-            (prompt_x + int(s * 0.037), prompt_y + prompt_h),
-            (prompt_x + int(s * 0.058), prompt_y + prompt_h),
-        ],
-        fill=(251, 191, 36, 255),
-        width=prompt_stroke,
-    )
-    cursor_x = prompt_x + int(s * 0.078)
-    draw.rounded_rectangle(
-        [cursor_x, prompt_y - int(s * 0.012), cursor_x + int(s * 0.012), prompt_y + int(s * 0.012)],
-        radius=3,
-        fill=(248, 250, 252, 255),
-    )
-
-    # 3. Signature obsidian + gold/cyan "VC" badge in bottom-right corner
-    bx, by = int(s * 0.74), int(s * 0.74)
-    br_badge = int(s * 0.165)
-
-    bsh = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    bsh = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     ImageDraw.Draw(bsh).ellipse(
-        [bx - br_badge, by - br_badge + 16, bx + br_badge, by + br_badge + 16],
-        fill=(8, 14, 36, 170),
+        [bx - br_badge, by - br_badge + 18, bx + br_badge, by + br_badge + 18],
+        fill=(8, 14, 36, 165),
     )
-    bsh = bsh.filter(ImageFilter.GaussianBlur(radius=24))
+    bsh = bsh.filter(ImageFilter.GaussianBlur(radius=26))
     img = Image.alpha_composite(img, bsh)
 
     draw = ImageDraw.Draw(img)
@@ -190,28 +111,44 @@ def make_master_1024() -> Image.Image:
         [bx - br_badge, by - br_badge, bx + br_badge, by + br_badge],
         fill=(15, 23, 42, 255),
         outline=(248, 251, 255, 255),
-        width=16,
+        width=18,
     )
     draw.ellipse(
-        [bx - br_badge + 18, by - br_badge + 18, bx + br_badge - 18, by + br_badge - 18],
-        outline=(251, 191, 36, 225),
+        [bx - br_badge + 20, by - br_badge + 20, bx + br_badge - 20, by + br_badge - 20],
+        outline=(56, 189, 248, 210),
         width=8,
     )
 
-    # Aerodynamic V emblem inside badge
-    vx_l = bx - int(s * 0.078)
-    vx_r = bx + int(s * 0.078)
-    vy_top = by - int(s * 0.066)
-    vy_bot = by + int(s * 0.078)
-    thick = int(s * 0.035)
+    # Crisp aerodynamic "V" emblem (left white stroke + right electric-cyan velocity wing)
+    vx_l = bx - int(size * 0.088)
+    vx_r = bx + int(size * 0.088)
+    vy_top = by - int(size * 0.072)
+    vy_bot = by + int(size * 0.088)
+    thick = int(size * 0.038)
 
-    draw.polygon(
-        [(vx_l, vy_top), (vx_l + thick, vy_top), (bx + thick // 3, vy_bot), (bx - thick // 2, vy_bot)],
-        fill=(255, 255, 255, 255),
-    )
-    draw.polygon(
-        [(vx_r - thick, vy_top), (vx_r, vy_top), (bx + thick // 2, vy_bot), (bx - thick // 3, vy_bot)],
-        fill=(251, 191, 36, 255),
+    # Left arm of V (pure crisp white)
+    left_arm = [
+        (vx_l, vy_top),
+        (vx_l + thick, vy_top),
+        (bx + thick // 3, vy_bot),
+        (bx - thick // 2, vy_bot),
+    ]
+    draw.polygon(left_arm, fill=(255, 255, 255, 255))
+
+    # Right arm of V (glowing electric sky-cyan)
+    right_arm = [
+        (vx_r - thick, vy_top),
+        (vx_r, vy_top),
+        (bx + thick // 2, vy_bot),
+        (bx - thick // 3, vy_bot),
+    ]
+    draw.polygon(right_arm, fill=(56, 212, 255, 255))
+
+    # Subtle speed accent dash on top-right of V
+    draw.rounded_rectangle(
+        [vx_r - int(size * 0.015), vy_top - int(size * 0.018), vx_r + int(size * 0.025), vy_top + int(size * 0.008)],
+        radius=8,
+        fill=(147, 235, 255, 240),
     )
 
     return img.resize((1024, 1024), Image.Resampling.LANCZOS)

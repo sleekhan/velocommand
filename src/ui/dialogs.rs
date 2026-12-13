@@ -26,6 +26,50 @@ pub(super) fn dialog_window<'open>(
         .default_pos(ctx.screen_rect().center())
 }
 
+pub(super) fn confirm_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    text: impl Into<egui::WidgetText>,
+) -> bool {
+    // The Enter that opens a dialog must not also confirm it.
+    let already_visible = ui.ctx().read_response(ui.next_auto_id()).is_some();
+    let button = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text("↵"));
+    if button.clicked() {
+        return true;
+    }
+    if !button.enabled() || !already_visible {
+        return false;
+    }
+
+    let focused = ui.memory(|memory| memory.focused());
+    if focused
+        .filter(|id| *id != button.id)
+        .and_then(|id| ui.ctx().read_response(id))
+        .is_some_and(|focused| focused.layer_id == button.layer_id)
+    {
+        return false;
+    }
+
+    ui.input_mut(|input| {
+        let mut confirm = false;
+        input.events.retain(|event| {
+            let enter = matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if *modifiers == egui::Modifiers::NONE
+            );
+            confirm |= enter;
+            !enter
+        });
+        confirm
+    })
+}
+
 pub struct FileTarget {
     pub path: PathBuf,
     icon: IconKind,
@@ -278,8 +322,69 @@ pub enum ActiveDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::dialog_window;
-    use egui::{pos2, vec2, Context, Event, Id, Modifiers, PointerButton, Rect};
+    use super::{confirm_button, dialog_window};
+    use egui::{pos2, vec2, Context, Event, Id, Key, Modifiers, PointerButton, Rect};
+
+    #[test]
+    fn enter_confirms_an_open_dialog_and_respects_other_controls() {
+        let ctx = Context::default();
+        let field = Id::new("test_name");
+        let key = |modifiers, repeat| Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let mut name = String::from("sample");
+        let mut cancel_id = None;
+        let mut render = |events, enabled, focus_field, focus_cancel| {
+            let mut action = (false, false);
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    if focus_field {
+                        ctx.memory_mut(|memory| memory.request_focus(field));
+                    }
+                    if let Some(id) = cancel_id.filter(|_| focus_cancel) {
+                        ctx.memory_mut(|memory| memory.request_focus(id));
+                    }
+                    dialog_window(ctx, "Confirmation").show(ctx, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut name).id(field));
+                        action.0 = confirm_button(ui, enabled, "Confirm");
+                        let cancel = ui.button("Cancel");
+                        cancel_id = Some(cancel.id);
+                        action.1 = cancel.clicked();
+                    });
+                },
+            );
+            action
+        };
+
+        let enter = || vec![key(Modifiers::NONE, false)];
+        assert_eq!(render(enter(), true, false, false), (false, false));
+        // Release Enter between independent key presses.
+        let release = || {
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        render(release(), true, false, false);
+        assert_eq!(render(enter(), true, false, false), (true, false));
+        render(release(), true, false, false);
+        assert_eq!(render(enter(), true, true, false), (true, false));
+        render(release(), true, false, false);
+        assert_eq!(render(enter(), false, false, false), (false, false));
+        render(release(), true, false, false);
+        assert_eq!(render(enter(), true, false, true), (false, true));
+    }
 
     #[test]
     fn dialogs_start_centered_and_reopen_where_they_were_moved() {

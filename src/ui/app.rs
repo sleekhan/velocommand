@@ -19,7 +19,7 @@ use crate::platform::macos_bridge;
 use crate::storage::config::{
     load_config, save_config, AppConfig, BookmarkEntry, RenamePreset, UserCommand,
 };
-use crate::ui::dialogs::{dialog_window, target_list, ActiveDialog, FileTarget};
+use crate::ui::dialogs::{confirm_button, dialog_window, target_list, ActiveDialog, FileTarget};
 use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
@@ -3257,8 +3257,7 @@ impl VeloCommandApp {
                         ui.checkbox(background, t("Run in background (queue)"));
                         ui.separator();
                         ui.horizontal(|ui| {
-                            let go = ui.button(if *is_move { t("Move") } else { t("Copy") }).clicked()
-                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            let go = confirm_button(ui, true, if *is_move { t("Move") } else { t("Copy") });
                             if go {
                                 let dst = PathBuf::from(dest_dir.trim());
                                 let paths: Vec<_> = sources.iter().map(|target| target.path.clone()).collect();
@@ -3317,8 +3316,7 @@ impl VeloCommandApp {
                         ui.label(t("New name:"));
                         ui.add(egui::TextEdit::singleline(new_name).desired_width(360.0));
                         ui.horizontal(|ui| {
-                            let ok = ui.button(t("OK")).clicked()
-                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            let ok = confirm_button(ui, true, t("OK"));
                             if ok {
                                 match operations::rename_single(target, new_name) {
                                     Ok(_) => {
@@ -3345,8 +3343,7 @@ impl VeloCommandApp {
                         ui.label(t("Folder name (supports nested a/b/c or multiple a|b):"));
                         ui.add(egui::TextEdit::singleline(name).desired_width(380.0));
                         ui.horizontal(|ui| {
-                            let ok = ui.button(t("Create")).clicked()
-                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            let ok = confirm_button(ui, true, t("Create"));
                             if ok {
                                 match operations::create_directories(base_dir, name) {
                                     Ok(v) => {
@@ -3374,8 +3371,7 @@ impl VeloCommandApp {
                         ui.label(t("File name:"));
                         ui.add(egui::TextEdit::singleline(name).desired_width(360.0));
                         ui.horizontal(|ui| {
-                            let ok = ui.button(t("Create & Edit")).clicked()
-                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            let ok = confirm_button(ui, true, t("Create & Edit"));
                             if ok {
                                 match operations::create_empty_file(base_dir, name) {
                                     Ok(p) => {
@@ -3414,7 +3410,7 @@ impl VeloCommandApp {
                             } else {
                                 RichText::new(t("Move to Trash"))
                             };
-                            if ui.button(action).clicked() {
+                            if confirm_button(ui, true, action) {
                                 let targets = paths.iter().map(|target| target.path.clone()).collect();
                                 self.run_delete(ctx, targets, *permanent);
                                 keep_open = false;
@@ -3439,8 +3435,7 @@ impl VeloCommandApp {
                         ui.label(t("Wildcard pattern (e.g. *.rs;*.toml):"));
                         ui.add(egui::TextEdit::singleline(pattern).desired_width(300.0));
                         ui.horizontal(|ui| {
-                            let ok = ui.button(t("OK")).clicked()
-                                || ui.input(|i| i.key_pressed(Key::Enter));
+                            let ok = confirm_button(ui, true, t("OK"));
                             if ok {
                                 self.active_pane_mut()
                                     .tab_mut()
@@ -3611,7 +3606,7 @@ impl VeloCommandApp {
 
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(preview_worker.is_none() && preview_error.is_none(), egui::Button::new(t("Start Rename"))).clicked() {
+                            if confirm_button(ui, preview_worker.is_none() && preview_error.is_none(), t("Start Rename")) {
                                 let preview = preview.clone();
                                 self.run_work(ctx, "Renaming files…", move |_| multi_rename::execute_multi_rename(&preview),
                                     |app, result| {
@@ -3756,7 +3751,7 @@ impl VeloCommandApp {
                         });
 
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(worker.is_none(), egui::Button::new(self.t("Start Search"))).clicked() {
+                            if confirm_button(ui, worker.is_none(), self.t("Start Search")) {
                                 query.min_size_bytes = min_kb.trim().parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
                                 query.max_size_bytes = max_kb.trim().parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
                                 query.modified_after = search::parse_date(min_date);
@@ -3876,7 +3871,7 @@ impl VeloCommandApp {
                 let mut connect = false;
                 dialog_window(ctx, self.t("Connect to SMB Server")).open(&mut open).show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(address).desired_width(330.0).hint_text("smb://server/share"));
-                    connect = ui.button(self.t("Connect")).clicked();
+                    connect = confirm_button(ui, true, self.t("Connect"));
                 });
                 if connect {
                     match macos_bridge::open_smb_share(address) {
@@ -4032,7 +4027,12 @@ impl VeloCommandApp {
                             ui.checkbox(by_content, t("By content"));
                             ui.checkbox(empty_dirs, t("Empty dirs"));
                             ui.checkbox(show_equal, t("Show equal (=)"));
-                            if ui.button(t("Compare")).clicked() {
+                            let compare = if *compared {
+                                ui.button(t("Compare")).clicked()
+                            } else {
+                                confirm_button(ui, true, t("Compare"))
+                            };
+                            if compare {
                                 let (left, right) = (left_dir.clone(), right_dir.clone());
                                 let (recursive, by_content, empty_dirs) = (*recursive, *by_content, *empty_dirs);
                                 self.run_work(ctx, "Comparing folders…",
@@ -4051,7 +4051,7 @@ impl VeloCommandApp {
                                     },
                                 );
                             }
-                            if *compared && ui.button(t("Synchronize Now")).clicked() {
+                            if *compared && confirm_button(ui, true, t("Synchronize Now")) {
                                 let (left, right, plan) = (left_dir.clone(), right_dir.clone(), entries.clone());
                                 self.run_work(ctx, "Synchronizing folders…", move |_| diff::execute_sync(&left, &right, &plan),
                                     move |app, result| {
@@ -4140,7 +4140,7 @@ impl VeloCommandApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.button(t("Pack")).clicked() {
+                            if confirm_button(ui, true, t("Pack")) {
                                 let sources = sources.clone();
                                 let output = PathBuf::from(output_path.trim());
                                 let format = *format;
@@ -4170,7 +4170,7 @@ impl VeloCommandApp {
                         ui.label(t("Extract to:"));
                         ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
                         ui.horizontal(|ui| {
-                            if ui.button(t("Extract")).clicked() {
+                            if confirm_button(ui, true, t("Extract")) {
                                 let archive_path = archive_path.clone();
                                 let destination = PathBuf::from(dest_dir.trim());
                                 self.run_file_work(ctx, "Extracting archive…", move |progress| {
@@ -4245,7 +4245,7 @@ impl VeloCommandApp {
                             ui.add(egui::TextEdit::singleline(chunk_mb).desired_width(80.0));
                         });
                         ui.horizontal(|ui| {
-                            if ui.button(t("Split")).clicked() {
+                            if confirm_button(ui, true, t("Split")) {
                                 let mb: f64 = chunk_mb.trim().parse::<f64>().unwrap_or(10.0_f64).max(0.01);
                                 let bytes = (mb * 1024.0 * 1024.0) as u64;
                                 let source = source.clone();
@@ -4276,7 +4276,7 @@ impl VeloCommandApp {
                         ui.label(t("Output file:"));
                         ui.add(egui::TextEdit::singleline(dest_file).desired_width(420.0));
                         ui.horizontal(|ui| {
-                            if ui.button(t("Combine")).clicked() {
+                            if confirm_button(ui, true, t("Combine")) {
                                 let first_part = first_part.clone();
                                 let destination = PathBuf::from(dest_file.trim());
                                 self.run_file_work(ctx, "Combining files…", move |_| {
@@ -4336,7 +4336,7 @@ impl VeloCommandApp {
                             ui.separator();
                             ui.label(t("Min KB:"));
                             ui.add(egui::TextEdit::singleline(min_kb).desired_width(60.0));
-                            if ui.button(t("Start Search")).clicked() {
+                            if confirm_button(ui, true, t("Start Search")) {
                                 query.min_size = min_kb
                                     .trim()
                                     .parse::<u64>()
@@ -4634,7 +4634,7 @@ impl VeloCommandApp {
                         ui.checkbox(recursive, t("Apply recursively to subdirectories"));
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.button(t("Apply")).clicked() {
+                            if confirm_button(ui, true, t("Apply")) {
                                 apply = true;
                             }
                             if ui.button(t("Cancel")).clicked() {
@@ -4693,7 +4693,7 @@ impl VeloCommandApp {
                             ui.colored_label(Color32::from_rgb(248, 113, 113), e);
                         }
                         ui.horizontal(|ui| {
-                            if ui.button(if *decoding { t("Decode") } else { t("Encode") }).clicked() {
+                            if confirm_button(ui, true, if *decoding { t("Decode") } else { t("Encode") }) {
                                 let source = source.clone();
                                 let destination = PathBuf::from(dest.trim());
                                 let (decoding, format) = (*decoding, *format);
@@ -4858,7 +4858,7 @@ impl VeloCommandApp {
                                 *copied = true;
                                 self.status_message = self.t("File list copied to clipboard.").to_string();
                             }
-                            if ui.button(t("Save File")).clicked() {
+                            if confirm_button(ui, true, t("Save File")) {
                                 let destination = dest.trim().to_string();
                                 let contents = text.clone();
                                 self.run_work(ctx, "Saving file list…", move |_| {
@@ -4946,7 +4946,7 @@ impl VeloCommandApp {
                     ui.label(t("Selection file (one file name per line):"));
                     ui.add(egui::TextEdit::singleline(path).desired_width(460.0));
                     ui.horizontal(|ui| {
-                        if ui.button(if *save { t("Save") } else { t("Load") }).clicked() {
+                        if confirm_button(ui, true, if *save { t("Save") } else { t("Load") }) {
                             let p = PathBuf::from(path.trim());
                             let result = if *save {
                                 self.active_pane()
