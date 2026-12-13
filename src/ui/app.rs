@@ -52,6 +52,7 @@ pub struct VeloCommandApp {
     lister_open: bool,
     lister: FileViewerState,
     dialog: Option<ActiveDialog>,
+    updates: super::updates::UpdateCheck,
     cmd_input: String,
     cmd_output: String,
     show_cmd_output: bool,
@@ -109,6 +110,7 @@ impl VeloCommandApp {
             lister_open: false,
             lister: FileViewerState::default(),
             dialog: None,
+            updates: super::updates::UpdateCheck::default(),
             cmd_input: String::new(),
             cmd_output: String::new(),
             show_cmd_output: false,
@@ -1592,6 +1594,11 @@ impl VeloCommandApp {
             });
 
             ui.menu_button(self.t("Help"), |ui| {
+                if ui.button(t("Check for Updates…")).clicked() {
+                    self.updates.start(ctx);
+                    self.dialog = Some(ActiveDialog::Updates);
+                    ui.close_menu();
+                }
                 if ui.button(t("About VeloCommand")).clicked() {
                     self.dialog = Some(ActiveDialog::About);
                     ui.close_menu();
@@ -4863,7 +4870,18 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::About => {
-                keep_open = super::about::show(ctx, lang, &self.palette);
+                match super::about::show(ctx, lang, &self.palette) {
+                    super::about::Action::KeepOpen => {}
+                    super::about::Action::Close => keep_open = false,
+                    super::about::Action::CheckForUpdates => {
+                        self.updates.start(ctx);
+                        dlg = ActiveDialog::Updates;
+                    }
+                }
+            }
+
+            ActiveDialog::Updates => {
+                keep_open = self.updates.show(ctx, lang);
             }
         }
 

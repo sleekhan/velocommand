@@ -3,6 +3,7 @@ name: macOS build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -34,6 +35,17 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Resolve package version
+        id: version
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Release tag must match Cargo.toml: v$version" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
       - name: Set up build dependencies
         run: |
           rustup update stable --no-self-update
@@ -50,17 +62,50 @@ jobs:
           ./scripts/build-dmg.sh "${{ matrix.arch }}"
 
       - name: Verify app and checksum
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.value }}
         run: |
           codesign --verify --strict dist/VeloCommand.app
           lipo -verify_arch "${{ matrix.arch }}" dist/VeloCommand.app/Contents/MacOS/velocommand
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/VeloCommand.app/Contents/Info.plist)" = "$EXPECTED_VERSION"
           cd dist
-          shasum -a 256 -c VeloCommand-*-${{ matrix.arch }}.dmg.sha256
+          shasum -a 256 -c "VeloCommand-$EXPECTED_VERSION-${{ matrix.arch }}.dmg.sha256"
 
       - uses: actions/upload-artifact@v7
         with:
           name: VeloCommand-macOS-${{ matrix.arch }}
           path: |
-            dist/VeloCommand-*.dmg
-            dist/VeloCommand-*.dmg.sha256
+            dist/VeloCommand-${{ steps.version.outputs.value }}-${{ matrix.arch }}.dmg
+            dist/VeloCommand-${{ steps.version.outputs.value }}-${{ matrix.arch }}.dmg.sha256
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    name: Publish macOS release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: VeloCommand-macOS-*
+          path: release
+          merge-multiple: true
+
+      - name: Publish DMGs and checksums
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          files=()
+          for arch in arm64 x86_64; do
+            dmg="VeloCommand-$version-$arch.dmg"
+            sha256sum -c "$dmg.sha256"
+            files+=("$dmg" "$dmg.sha256")
+          done
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${files[@]}"

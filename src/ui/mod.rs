@@ -10,5 +10,6 @@ pub mod viewer;
 
 mod preferences;
 mod remote;
+mod updates;
 
 pub mod startup;

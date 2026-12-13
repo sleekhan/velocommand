@@ -547,3 +547,16 @@ macOS Quick Look	macOS 빠른 보기	macOS クイックルック	macOS 快速查
 {0} items selected	{0}개 항목 선택됨	{0} 項目を選択中	已选中 {0} 项	已選取 {0} 項
 {0} reclaimable	{0} 확보 가능	{0} を解放可能	可释放 {0}	可釋放 {0}
 … and {0} more	… 외 {0}개	… ほか {0} 項目	… 以及其他 {0} 项	… 以及其他 {0} 項
+Check for Updates…	업데이트 확인…	アップデートを確認…	检查更新…	檢查更新…
+Software Update	소프트웨어 업데이트	ソフトウェアアップデート	软件更新	軟體更新
+Installed version: {0}	설치된 버전: {0}	インストール済みバージョン: {0}	已安装版本：{0}	已安裝版本：{0}
+Checking for updates…	업데이트 확인 중…	アップデートを確認中…	正在检查更新…	正在檢查更新…
+VeloCommand is up to date.	VeloCommand가 최신 버전입니다.	VeloCommand は最新バージョンです。	VeloCommand 已是最新版本。	VeloCommand 已是最新版本。
+No public release is available yet.	아직 공개된 릴리스가 없습니다.	公開済みのリリースはまだありません。	尚无公开发行版本。	目前尚無公開發行版本。
+Version {0} is available.	새 버전 {0}을 사용할 수 있습니다.	バージョン {0} が利用できます。	新版本 {0} 已发布。	新版本 {0} 已發行。
+Download macOS DMG	macOS DMG 다운로드	macOS 用 DMG をダウンロード	下载 macOS DMG	下載 macOS DMG
+This release has no DMG for your Mac.	이 릴리스에는 사용 중인 Mac에 맞는 DMG가 없습니다.	このリリースにはお使いの Mac 用の DMG がありません。	此版本没有适用于此 Mac 的 DMG。	此版本沒有適用於這部 Mac 的 DMG。
+View release on GitHub	GitHub에서 릴리스 보기	GitHub でリリースを表示	在 GitHub 上查看此版本	在 GitHub 上檢視此版本
+View releases on GitHub	GitHub에서 릴리스 목록 보기	GitHub でリリース一覧を表示	在 GitHub 上查看版本列表	在 GitHub 上檢視版本列表
+Could not check for updates.	업데이트를 확인할 수 없습니다.	アップデートを確認できませんでした。	无法检查更新。	無法檢查更新。
+Check Again	다시 확인	再確認	重新检查	重新檢查

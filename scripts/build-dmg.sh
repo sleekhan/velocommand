@@ -3,10 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_SRC="$ROOT_DIR/dist/VeloCommand.app"
-VERSION="${VERSION:-1.0.0}"
 ARCH="${1:-arm64}"
-DMG_NAME="VeloCommand-${VERSION}-${ARCH}.dmg"
-DMG_OUT="$ROOT_DIR/dist/$DMG_NAME"
 VOL_NAME="VeloCommand Installer"
 
 case "$ARCH" in
@@ -18,6 +15,10 @@ if [[ ! -d "$APP_SRC" ]]; then
     echo "==> Building $APP_SRC"
     "$ROOT_DIR/scripts/build-docker.sh" "$target"
 fi
+lipo -verify_arch "$ARCH" "$APP_SRC/Contents/MacOS/velocommand"
+VERSION="${VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_SRC/Contents/Info.plist")}"
+DMG_NAME="VeloCommand-${VERSION}-${ARCH}.dmg"
+DMG_OUT="$ROOT_DIR/dist/$DMG_NAME"
 
 mkdir -p "$ROOT_DIR/dist"
 WORK_DIR="$(mktemp -d "$ROOT_DIR/dist/.dmg-build.XXXXXX")"

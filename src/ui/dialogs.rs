@@ -161,4 +161,5 @@ pub enum ActiveDialog {
     RemoteBrowser(RemoteBrowser),
     Preferences(Box<crate::ui::preferences::SettingsWindow>),
     About,
+    Updates,
 }

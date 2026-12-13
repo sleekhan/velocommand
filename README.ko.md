@@ -111,6 +111,12 @@ make test
 
 `main`에 푸시하거나 풀 리퀘스트를 열면 GitHub Actions가 Apple Silicon과 Intel에서 테스트하고 앱과 DMG를 빌드합니다. **Actions → macOS build → Artifacts**에서 아키텍처별 DMG와 SHA-256 파일을 내려받을 수 있습니다. **Run workflow**로 수동 실행할 수도 있습니다.
 
+## 소프트웨어 업데이트
+
+**도움말 → 업데이트 확인…**을 선택하거나 **VeloCommand 정보**에서 같은 버튼을 누르세요. 새 정식 버전이 있으면 Mac에 맞는 DMG를 내려받고, VeloCommand를 종료한 뒤 **응용 프로그램** 폴더의 앱을 교체하세요.
+
+새 버전을 배포하려면 `Cargo.toml`의 버전을 올리고 `v1.1.0`처럼 일치하는 태그를 푸시하세요. 두 macOS 빌드가 통과하면 GitHub Actions가 [GitHub Releases](https://github.com/sleekhan/velocommand/releases)에 DMG와 SHA-256 체크섬을 게시합니다.
+
 ## macOS Finder 연동 및 설치
 
 DMG를 열면 Finder에 **VeloCommand Installer** 볼륨이 나타납니다. 왼쪽의 **VeloCommand.app**을 오른쪽 **Applications**로 끌어 놓으세요. 이전 이미지의 볼륨이 열려 있다면 새 볼륨과 구분하여 확인할 수 있습니다.

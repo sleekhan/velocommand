@@ -2,10 +2,17 @@ use crate::i18n::{tr, Lang};
 use crate::ui::theme::ThemePalette;
 use egui::{Context, RichText, TextureHandle};
 
-pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> bool {
+pub enum Action {
+    KeepOpen,
+    Close,
+    CheckForUpdates,
+}
+
+pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> Action {
     let t = |key| tr(lang, key);
     let mut open = true;
     let mut close = false;
+    let mut check_for_updates = false;
     egui::Window::new(t("About VeloCommand"))
         .id(egui::Id::new("about_velocommand"))
         .open(&mut open)
@@ -65,9 +72,16 @@ pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> bool {
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = ui.button(t("Close")).clicked();
+                check_for_updates = ui.button(t("Check for Updates…")).clicked();
             });
         });
-    open && !close
+    if check_for_updates {
+        Action::CheckForUpdates
+    } else if open && !close {
+        Action::KeepOpen
+    } else {
+        Action::Close
+    }
 }
 
 fn app_icon(ctx: &Context) -> Option<TextureHandle> {

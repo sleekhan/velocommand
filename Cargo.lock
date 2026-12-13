@@ -2493,6 +2493,7 @@ dependencies = [
  "md-5",
  "raw-window-handle",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

@@ -22,6 +22,11 @@ if [[ "$BACKEND" == auto ]]; then
 fi
 
 cd "$ROOT_DIR"
+VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Expected a macOS bundle version in Cargo.toml (major.minor.patch)." >&2
+    exit 2
+fi
 mkdir -p dist target
 STAGING="$(mktemp -d "$ROOT_DIR/dist/.velocommand-build.XXXXXX")"
 APP_DIR="$ROOT_DIR/dist/VeloCommand.app"
@@ -72,7 +77,17 @@ echo "Assembling dist/VeloCommand.app"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 cp "target/$TARGET/release/velocommand" "$STAGED_APP/Contents/MacOS/velocommand"
 chmod +x "$STAGED_APP/Contents/MacOS/velocommand"
-cp macos/Info.plist "$STAGED_APP/Contents/Info.plist"
+python3 - "$VERSION" "$STAGED_APP/Contents/Info.plist" <<'PY'
+import plistlib
+import sys
+
+with open("macos/Info.plist", "rb") as source:
+    info = plistlib.load(source)
+info["CFBundleShortVersionString"] = sys.argv[1]
+info["CFBundleVersion"] = sys.argv[1]
+with open(sys.argv[2], "wb") as destination:
+    plistlib.dump(info, destination)
+PY
 cp "$STAGING/AppIcon.icns" "$STAGED_APP/Contents/Resources/AppIcon.icns"
 cp -R macos/Resources/. "$STAGED_APP/Contents/Resources/"
 printf 'APPLVCMD' > "$STAGED_APP/Contents/PkgInfo"
