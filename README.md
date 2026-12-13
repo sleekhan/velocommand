@@ -14,7 +14,7 @@ VeloCommand brings the core workflows of Total Commander to macOS. It is written
   - **`F4` Edit** — Open a file in the configured external editor. `⇧F4` creates a new file for editing.
   - **`F5` Copy and `F6` Move** — Choose how to handle existing destination files, or queue a transfer in the background. `⇧F6` renames an item in place.
   - **`F7` New folder** — Create nested paths such as `a/b/c` or multiple folders separated by `|`.
-  - **`F8` Delete** — Move selections to the macOS Trash. `⇧F8` permanently deletes them.
+  - **`Delete` or `F8`** — Move the selected files or folders to the macOS Trash. `⇧F8` permanently deletes them.
 - **Search and batch tools** — Find files by name, text, size, or modification date (`⌥F7` or `⇧⌘F`). Search inside ZIP, JAR, EPUB, and supported TAR archives, or open local results in a separate tab. Find duplicate files with SHA-256 verification (`⇧⌘D`). Rename multiple files with masks, counters, regular expressions, and a live preview (`⌘M`).
 - **Compare and synchronize** — Compare text line by line, edit UTF-8 files and compare them again, or find the first differing byte in binary and large files. Compare folders recursively and choose the direction of synchronization.
 - **Archives and utilities** — Browse archives and preview entries with `F3`. Create ZIP, TAR, TAR.GZ, and 7-Zip archives with `⌥F5`. Extract archives with `⌥F9`. macOS archive tools also support browsing and extracting formats such as RAR, CAB, XAR, and CPIO. Split or join files, calculate CRC32, MD5, and SHA-256, edit permissions, and encode or decode UUE and Base64.
@@ -67,9 +67,9 @@ For a manual build, enter a `version` such as `1.2.3` to set the app version and
 
 ## Software updates
 
-Choose **Help → Check for Updates…**, or use the same button in **About VeloCommand**. When a newer stable version is available, download the DMG for your Mac, quit VeloCommand, and replace the app in **Applications**.
+VeloCommand checks for stable releases at launch and downloads eligible updates in the background. It verifies the release's SHA-256 digest and the app signature, then automatically replaces the app when you quit normally. The next launch uses the new version. You can check again in **Help → Check for Updates…** or **About VeloCommand** and download the DMG from there if automatic installation is unavailable.
 
-Set the update check proxy in **Preferences → Connections**. You can use the process environment, connect directly, or enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials. DMG links open in your browser.
+The update checker and automatic downloads use the proxy set in **Preferences → Connections**. You can use the process environment, connect directly, or enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials. Manual DMG links open in your browser.
 
 To publish an update, open **Actions → macOS build → Run workflow**, select `main`, enter a `version` such as `1.1.0`, and select `publish`. You can also run `gh workflow run macos-build.yml --ref main -f version=1.1.0 -f publish=true`. After both builds pass, the workflow creates `v1.1.0` at the built commit or reuses the tag if it already points to that commit. It then publishes both DMGs and their SHA-256 checksums to [GitHub Releases](https://github.com/sleekhan/velocommand/releases).
 

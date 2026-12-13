@@ -566,3 +566,7 @@ No proxy	프록시 사용 안 함	プロキシなし	不使用代理	不使用�
 Manual proxy	프록시 직접 지정	プロキシを手動で指定	手动设置代理	手動設定代理
 Proxy URL	프록시 URL	プロキシ URL	代理 URL	代理 URL
 Enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials.	인증 정보가 없는 HTTP, HTTPS 또는 SOCKS5 프록시 URL을 입력하세요.	認証情報を含まない HTTP、HTTPS、または SOCKS5 プロキシ URL を入力してください。	请输入不含身份验证信息的 HTTP、HTTPS 或 SOCKS5 代理 URL。	請輸入不含驗證資訊的 HTTP、HTTPS 或 SOCKS5 代理 URL。
+Downloading update…	업데이트 다운로드 중…	アップデートをダウンロード中…	正在下载更新…	正在下載更新…
+The update will install when you quit VeloCommand.	VeloCommand를 종료하면 업데이트가 설치됩니다.	VeloCommand の終了時にアップデートがインストールされます。	退出 VeloCommand 时将安装更新。	結束 VeloCommand 時將安裝更新。
+Version {0} will install when you quit VeloCommand.	VeloCommand를 종료하면 {0} 버전이 설치됩니다.	VeloCommand の終了時にバージョン {0} がインストールされます。	退出 VeloCommand 时将安装版本 {0}。	結束 VeloCommand 時將安裝版本 {0}。
+Automatic installation is unavailable.	자동 설치를 사용할 수 없습니다.	自動インストールは利用できません。	无法自动安装。	無法自動安裝。

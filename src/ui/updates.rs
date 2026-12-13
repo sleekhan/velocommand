@@ -6,6 +6,8 @@ use serde::Deserialize;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+mod install;
+
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_API: &str = "https://api.github.com/repos/sleekhan/velocommand/releases/latest";
 const RELEASES: &str = "https://github.com/sleekhan/velocommand/releases";
@@ -25,14 +27,47 @@ pub(super) enum Outcome {
         version: Version,
         release_url: String,
         download_url: Option<String>,
+        digest: Option<[u8; 32]>,
+        installation: Installation,
     },
     Failed,
 }
 
+pub(super) enum Installation {
+    Unavailable,
+    Downloading(Receiver<std::io::Result<install::PreparedUpdate>>),
+    Ready(install::PreparedUpdate),
+    Failed,
+}
+
+impl Installation {
+    fn poll(&mut self) -> Option<Version> {
+        let Self::Downloading(worker) = self else {
+            return None;
+        };
+        match worker.try_recv() {
+            Ok(Ok(update)) => {
+                let version = update.version.clone();
+                *self = Self::Ready(update);
+                Some(version)
+            }
+            Ok(Err(error)) => {
+                eprintln!("VeloCommand update preparation failed: {error}");
+                *self = Self::Failed;
+                None
+            }
+            Err(TryRecvError::Disconnected) => {
+                *self = Self::Failed;
+                None
+            }
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+}
+
 impl UpdateCheck {
     pub(super) fn start(&mut self, ctx: &Context, proxy: &UpdateProxy) {
-        self.poll();
-        if !matches!(self, Self::Checking(_)) {
+        if !matches!(self, Self::Checking(_)) && !self.has_pending_update() {
             let proxy = proxy.clone();
             *self = Self::Checking(super::startup::background(ctx, "update check", move || {
                 check(&proxy)
@@ -40,18 +75,72 @@ impl UpdateCheck {
         }
     }
 
-    fn poll(&mut self) {
+    fn has_pending_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Finished(Outcome::Available {
+                installation: Installation::Downloading(_) | Installation::Ready(_),
+                ..
+            })
+        )
+    }
+
+    pub(super) fn poll(&mut self, ctx: &Context, proxy: &UpdateProxy) -> Option<Version> {
         if let Self::Checking(worker) = self {
             match worker.try_recv() {
-                Ok(result) => *self = Self::Finished(result),
+                Ok(mut result) => {
+                    if let Outcome::Available {
+                        version,
+                        download_url: Some(url),
+                        digest: Some(digest),
+                        installation,
+                        ..
+                    } = &mut result
+                    {
+                        if let Some(destination) = install::current_bundle() {
+                            let (version, url, digest, proxy) =
+                                (version.clone(), url.clone(), *digest, proxy.clone());
+                            *installation = Installation::Downloading(super::startup::background(
+                                ctx,
+                                "update download",
+                                move || {
+                                    install::PreparedUpdate::download(
+                                        destination,
+                                        version,
+                                        &url,
+                                        digest,
+                                        &proxy,
+                                    )
+                                },
+                            ));
+                        }
+                    }
+                    *self = Self::Finished(result);
+                }
                 Err(TryRecvError::Disconnected) => *self = Self::Finished(Outcome::Failed),
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Self::Finished(Outcome::Available { installation, .. }) = self {
+            return installation.poll();
+        }
+        None
+    }
+
+    pub(super) fn install_on_exit(&mut self) {
+        if let Self::Finished(Outcome::Available { installation, .. }) = self {
+            installation.poll();
+            if let Installation::Ready(update) =
+                std::mem::replace(installation, Installation::Unavailable)
+            {
+                if let Err(error) = update.install() {
+                    eprintln!("VeloCommand update installation failed: {error}");
+                }
             }
         }
     }
 
     pub(super) fn show(&mut self, ctx: &Context, lang: Lang, proxy: &UpdateProxy) -> bool {
-        self.poll();
         let t = |key| tr(lang, key);
         let mut open = true;
         let mut close = false;
@@ -83,12 +172,31 @@ impl UpdateCheck {
                         version,
                         release_url,
                         download_url,
+                        installation,
+                        ..
                     }) => {
                         ui.strong(message(
                             lang,
                             "Version {0} is available.",
                             &[&version.to_string()],
                         ));
+                        match installation {
+                            Installation::Downloading(_) => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(t("Downloading update…"));
+                                });
+                            }
+                            Installation::Ready(_) => {
+                                ui.label(t("The update will install when you quit VeloCommand."));
+                            }
+                            Installation::Failed | Installation::Unavailable
+                                if download_url.is_some() =>
+                            {
+                                ui.label(t("Automatic installation is unavailable."));
+                            }
+                            _ => {}
+                        }
                         if let Some(url) = download_url {
                             if ui.button(t("Download macOS DMG")).clicked() {
                                 ctx.open_url(OpenUrl::new_tab(url.as_str()));
@@ -107,7 +215,7 @@ impl UpdateCheck {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = ui.button(t("Close")).clicked();
-                        if matches!(self, Self::Finished(_)) {
+                        if matches!(self, Self::Finished(_)) && !self.has_pending_update() {
                             retry = ui.button(t("Check Again")).clicked();
                         }
                     });
@@ -120,7 +228,7 @@ impl UpdateCheck {
     }
 }
 
-fn update_command(proxy: &UpdateProxy) -> Option<Command> {
+fn curl(proxy: &UpdateProxy) -> Option<Command> {
     if !proxy.is_valid() {
         return None;
     }
@@ -132,16 +240,8 @@ fn update_command(proxy: &UpdateProxy) -> Option<Command> {
         "=https",
         "--connect-timeout",
         "5",
-        "--max-time",
-        "15",
-        "--max-filesize",
-        "1048576",
-        "--header",
-        "Accept: application/vnd.github+json",
         "--user-agent",
         concat!("VeloCommand/", env!("CARGO_PKG_VERSION")),
-        "--write-out",
-        "\n%{http_code}",
     ]);
     match proxy {
         UpdateProxy::Environment => {}
@@ -152,7 +252,22 @@ fn update_command(proxy: &UpdateProxy) -> Option<Command> {
             command.args(["--proxy", address.trim(), "--noproxy", ""]);
         }
     }
-    command.arg(LATEST_API);
+    Some(command)
+}
+
+fn update_command(proxy: &UpdateProxy) -> Option<Command> {
+    let mut command = curl(proxy)?;
+    command.args([
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "1048576",
+        "--header",
+        "Accept: application/vnd.github+json",
+        "--write-out",
+        "\n%{http_code}",
+        LATEST_API,
+    ]);
     Some(command)
 }
 
@@ -195,6 +310,7 @@ struct Release {
 struct Asset {
     name: String,
     state: String,
+    digest: Option<String>,
 }
 
 fn interpret_response(response: &[u8], current_version: &str, arch: Option<&str>) -> Outcome {
@@ -224,18 +340,29 @@ fn interpret_response(response: &[u8], current_version: &str, arch: Option<&str>
         return Outcome::UpToDate;
     }
 
-    let download_url = arch.and_then(|arch| {
+    let download = arch.and_then(|arch| {
         let filename = format!("VeloCommand-{version}-{arch}.dmg");
         release
             .assets
             .iter()
-            .any(|asset| asset.name == filename && asset.state == "uploaded")
-            .then(|| format!("{RELEASES}/download/{tag}/{filename}"))
+            .find(|asset| asset.name == filename && asset.state == "uploaded")
+            .map(|asset| (format!("{RELEASES}/download/{tag}/{filename}"), asset))
+    });
+    let digest = download.as_ref().and_then(|(_, asset)| {
+        let mut digest = [0; 32];
+        hex::decode_to_slice(
+            asset.digest.as_deref()?.strip_prefix("sha256:")?,
+            &mut digest,
+        )
+        .ok()?;
+        Some(digest)
     });
     Outcome::Available {
         version,
         release_url: format!("{RELEASES}/tag/{tag}"),
-        download_url,
+        download_url: download.map(|(url, _)| url),
+        digest,
+        installation: Installation::Unavailable,
     }
 }
 
@@ -267,6 +394,8 @@ mod tests {
             version: Version::new(2, 0, 0),
             release_url: RELEASES.into(),
             download_url: Some(RELEASES.into()),
+            digest: None,
+            installation: Installation::Unavailable,
         });
         let available = height(&ctx, "velocommand_software_update", |ctx| {
             update.show(ctx, Lang::En, &UpdateProxy::Environment);
@@ -305,11 +434,13 @@ mod tests {
                 .get_args()
                 .map(|arg| arg.to_str().unwrap())
                 .collect();
-            let options = args.split_last().unwrap();
-            assert_eq!(options.0, &LATEST_API);
-            assert!(options.1.ends_with(&extra_args));
+            assert_eq!(args.last(), Some(&LATEST_API));
             if extra_args.is_empty() {
                 assert!(!args.contains(&"--proxy") && !args.contains(&"--noproxy"));
+            } else {
+                assert!(args
+                    .windows(extra_args.len())
+                    .any(|window| window == extra_args));
             }
         }
 
@@ -334,7 +465,7 @@ mod tests {
                 "draft": false,
                 "prerelease": prerelease,
                 "assets": [
-                    {"name": "VeloCommand-1.10.0-arm64.dmg", "state": "uploaded"},
+                    {"name": "VeloCommand-1.10.0-arm64.dmg", "state": "uploaded", "digest": format!("sha256:{}", "ab".repeat(32))},
                     {"name": "VeloCommand-1.10.0-x86_64.dmg", "state": "open"}
                 ]
             })
@@ -346,8 +477,8 @@ mod tests {
         let response = response("v1.10.0", false);
         let arm = interpret_response(response.as_bytes(), "1.9.0", Some("arm64"));
         assert!(
-            matches!(arm, Outcome::Available { download_url: Some(url), .. }
-            if url == format!("{RELEASES}/download/v1.10.0/VeloCommand-1.10.0-arm64.dmg"))
+            matches!(arm, Outcome::Available { download_url: Some(url), digest: Some(digest), .. }
+            if url == format!("{RELEASES}/download/v1.10.0/VeloCommand-1.10.0-arm64.dmg") && digest == [0xab; 32])
         );
         let intel = interpret_response(response.as_bytes(), "1.9.0", Some("x86_64"));
         assert!(matches!(

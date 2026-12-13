@@ -93,6 +93,10 @@ impl VeloCommandApp {
             tree_expanded.insert((PaneSide::Right, home));
         }
         let status_message = tr(lang, "VeloCommand ready").to_string();
+        let mut updates = super::updates::UpdateCheck::default();
+        if cfg!(target_os = "macos") {
+            updates.start(&cc.egui_ctx, &config.update_proxy);
+        }
 
         Self {
             quick_view: config.quick_view_at_startup,
@@ -110,7 +114,7 @@ impl VeloCommandApp {
             lister_open: false,
             lister: FileViewerState::default(),
             dialog: None,
-            updates: super::updates::UpdateCheck::default(),
+            updates,
             cmd_input: String::new(),
             cmd_output: String::new(),
             show_cmd_output: false,
@@ -977,6 +981,15 @@ impl VeloCommandApp {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
+            let pressed_once = |key| {
+                i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                    key: pressed, pressed: true, repeat: false, ..
+                } if *pressed == key))
+            };
+            let mac_delete = cfg!(target_os = "macos") && !alt && pressed_once(Key::Backspace) && {
+                let tab = self.active_pane().tab();
+                cmd || !tab.selected.is_empty() || tab.current_entry().is_some_and(|entry| !entry.is_parent)
+            };
 
             if i.key_pressed(Key::Tab) {
                 switch_pane = true;
@@ -998,7 +1011,9 @@ impl VeloCommandApp {
                 action_key = Some("PROPERTIES");
             } else if i.key_pressed(Key::Enter) {
                 activate = true;
-            } else if i.key_pressed(Key::Backspace) {
+            } else if !self.lister_open && (pressed_once(Key::Delete) || mac_delete) {
+                action_key = Some("F8");
+            } else if pressed_once(Key::Backspace) {
                 go_parent = true;
             } else if i.key_pressed(Key::Space) {
                 toggle_space = true;
@@ -1230,7 +1245,7 @@ impl VeloCommandApp {
                     self.action_open_mkdir();
                     ui.close_menu();
                 }
-                if ui.button(format!("{}  (F8)", self.t("Delete (Trash)"))).clicked() {
+                if ui.button(format!("{}  (Delete / F8)", self.t("Delete (Trash)"))).clicked() {
                     self.action_open_delete(false);
                     ui.close_menu();
                 }
@@ -4975,6 +4990,14 @@ impl eframe::App for VeloCommandApp {
             self.refresh_both();
         }
 
+        if let Some(version) = self.updates.poll(ctx, &self.config.update_proxy) {
+            self.status_message = crate::i18n::message(
+                self.lang,
+                "Version {0} will install when you quit VeloCommand.",
+                &[&version.to_string()],
+            );
+        }
+
         self.handle_shortcuts(ctx);
 
         // Top panel: Menu bar + Toolbar + Drive bar
@@ -5047,5 +5070,6 @@ impl eframe::App for VeloCommandApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_config();
+        self.updates.install_on_exit();
     }
 }
