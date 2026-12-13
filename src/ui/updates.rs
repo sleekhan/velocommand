@@ -1,7 +1,7 @@
 use crate::i18n::{message, tr, Lang};
 use crate::storage::config::UpdateProxy;
 use crate::ui::dialogs::dialog_window;
-use egui::Context;
+use egui::{Align, Button, Color32, Context, Layout, RichText};
 use semver::Version;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -138,119 +138,151 @@ impl UpdateCheck {
         let mut retry = false;
         let mut skip = None;
         let mut install_request = None;
-        dialog_window(ctx, t("Software Update"))
+        let pending = self.has_pending_update();
+        let width = (ctx.screen_rect().width() - 40.0).clamp(180.0, 470.0);
+        let notes_height = (ctx.screen_rect().height() - 240.0).clamp(60.0, 210.0);
+        let window = dialog_window(ctx, t("Software Update"))
             .id(egui::Id::new("velocommand_software_update"))
             .collapsible(false)
             .resizable(false)
-            .default_width(390.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(message(lang, "Installed version: {0}", &[CURRENT_VERSION]));
-                ui.add_space(6.0);
-                match self {
-                    Self::Checking { .. } | Self::Idle => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(t("Checking for updates…"));
-                        });
-                    }
-                    Self::Finished(Outcome::UpToDate) => {
-                        ui.label(t("VeloCommand is up to date."));
-                    }
-                    Self::Finished(Outcome::NoRelease) => {
-                        ui.label(t("No public release is available yet."));
-                    }
-                    Self::Finished(Outcome::Available {
-                        version,
-                        release_url,
-                        notes,
-                        download_url,
-                        digest,
-                        installation,
-                    }) => {
-                        ui.strong(message(
-                            lang,
-                            "Version {0} is available.",
-                            &[&version.to_string()],
-                        ));
-                        match installation {
-                            Installation::Installing(_) => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(t("Downloading and installing the update…"));
-                                });
+            // Keep the width stable and let the content determine the height.
+            .fixed_size([width, 0.0]);
+        let window = if pending {
+            window
+        } else {
+            window.open(&mut open)
+        };
+        window.show(ctx, |ui| {
+            let heading = match &*self {
+                Self::Idle => t("Check for Updates…").to_owned(),
+                Self::Checking { .. } => t("Checking for updates…").to_owned(),
+                Self::Finished(Outcome::UpToDate) => t("VeloCommand is up to date.").to_owned(),
+                Self::Finished(Outcome::NoRelease) => t("No public release is available yet.").to_owned(),
+                Self::Finished(Outcome::Available {
+                    version,
+                    installation: Installation::Installing(_),
+                    ..
+                }) => message(lang, "Updating to version {0}…", &[&version.to_string()]),
+                Self::Finished(Outcome::Available {
+                    installation: Installation::RestartPending(_),
+                    ..
+                }) => t("Update Ready").to_owned(),
+                Self::Finished(Outcome::Available { version, .. }) => {
+                    message(lang, "Version {0} is available.", &[&version.to_string()])
+                }
+                Self::Finished(Outcome::Failed | Outcome::RateLimited) => {
+                    t("Could not check for updates.").to_owned()
+                }
+            };
+            if matches!(self, Self::Checking { .. }) {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.heading(&heading);
+                });
+            } else {
+                ui.heading(heading);
+            }
+            ui.weak(message(lang, "Installed version: {0}", &[CURRENT_VERSION]));
+
+            let mut release = None;
+            match &*self {
+                Self::Finished(Outcome::Available {
+                    version,
+                    release_url,
+                    notes,
+                    download_url,
+                    digest,
+                    installation,
+                }) => {
+                    ui.add_space(8.0);
+                    match installation {
+                        Installation::Installing(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(t("Downloading and installing the update…"));
+                            });
+                        }
+                        Installation::RestartPending(_) => {
+                            ui.label(t("The update is ready. VeloCommand will restart when work is finished."));
+                        }
+                        Installation::Idle | Installation::Failed => {
+                            if !notes.trim().is_empty() {
+                                ui.strong(t("Release Notes"));
+                                egui::Frame::none()
+                                    .fill(ui.visuals().extreme_bg_color)
+                                    .stroke(ui.visuals().window_stroke)
+                                    .rounding(7.0)
+                                    .inner_margin(9.0)
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("update_release_notes")
+                                            .max_height(notes_height)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| ui.label(notes.as_str()));
+                                    });
+                                ui.add_space(6.0);
                             }
-                            Installation::RestartPending(_) => {
-                                ui.label(t(
-                                    "The update is ready. VeloCommand will restart when work is finished.",
-                                ));
+                            if matches!(installation, Installation::Failed) {
+                                ui.colored_label(ui.visuals().error_fg_color, t("Could not install the update."));
                             }
-                            Installation::Idle | Installation::Failed => {
-                                if !notes.trim().is_empty() {
-                                    ui.strong(t("Release Notes"));
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("update_release_notes")
-                                        .max_height(140.0)
-                                        .show(ui, |ui| {
-                                            ui.label(notes.as_str());
-                                        });
-                                }
-                                if matches!(installation, Installation::Failed) {
-                                    ui.label(t("Could not install the update."));
-                                }
-                                if let Some(url) = download_url {
-                                    if let (Some(digest), Some(destination)) =
-                                        (*digest, install::current_bundle())
-                                    {
-                                        if ui.add_enabled(!busy, egui::Button::new(t("Update & Restart"))).clicked() {
-                                            install_request =
-                                                Some((destination, version.clone(), url.clone(), digest));
-                                        }
-                                        if busy {
-                                            ui.label(t(
-                                                "Wait for background transfers to finish before updating.",
-                                            ));
-                                        }
-                                    } else {
-                                        ui.label(t("Automatic installation is unavailable."));
-                                    }
-                                } else {
-                                    ui.label(t("This release has no DMG for your Mac."));
+                            let target = download_url.as_ref().zip(*digest).and_then(|(url, digest)| {
+                                install::current_bundle().map(|destination| (destination, url, digest))
+                            });
+                            if target.is_some() {
+                                if busy {
+                                    ui.weak(t("Wait for background transfers to finish before updating."));
                                 }
                                 ui.hyperlink_to(t("View release on GitHub"), release_url.as_str());
+                            } else {
+                                let reason = if download_url.is_some() {
+                                    "Automatic installation is unavailable."
+                                } else {
+                                    "This release has no DMG for your Mac."
+                                };
+                                ui.label(t(reason));
                             }
+                            release = Some((version, release_url, target));
                         }
                     }
-                    Self::Finished(Outcome::Failed | Outcome::RateLimited) => {
-                        let reason = if matches!(self, Self::Finished(Outcome::RateLimited)) {
-                            "GitHub is limiting update checks. Try again later."
-                        } else {
-                            "Could not check for updates."
-                        };
-                        ui.label(t(reason));
-                        ui.hyperlink_to(t("View releases on GitHub"), RELEASES);
+                }
+                Self::Finished(Outcome::Failed | Outcome::RateLimited) => {
+                    ui.add_space(8.0);
+                    if matches!(self, Self::Finished(Outcome::RateLimited)) {
+                        ui.label(t("GitHub is limiting update checks. Try again later."));
                     }
+                    ui.hyperlink_to(t("View releases on GitHub"), RELEASES);
                 }
-                if self.has_pending_update() {
-                    return;
+                _ => {}
+            }
+            if pending {
+                return;
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                if let Some((version, release_url, target)) = release {
+                    if let Some((destination, url, digest)) = target {
+                        if ui.add_enabled(!busy, primary_button(t("Update & Restart"))).clicked() {
+                            install_request = Some((destination, version.clone(), url.clone(), digest));
+                        }
+                    } else if ui.add(primary_button(t("View release on GitHub"))).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(release_url));
+                    }
+                    close = ui.button(t("Later")).clicked();
+                    if ui.button(t("Skip This Version")).clicked() {
+                        skip = Some(version.clone());
+                    }
+                } else {
+                    close = ui.button(t("Close")).clicked();
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Self::Finished(Outcome::Available { version, .. }) = self {
-                            close = ui.button(t("Later")).clicked();
-                            if ui.button(t("Skip This Version")).clicked() {
-                                skip = Some(version.clone());
-                            }
-                        } else {
-                            close = ui.button(t("Close")).clicked();
-                        }
-                        if matches!(self, Self::Finished(_)) {
-                            retry = ui.button(t("Check Again")).clicked();
-                        }
-                    });
-                });
+                if matches!(self, Self::Idle | Self::Finished(_)) {
+                    let label = if matches!(self, Self::Idle) { "Check for Updates…" } else { "Check Again" };
+                    retry = ui.button(t(label)).clicked();
+                }
             });
+        });
         if let Some((destination, version, url, digest)) = install_request {
             if let Self::Finished(Outcome::Available { installation, .. }) = self {
                 let proxy = proxy.clone();
@@ -281,6 +313,12 @@ impl UpdateCheck {
             DialogAction::Close
         }
     }
+}
+
+fn primary_button(label: &str) -> Button<'_> {
+    Button::new(RichText::new(label).strong().color(Color32::WHITE))
+        .fill(Color32::from_rgb(29, 78, 216))
+        .stroke(egui::Stroke::NONE)
 }
 
 fn curl(proxy: &UpdateProxy) -> Option<Command> {
@@ -581,6 +619,68 @@ mod tests {
             up_to_date < available && available < 220.0 && about < 350.0,
             "up to date: {up_to_date}, available: {available}, about: {about}"
         );
+    }
+
+    #[test]
+    fn release_notes_keep_actions_visible_in_the_footer() {
+        for (width, lang) in [(810.0, Lang::En), (340.0, Lang::Ko)] {
+            let ctx = Context::default();
+            ctx.set_fonts(crate::ui::fonts::load_fonts(None, lang));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.0));
+            let mut update = UpdateCheck::Finished(Outcome::Available {
+                version: Version::new(2, 0, 0),
+                release_url: RELEASES.into(),
+                notes: "Improved file browsing and permissions.\n".repeat(50),
+                download_url: None,
+                digest: None,
+                installation: Installation::Idle,
+            });
+            let mut render = || {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        update.show(ctx, lang, &UpdateProxy::Environment, false);
+                    },
+                )
+            };
+            for _ in 0..2 {
+                render();
+            }
+            let output = render();
+            let bounds = |key| {
+                let label = tr(lang, key);
+                let (clip, rect) = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => Some((
+                            shape.clip_rect,
+                            text.galley.rect.translate(text.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at width {width}"));
+                assert!(
+                    screen.contains_rect(rect) && clip.contains_rect(rect),
+                    "clipped {label} at width {width}: {rect:?}"
+                );
+                rect
+            };
+            let notes = bounds("Release Notes");
+            let primary = bounds("View release on GitHub");
+            for action in ["Later", "Skip This Version", "Check Again"] {
+                let rect = bounds(action);
+                assert!(rect.top() > notes.bottom());
+                assert!(!rect.intersects(primary));
+                if lang == Lang::En {
+                    assert!(rect.right() < primary.left());
+                    assert!((rect.center().y - primary.center().y).abs() <= 1.0);
+                }
+            }
+        }
     }
 
     #[test]

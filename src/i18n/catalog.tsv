@@ -575,7 +575,9 @@ Release Notes	릴리스 노트	リリースノート	发行说明	發行說明
 Update & Restart	지금 업데이트 및 재시작	アップデートして再起動	立即更新并重启	立即更新並重新啟動
 Later	나중에	あとで	稍后	稍後
 Skip This Version	이 버전 건너뛰기	このバージョンをスキップ	跳过此版本	略過此版本
+Updating to version {0}…	버전 {0}(으)로 업데이트 중…	バージョン {0} にアップデート中…	正在更新至版本 {0}…	正在更新至版本 {0}…
 Downloading and installing the update…	업데이트를 다운로드하고 설치하는 중…	アップデートをダウンロードしてインストール中…	正在下载并安装更新…	正在下載並安裝更新…
+Update Ready	업데이트 준비 완료	アップデートの準備完了	更新已就绪	更新已就緒
 The update is ready. VeloCommand will restart when work is finished.	업데이트가 준비되었습니다. 진행 중인 작업을 마치면 VeloCommand가 재시작됩니다.	アップデートの準備ができました。作業が完了すると VeloCommand が再起動します。	更新已就绪。当前操作完成后，VeloCommand 将重启。	更新已就緒。目前作業完成後，VeloCommand 將重新啟動。
 Could not install the update.	업데이트를 설치할 수 없습니다.	アップデートをインストールできませんでした。	无法安装更新。	無法安裝更新。
 Wait for background transfers to finish before updating.	백그라운드 전송이 끝난 뒤 업데이트하세요.	バックグラウンド転送が完了してからアップデートしてください。	请等待后台传输完成后再更新。	請等待背景傳輸完成後再更新。
