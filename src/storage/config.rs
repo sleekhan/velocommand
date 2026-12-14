@@ -2,6 +2,7 @@ use crate::core::fs_entry::{PaneViewMode, SortField, SortOrder};
 use crate::core::multi_rename::MultiRenameConfig;
 use crate::core::operations::OverwritePolicy;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -94,6 +95,8 @@ impl UpdateProxy {
 pub struct AppConfig {
     pub language: String,
     pub theme: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) theme_colors: BTreeMap<String, ThemeCustomization>,
     pub show_hidden: bool,
     pub dirs_first: bool,
     pub font_family: String,
@@ -132,6 +135,39 @@ pub struct AppConfig {
     pub column_name_width: f32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ThemeCustomization {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) interface: ColorOverrides,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) file_list: ColorOverrides,
+}
+
+pub(crate) type ColorOverrides = BTreeMap<ThemeColor, [u8; 3]>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ThemeColor {
+    Background,
+    Surface,
+    Header,
+    HighlightedHeader,
+    HeaderText,
+    SecondaryHeaderText,
+    FocusedBackground,
+    UnfocusedBackground,
+    Text,
+    SecondaryText,
+    SelectedText,
+    FolderText,
+    ArchiveText,
+    LinkText,
+    HiddenText,
+    Border,
+    Accent,
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
@@ -167,6 +203,7 @@ impl Default for AppConfig {
         Self {
             language: "auto".to_string(),
             theme: DEFAULT_THEME.to_string(),
+            theme_colors: BTreeMap::new(),
             show_hidden: false,
             dirs_first: true,
             font_family: "System Monospace".to_string(),

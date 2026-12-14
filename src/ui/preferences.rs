@@ -1,10 +1,14 @@
 use crate::core::operations::OverwritePolicy;
 use crate::i18n::{tr, Lang};
-use crate::storage::config::{AppConfig, RemoteProfile, RemoteProtocol, UpdateProxy};
+use crate::storage::config::{
+    AppConfig, ColorOverrides, RemoteProfile, RemoteProtocol, ThemeColor, UpdateProxy,
+};
 use crate::ui::dialogs::dialog_window;
 use crate::ui::fonts::monospace_font_names;
 use crate::ui::icons::{paint_icon, IconKind};
-use crate::ui::theme::{palette_by_name, ThemePalette, THEME_NAMES};
+use crate::ui::theme::{
+    default_file_list_palette, interface_palette, palette_by_name, ThemePalette, THEME_NAMES,
+};
 use egui::{Context, RichText, Ui};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -61,7 +65,7 @@ impl Category {
             )+}};
         }
         match self {
-            Self::Appearance => fields!(language, theme, font_family, font_size),
+            Self::Appearance => fields!(language, theme, theme_colors, font_family, font_size),
             Self::FileList => fields!(show_hidden, dirs_first, show_file_icons, thumbnail_size),
             Self::Columns => fields!(
                 column_name_width,
@@ -275,7 +279,7 @@ impl SettingsWindow {
                             .show_ui(ui, |ui| {
                                 for &theme in THEME_NAMES {
                                     ui.horizontal(|ui| {
-                                        let palette = palette_by_name(theme);
+                                        let palette = interface_palette(cfg, theme);
                                         let (rect, _) = ui.allocate_exact_size(
                                             egui::vec2(24.0, 15.0),
                                             egui::Sense::hover(),
@@ -317,6 +321,8 @@ impl SettingsWindow {
                         );
                         ui.end_row();
                     });
+                ui.add_space(10.0);
+                show_theme_colors(ui, cfg, lang);
             }
             Category::FileList => {
                 ui.checkbox(&mut cfg.show_hidden, t("Show Hidden Files"));
@@ -594,9 +600,197 @@ impl SettingsWindow {
     }
 }
 
+fn show_theme_colors(ui: &mut Ui, config: &mut AppConfig, lang: Lang) {
+    use ThemeColor::*;
+    let preset = palette_by_name(&config.theme);
+    ui.push_id(preset.name, |ui| {
+        ui.horizontal(|ui| {
+            ui.strong(tr(lang, "Theme colors"));
+            if ui
+                .add_enabled(
+                    config.theme_colors.contains_key(preset.name),
+                    egui::Button::new(tr(lang, "Restore theme colors")),
+                )
+                .clicked()
+            {
+                config.theme_colors.remove(preset.name);
+            }
+        });
+        let mut colors = config.theme_colors.remove(preset.name).unwrap_or_default();
+        egui::CollapsingHeader::new(tr(lang, "Interface"))
+            .id_salt("interface_colors")
+            .show(ui, |ui| {
+                edit_colors(
+                    ui,
+                    lang,
+                    preset.clone(),
+                    &mut colors.interface,
+                    &[
+                        (Background, "App background"),
+                        (Surface, "Dialog and menu background"),
+                        (Header, "Controls and inactive tabs"),
+                        (HighlightedHeader, "Active tab background"),
+                        (HeaderText, "Active tab text"),
+                        (SecondaryHeaderText, "Toolbar and path text"),
+                        (FocusedBackground, "Selection background"),
+                        (Text, "Text color"),
+                        (SecondaryText, "Secondary text"),
+                        (Border, "Border color"),
+                        (Accent, "Accent color"),
+                    ],
+                );
+            });
+        egui::CollapsingHeader::new(tr(lang, "File list"))
+            .id_salt("file_list_colors")
+            .show(ui, |ui| {
+                edit_colors(
+                    ui,
+                    lang,
+                    default_file_list_palette(&preset),
+                    &mut colors.file_list,
+                    &[
+                        (Background, "List background"),
+                        (Surface, "Alternating row background"),
+                        (Header, "Column header background"),
+                        (HighlightedHeader, "Hovered header background"),
+                        (FocusedBackground, "Selection background"),
+                        (UnfocusedBackground, "Inactive selection background"),
+                        (Text, "File name color"),
+                        (SecondaryText, "Column header and details text"),
+                        (SelectedText, "Selected file text"),
+                        (FolderText, "Folder name color"),
+                        (ArchiveText, "Archive name color"),
+                        (LinkText, "Symbolic link name color"),
+                        (HiddenText, "Hidden file name color"),
+                        (Border, "Border color"),
+                        (Accent, "Accent color"),
+                    ],
+                );
+            });
+        if !colors.interface.is_empty() || !colors.file_list.is_empty() {
+            config.theme_colors.insert(preset.name.into(), colors);
+        }
+    });
+}
+
+fn edit_colors(
+    ui: &mut Ui,
+    lang: Lang,
+    mut defaults: ThemePalette,
+    colors: &mut ColorOverrides,
+    roles: &[(ThemeColor, &'static str)],
+) {
+    egui::Grid::new("color_grid")
+        .spacing([16.0, 5.0])
+        .show(ui, |ui| {
+            for &(role, label) in roles {
+                let original = *defaults.color_mut(role);
+                let default = [original.r(), original.g(), original.b()];
+                let mut color = colors.get(&role).copied().unwrap_or(default);
+                ui.label(tr(lang, label));
+                if ui.color_edit_button_srgb(&mut color).changed() {
+                    if color == default {
+                        colors.remove(&role);
+                    } else {
+                        colors.insert(role, color);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::file_list_palette;
+
+    #[test]
+    fn applies_persists_and_restores_colors_per_theme() {
+        let mut config = AppConfig::default();
+        let mut window = SettingsWindow::new(&config);
+        let theme = config.theme.clone();
+        let original_list = file_list_palette(&config).panel_bg;
+        let original_app = interface_palette(&config, &theme).accent;
+        let overrides = window.draft.theme_colors.entry(theme.clone()).or_default();
+        overrides
+            .interface
+            .insert(ThemeColor::Accent, [20, 70, 130]);
+        overrides
+            .file_list
+            .insert(ThemeColor::Background, [230, 240, 250]);
+        window
+            .draft
+            .theme_colors
+            .entry("Commander Dark".to_string())
+            .or_default()
+            .file_list
+            .insert(ThemeColor::Background, [20, 30, 40]);
+        assert_eq!(file_list_palette(&config).panel_bg, original_list);
+        assert!(window.apply(&mut config).changed);
+        assert_eq!(
+            interface_palette(&config, &theme).accent,
+            egui::Color32::from_rgb(20, 70, 130)
+        );
+        assert_eq!(
+            file_list_palette(&config).panel_bg,
+            egui::Color32::from_rgb(230, 240, 250)
+        );
+
+        let saved = serde_json::to_string(&config).unwrap();
+        let mut config: AppConfig = serde_json::from_str(&saved).unwrap();
+        config.theme = "Commander Dark".to_string();
+        assert_eq!(
+            file_list_palette(&config).panel_bg,
+            egui::Color32::from_rgb(20, 30, 40)
+        );
+        config.theme.clone_from(&theme);
+        let mut window = SettingsWindow::new(&config);
+        let ctx = Context::default();
+        let render = |draft: &mut AppConfig, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| show_theme_colors(ui, draft, Lang::En));
+                },
+            )
+        };
+        render(&mut window.draft, vec![]);
+        let output = render(&mut window.draft, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Restore theme colors" => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .expect("theme editor should show a restore button");
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(
+            &mut window.draft,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+        );
+        render(&mut window.draft, vec![click(false)]);
+        assert!(window.apply(&mut config).changed);
+        assert_eq!(interface_palette(&config, &theme).accent, original_app);
+        assert_eq!(file_list_palette(&config).panel_bg, original_list);
+        config.theme = "Commander Dark".to_string();
+        assert_eq!(
+            file_list_palette(&config).panel_bg,
+            egui::Color32::from_rgb(20, 30, 40)
+        );
+    }
 
     #[test]
     fn applies_changed_settings_without_replacing_other_app_state() {

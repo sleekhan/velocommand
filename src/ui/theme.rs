@@ -1,7 +1,7 @@
-use crate::storage::config::DEFAULT_THEME;
+use crate::storage::config::{AppConfig, ColorOverrides, ThemeColor, DEFAULT_THEME};
 use egui::{Color32, Stroke, Visuals};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemePalette {
     pub name: &'static str,
     pub dark: bool,
@@ -307,6 +307,34 @@ pub fn palette_by_name(name: &str) -> ThemePalette {
 }
 
 impl ThemePalette {
+    pub(super) fn color_mut(&mut self, role: ThemeColor) -> &mut Color32 {
+        match role {
+            ThemeColor::Background => &mut self.panel_bg,
+            ThemeColor::Surface => &mut self.alt_row_bg,
+            ThemeColor::Header => &mut self.inactive_header_bg,
+            ThemeColor::HighlightedHeader => &mut self.active_header_bg,
+            ThemeColor::HeaderText => &mut self.active_header_fg,
+            ThemeColor::SecondaryHeaderText => &mut self.inactive_header_fg,
+            ThemeColor::FocusedBackground => &mut self.cursor_active_bg,
+            ThemeColor::UnfocusedBackground => &mut self.cursor_inactive_bg,
+            ThemeColor::Text => &mut self.file_fg,
+            ThemeColor::SecondaryText => &mut self.muted_fg,
+            ThemeColor::SelectedText => &mut self.selected_fg,
+            ThemeColor::FolderText => &mut self.dir_fg,
+            ThemeColor::ArchiveText => &mut self.archive_fg,
+            ThemeColor::LinkText => &mut self.symlink_fg,
+            ThemeColor::HiddenText => &mut self.hidden_fg,
+            ThemeColor::Border => &mut self.border,
+            ThemeColor::Accent => &mut self.accent,
+        }
+    }
+
+    fn apply_colors(&mut self, colors: &ColorOverrides) {
+        for (&role, &[r, g, b]) in colors {
+            *self.color_mut(role) = Color32::from_rgb(r, g, b);
+        }
+    }
+
     pub(super) fn success_fg(&self) -> Color32 {
         if self.dark {
             rgb(0x34d399)
@@ -316,7 +344,44 @@ impl ThemePalette {
     }
 }
 
-pub(super) fn file_list_palette() -> ThemePalette {
+pub(super) fn interface_palette(config: &AppConfig, name: &str) -> ThemePalette {
+    let mut palette = palette_by_name(name);
+    if let Some(colors) = config.theme_colors.get(palette.name) {
+        palette.apply_colors(&colors.interface);
+    }
+    palette
+}
+
+pub(super) fn file_list_palette(config: &AppConfig) -> ThemePalette {
+    let preset = palette_by_name(&config.theme);
+    let mut palette = default_file_list_palette(&preset);
+    if let Some(colors) = config.theme_colors.get(preset.name) {
+        palette.apply_colors(&colors.file_list);
+    }
+    palette
+}
+
+pub(super) fn default_file_list_palette(theme: &ThemePalette) -> ThemePalette {
+    if theme.dark {
+        let background = theme.panel_bg;
+        return ThemePalette {
+            panel_bg: background,
+            alt_row_bg: background.lerp_to_gamma(Color32::WHITE, 0.05),
+            inactive_header_bg: background.lerp_to_gamma(Color32::WHITE, 0.10),
+            active_header_bg: background.lerp_to_gamma(Color32::WHITE, 0.16),
+            cursor_active_bg: background.lerp_to_gamma(theme.accent, 0.24),
+            cursor_inactive_bg: background.lerp_to_gamma(Color32::WHITE, 0.13),
+            file_fg: rgb(0xe7edf6),
+            muted_fg: rgb(0xc2cddd),
+            selected_fg: rgb(0xffe5a4),
+            dir_fg: rgb(0xc0dcff),
+            archive_fg: rgb(0xffc5e1),
+            symlink_fg: rgb(0xa8efdd),
+            hidden_fg: rgb(0xbac5d5),
+            border: background.lerp_to_gamma(Color32::WHITE, 0.30),
+            ..theme.clone()
+        };
+    }
     ThemePalette {
         panel_bg: rgb(0xf8fafc),
         alt_row_bg: rgb(0xf0f4f8),
@@ -413,7 +478,7 @@ mod tests {
         assert!(!visuals.dark_mode);
         assert_eq!(visuals.panel_fill, rgb(0xe7e7e7));
         assert_eq!(visuals.window_fill, rgb(0xf2f2f2));
-        assert_eq!(file_list_palette().panel_bg, rgb(0xf8fafc));
+        assert_eq!(file_list_palette(&default).panel_bg, rgb(0xf8fafc));
         assert_eq!(palette_by_name("unknown").name, DEFAULT_THEME);
 
         let saved: AppConfig = serde_json::from_str(r#"{"theme":"Commander Dark"}"#).unwrap();

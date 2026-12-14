@@ -25,7 +25,7 @@ use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
 use crate::ui::icons::{file_icon_kind, mini_icon_btn, paint_icon, toolbar_icon_btn, IconKind};
 use crate::ui::pane::{PaneSide, PaneState, TabState};
-use crate::ui::theme::{apply_theme, file_list_palette, palette_by_name, ThemePalette, THEME_NAMES};
+use crate::ui::theme::{apply_theme, file_list_palette, interface_palette, ThemePalette, THEME_NAMES};
 use crate::ui::thumbnails::{supports_thumbnail, ThumbnailCache};
 use crate::ui::viewer::FileViewerState;
 use egui::{Color32, Key, RichText, Sense, Stroke};
@@ -89,7 +89,7 @@ impl VeloCommandApp {
     fn with_config(ctx: &egui::Context, config: AppConfig, initial_paths: Vec<PathBuf>) -> Self {
         let started = Instant::now();
         let lang = Lang::resolve(&config.language);
-        let palette = palette_by_name(&config.theme);
+        let palette = interface_palette(&config, &config.theme);
         apply_theme(ctx, &palette);
 
         let mut left = PaneState::from_saved(&config.left_tabs, config.left_active_tab);
@@ -1747,7 +1747,7 @@ impl VeloCommandApp {
                     for &tname in THEME_NAMES {
                         if ui.selectable_label(self.config.theme == tname, tname).clicked() {
                             self.config.theme = tname.to_string();
-                            self.palette = palette_by_name(tname);
+                            self.palette = interface_palette(&self.config, tname);
                             apply_theme(ctx, &self.palette);
                             self.config_dirty = true;
                             ui.close_menu();
@@ -2220,7 +2220,7 @@ impl VeloCommandApp {
                     mark_dirty = true;
                 }
 
-                let list_colors = file_list_palette();
+                let list_colors = file_list_palette(&self.config);
                 let view_mode = self.pane_mut(side).tab().view_mode;
                 let brief = view_mode == PaneViewMode::Brief;
                 let thumbnails = view_mode == PaneViewMode::Thumbnails;
@@ -2443,7 +2443,12 @@ impl VeloCommandApp {
                     });
                 }
                 if let Some(err) = self.pane_mut(side).tab().last_error.clone() {
-                    ui.colored_label(Color32::from_rgb(153, 27, 27), err);
+                    let error_color = if list_colors.dark {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        Color32::from_rgb(153, 27, 27)
+                    };
+                    ui.colored_label(error_color, err);
                 }
                 if thumbnails {
                     self.render_thumbnail_grid(ctx, ui, side, &list_colors);
@@ -5202,7 +5207,6 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::Preferences(window) => {
-                let theme = self.config.theme.clone();
                 let font = self.config.font_family.clone();
                 let language = self.config.language.clone();
                 let result = window.show(ctx, &mut self.config, self.lang, &self.palette);
@@ -5210,8 +5214,10 @@ impl VeloCommandApp {
                 need_refresh = result.refresh_listing;
                 if result.changed {
                     self.config_dirty = true;
-                    if self.config.theme != theme {
-                        self.palette = palette_by_name(&self.config.theme);
+                    ctx.request_repaint();
+                    let palette = interface_palette(&self.config, &self.config.theme);
+                    if palette != self.palette {
+                        self.palette = palette;
                         apply_theme(ctx, &self.palette);
                     }
                     if self.config.language != language {
@@ -5635,16 +5641,16 @@ impl eframe::App for VeloCommandApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::palette_by_name;
 
     #[test]
-    fn file_views_keep_names_readable_on_light_backgrounds_with_a_dark_theme() {
+    fn file_views_keep_names_readable_with_light_and_dark_themes() {
         let fixture = tempfile::tempdir().unwrap();
         for name in ["plain.txt", "selected.txt"] {
             fs::write(fixture.path().join(name), b"sample").unwrap();
         }
         let ctx = egui::Context::default();
         let mut config: AppConfig = serde_json::from_str("{}").unwrap();
-        config.theme = "Commander Dark".to_string();
         config.column_ext = false;
         let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
         let tab = app.left.tab_mut();
@@ -5652,74 +5658,88 @@ mod tests {
         tab.focus_by_name("selected.txt");
         tab.select_names(&["selected.txt".to_string()]);
 
-        let list_colors = file_list_palette();
         let luminance = |color: Color32| {
             let linear = egui::Rgba::from(color);
             0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
         };
-        for mode in [
-            PaneViewMode::List,
-            PaneViewMode::Brief,
-            PaneViewMode::Thumbnails,
-        ] {
-            app.left.tab_mut().set_view_mode(mode);
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(800.0, 600.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        app.render_pane(ctx, ui, PaneSide::Left);
-                    });
-                },
-            );
-
-            assert!(
-                output.shapes.iter().any(|shape| matches!(
-                    &shape.shape,
-                    egui::Shape::Rect(rect) if rect.fill == list_colors.panel_bg
-                        && rect.rect.contains(egui::pos2(400.0, 450.0))
-                )),
-                "{mode:?} should show a light background below the file entries"
-            );
-
-            for filename in ["plain.txt", "selected.txt"] {
-                let (index, text) = output
-                    .shapes
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, shape)| match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.job.text == filename => {
-                            Some((index, text))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("{mode:?} should display {filename}"));
-                let fg = text.galley.job.sections[0].format.color;
-                let center = text.galley.rect.translate(text.pos.to_vec2()).center();
-                let bg = output.shapes[..index]
-                    .iter()
-                    .rev()
-                    .find_map(|shape| match &shape.shape {
-                        egui::Shape::Rect(rect)
-                            if rect.fill.is_opaque()
-                                && rect.rect.contains(center)
-                                && shape.clip_rect.contains(center) =>
-                        {
-                            Some(rect.fill)
-                        }
-                        _ => None,
-                    })
-                    .expect("file name should be drawn over a solid background");
-                let contrast = (luminance(bg) + 0.05) / (luminance(fg) + 0.05);
+        for &theme in THEME_NAMES {
+            app.config.theme = theme.to_string();
+            app.palette = interface_palette(&app.config, theme);
+            apply_theme(&ctx, &app.palette);
+            let list_colors = file_list_palette(&app.config);
+            if app.palette.dark {
                 assert!(
-                    contrast >= 4.5,
-                    "{mode:?} {filename} contrast was {contrast}"
+                    luminance(list_colors.panel_bg) < 0.2,
+                    "{theme} list should be dark"
                 );
+            } else {
+                assert_eq!(list_colors.panel_bg, Color32::from_rgb(248, 250, 252));
+            }
+            for mode in [
+                PaneViewMode::List,
+                PaneViewMode::Brief,
+                PaneViewMode::Thumbnails,
+            ] {
+                app.left.tab_mut().set_view_mode(mode);
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800.0, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.render_pane(ctx, ui, PaneSide::Left);
+                        });
+                    },
+                );
+
+                assert!(
+                    output.shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect) if rect.fill == list_colors.panel_bg
+                            && rect.rect.contains(egui::pos2(400.0, 450.0))
+                    )),
+                    "{mode:?} should show the theme background below the file entries"
+                );
+
+                for filename in ["plain.txt", "selected.txt"] {
+                    let (index, text) = output
+                        .shapes
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, shape)| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == filename => {
+                                Some((index, text))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{mode:?} should display {filename}"));
+                    let fg = text.galley.job.sections[0].format.color;
+                    let center = text.galley.rect.translate(text.pos.to_vec2()).center();
+                    let bg = output.shapes[..index]
+                        .iter()
+                        .rev()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(rect)
+                                if rect.fill.is_opaque()
+                                    && rect.rect.contains(center)
+                                    && shape.clip_rect.contains(center) =>
+                            {
+                                Some(rect.fill)
+                            }
+                            _ => None,
+                        })
+                        .expect("file name should be drawn over a solid background");
+                    let (bg, fg) = (luminance(bg), luminance(fg));
+                    let contrast = (bg.max(fg) + 0.05) / (bg.min(fg) + 0.05);
+                    assert!(
+                        contrast >= 4.5,
+                        "{mode:?} {filename} contrast was {contrast}"
+                    );
+                }
             }
         }
     }

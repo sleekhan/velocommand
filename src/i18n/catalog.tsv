@@ -608,3 +608,28 @@ Loading preview…	미리보기 불러오는 중…	プレビューを読み込�
 Calculating folder size…	폴더 크기 계산 중…	フォルダーのサイズを計算中…	正在计算文件夹大小…	正在計算資料夾大小…
 Reading archive…	압축 파일을 읽는 중…	アーカイブを読み込み中…	正在读取压缩包…	正在讀取壓縮檔…
 Saving file list…	파일 목록 저장 중…	ファイル一覧を保存中…	正在保存文件列表…	正在儲存檔案清單…
+Theme colors	테마 색상	テーマの色	主题颜色	主題色彩
+Restore theme colors	테마 기본 색상 복원	テーマの既定色に戻す	恢复主题默认颜色	恢復主題預設色彩
+App background	앱 배경	アプリの背景	应用背景	應用程式背景
+Dialog and menu background	대화상자 및 메뉴 배경	ダイアログとメニューの背景	对话框和菜单背景	對話框和選單背景
+Controls and inactive tabs	컨트롤 및 비활성 탭	コントロールと非アクティブなタブ	控件和非活动标签页	控制項和非使用中的分頁
+Active tab background	활성 탭 배경	アクティブなタブの背景	活动标签页背景	使用中分頁背景
+Active tab text	활성 탭 글자	アクティブなタブの文字	活动标签页文字	使用中分頁文字
+Toolbar and path text	도구 모음 및 경로 글자	ツールバーとパスの文字	工具栏和路径文字	工具列和路徑文字
+Selection background	선택 배경	選択項目の背景	选中项背景	選取項目背景
+Text color	글자색	文字色	文字颜色	文字色彩
+Secondary text	보조 글자	補助テキスト	辅助文字	輔助文字
+Border color	테두리 색	枠線の色	边框颜色	邊框色彩
+Accent color	강조 색	アクセントカラー	强调颜色	強調色彩
+List background	목록 배경	一覧の背景	列表背景	清單背景
+Alternating row background	교차 행 배경	交互の行の背景	交替行背景	交錯列背景
+Column header background	열 제목 배경	列ヘッダーの背景	列标题背景	欄標題背景
+Hovered header background	마우스를 올린 열 제목 배경	マウスを重ねた列ヘッダーの背景	指针悬停时的列标题背景	游標停駐時的欄標題背景
+Inactive selection background	비활성 패널의 선택 배경	非アクティブなペインの選択項目の背景	非活动窗格的选中项背景	非使用中窗格的選取項目背景
+File name color	파일명 색	ファイル名の色	文件名颜色	檔案名稱色彩
+Column header and details text	열 제목 및 세부 정보 글자	列ヘッダーと詳細の文字	列标题和详细信息文字	欄標題和詳細資料文字
+Selected file text	선택한 파일 글자	選択したファイルの文字	选中文件文字	選取檔案文字
+Folder name color	폴더명 색	フォルダー名の色	文件夹名称颜色	資料夾名稱色彩
+Archive name color	압축 파일명 색	アーカイブ名の色	压缩文件名颜色	壓縮檔名稱色彩
+Symbolic link name color	심볼릭 링크 이름 색	シンボリックリンク名の色	符号链接名称颜色	符號鏈接名稱色彩
+Hidden file name color	숨김 파일명 색	隠しファイル名の色	隐藏文件名颜色	隱藏檔案名稱色彩
