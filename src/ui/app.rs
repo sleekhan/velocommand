@@ -78,6 +78,7 @@ pub struct VeloCommandApp {
     show_transfers: bool,
     tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
     tree_expanded: HashSet<(PaneSide, PathBuf)>,
+    file_drag: Option<Vec<PathBuf>>,
 }
 
 impl VeloCommandApp {
@@ -145,6 +146,7 @@ impl VeloCommandApp {
             show_transfers: false,
             tree_cache: HashMap::new(),
             tree_expanded,
+            file_drag: None,
         }
     }
 
@@ -878,15 +880,26 @@ impl VeloCommandApp {
                 .unwrap_or_else(|| "archive".to_string())
         };
         let out = self
-            .opposite_pane()
+            .active_pane()
             .tab()
             .current_dir
             .join(format!("{}.zip", stem));
         self.dialog = Some(ActiveDialog::PackArchive {
             sources,
-            output_path: out.to_string_lossy().into_owned(),
+            output_path: operations::unique_dest_path(&out)
+                .to_string_lossy()
+                .into_owned(),
             format: ArchiveFormat::Zip,
         });
+    }
+
+    fn queue_file_drag(&mut self, ctx: &egui::Context, side: PaneSide, row: usize) {
+        let paths = self.pane_mut(side).tab().drag_paths(row);
+        if !paths.is_empty() {
+            self.focus_file_pane(ctx, side);
+            self.pane_mut(side).tab_mut().cursor = row;
+            self.file_drag = Some(paths);
+        }
     }
 
     fn action_open_unpack(&mut self) {
@@ -2464,6 +2477,7 @@ impl VeloCommandApp {
                 let is_archive_listing = tab.archive_ctx.is_some();
 
                 let mut clicked_row = None;
+                let mut dragged_row = None;
                 let mut ctx_menu_row: Option<usize> = None;
 
                 let salt = ("pane_scroll", side == PaneSide::Left, brief);
@@ -2494,9 +2508,11 @@ impl VeloCommandApp {
                                 list_colors.file_fg
                             };
 
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(w, row_h),
-                                Sense::click(),
+                            let (_, rect) = ui.allocate_space(egui::vec2(w, row_h));
+                            let resp = ui.interact(
+                                rect,
+                                ui.id().with(("file_row", &entry.path)),
+                                file_row_sense(!entry.is_parent && !is_archive_listing),
                             );
                             let bg = if is_cursor && is_active {
                                 list_colors.cursor_active_bg
@@ -2596,6 +2612,9 @@ impl VeloCommandApp {
                             if resp.double_clicked() {
                                 clicked_row = Some((vis_pos, egui::Modifiers::NONE, true));
                             }
+                            if resp.drag_started_by(egui::PointerButton::Primary) {
+                                dragged_row = Some(vis_pos);
+                            }
                             resp.context_menu(|ui| {
                                 ctx_menu_row = Some(vis_pos);
                                 if ui.button(t("View (F3)")).clicked() {
@@ -2657,6 +2676,9 @@ impl VeloCommandApp {
                         }
                     });
 
+                if let Some(pos) = dragged_row {
+                    self.queue_file_drag(ctx, side, pos);
+                }
                 if let Some(pos) = ctx_menu_row {
                     self.focus_file_pane(ctx, side);
                     self.pane_mut(side).tab_mut().cursor = pos;
@@ -3007,6 +3029,7 @@ impl VeloCommandApp {
         let scroll_flag = std::mem::take(&mut tab.scroll_to_cursor);
         let mut clicked = None;
         let mut double_clicked = None;
+        let mut dragged_row = None;
         let mut permissions_target = None;
         let per_row = ((ui.available_width() - 12.0 + spacing) / (cell_w + spacing)).floor().max(1.0) as usize;
         let salt = ("thumbnail_grid", side == PaneSide::Left);
@@ -3026,10 +3049,15 @@ impl VeloCommandApp {
                             egui::vec2(cell_w, cell_h),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(thumb, thumb),
-                                    Sense::click(),
+                                let resp = ui.interact(
+                                    ui.max_rect(),
+                                    ui.id().with(("thumbnail_item", &entry.path)),
+                                    file_row_sense(!entry.is_parent && tab.archive_ctx.is_none()),
                                 );
+                                let (_, rect) = ui.allocate_space(egui::vec2(thumb, thumb));
+                                if resp.drag_started_by(egui::PointerButton::Primary) {
+                                    dragged_row = Some(n);
+                                }
                                 if resp.clicked() {
                                     clicked = Some((n, ui.input(|i| i.modifiers)));
                                 }
@@ -3112,7 +3140,8 @@ impl VeloCommandApp {
                                             .size((font_size - 1.5).max(9.0))
                                             .color(color),
                                     )
-                                    .truncate(),
+                                    .truncate()
+                                    .selectable(false),
                                 )
                                 .on_hover_text(name.as_ref());
                             },
@@ -3122,6 +3151,9 @@ impl VeloCommandApp {
                 }
             });
 
+        if let Some(pos) = dragged_row {
+            self.queue_file_drag(ctx, side, pos);
+        }
         if let Some((n, path)) = permissions_target {
             self.focus_file_pane(ctx, side);
             self.pane_mut(side).tab_mut().cursor = n;
@@ -5275,6 +5307,14 @@ fn pane_filter_id(side: PaneSide) -> egui::Id {
     egui::Id::new(("file_pane_filter", side))
 }
 
+fn file_row_sense(local_item: bool) -> Sense {
+    if cfg!(target_os = "macos") && local_item {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    }
+}
+
 fn file_column_widths(width: f32, requested_name: f32, details: [Option<f32>; 4]) -> [f32; 5] {
     let inner_width = (width - 16.0).max(0.0);
     let min_name = inner_width.min(110.0);
@@ -5475,7 +5515,7 @@ fn scroll_to_visible_row(
 }
 
 impl eframe::App for VeloCommandApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_work();
         if !self.delegate_attached {
             macos_bridge::attach_delegate_open_methods();
@@ -5622,6 +5662,9 @@ impl eframe::App for VeloCommandApp {
             startup::trace("first UI frame prepared", started);
             ctx.request_repaint();
         }
+        if let Some(paths) = self.file_drag.take() {
+            macos_bridge::begin_file_drag(frame, &paths);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -5642,6 +5685,145 @@ impl eframe::App for VeloCommandApp {
 mod tests {
     use super::*;
     use crate::ui::theme::palette_by_name;
+
+    #[test]
+    fn packing_creates_the_archive_in_the_active_pane() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let other = fixture.path().join("other");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&other).unwrap();
+        let file = source.join("sample.txt");
+        fs::write(&file, b"sample").unwrap();
+        let existing = source.join("sample.txt.zip");
+        fs::write(&existing, b"existing").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        app.left.tab_mut().navigate_to(other.clone(), false, true);
+        app.right.tab_mut().navigate_to(source.clone(), false, true);
+        app.right.tab_mut().focus_by_name("sample.txt");
+        app.active_side = PaneSide::Right;
+        app.action_open_pack();
+        let Some(ActiveDialog::PackArchive { output_path, .. }) = &app.dialog else {
+            panic!("the pack dialog should open");
+        };
+        let output = source.join("sample.txt (1).zip");
+        assert_eq!(Path::new(output_path), output);
+
+        let render = |app: &mut VeloCommandApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.render_dialogs(ctx),
+            )
+        };
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let work = app
+            .foreground_work
+            .take()
+            .expect("Pack should start foreground work");
+        work.result.recv_timeout(Duration::from_secs(5)).unwrap()(&mut app);
+        assert_eq!(
+            archive::read_archive_entry(&output, "sample.txt", 20).unwrap(),
+            b"sample"
+        );
+        assert_eq!(fs::read(existing).unwrap(), b"existing");
+        assert!(fs::read_dir(other).unwrap().next().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dragging_files_uses_the_item_under_the_pointer_or_its_selection() {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["first.txt", "second.txt", "third.txt"] {
+            fs::write(fixture.path().join(name), b"sample").unwrap();
+        }
+        for (mode, name, expected) in [
+            (
+                PaneViewMode::List,
+                "first.txt",
+                vec!["first.txt", "second.txt"],
+            ),
+            (PaneViewMode::Brief, "third.txt", vec!["third.txt"]),
+            (PaneViewMode::Thumbnails, "third.txt", vec!["third.txt"]),
+            (PaneViewMode::List, "..", Vec::new()),
+        ] {
+            let ctx = egui::Context::default();
+            let mut config = AppConfig::default();
+            config.column_ext = false;
+            config.auto_check_updates = false;
+            let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+            let tab = app.left.tab_mut();
+            tab.navigate_to(fixture.path().to_path_buf(), false, true);
+            tab.select_names(&["first.txt".into(), "second.txt".into()]);
+            tab.set_view_mode(mode);
+            let render = |app: &mut VeloCommandApp, events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| app.render_pane(ctx, ui, PaneSide::Left));
+                    },
+                )
+            };
+            render(&mut app, vec![]);
+            let output = render(&mut app, vec![]);
+            let origin = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == name => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {name} in {mode:?}"));
+            render(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(origin),
+                    egui::Event::PointerButton {
+                        pos: origin,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert!(app.file_drag.is_none());
+            render(
+                &mut app,
+                vec![egui::Event::PointerMoved(origin + egui::vec2(25.0, 0.0))],
+            );
+            assert_eq!(
+                app.file_drag.take().unwrap_or_default(),
+                expected
+                    .into_iter()
+                    .map(|name| fixture.path().join(name))
+                    .collect::<Vec<_>>(),
+                "{mode:?} {name}"
+            );
+        }
+    }
 
     #[test]
     fn file_views_keep_names_readable_with_light_and_dark_themes() {

@@ -159,7 +159,7 @@ pub fn calculate_dir_size(path: &Path) -> (u64, usize, usize) {
     (total_bytes, files, dirs.saturating_sub(1))
 }
 
-fn unique_dest_path(dest: &Path) -> PathBuf {
+pub(crate) fn unique_dest_path(dest: &Path) -> PathBuf {
     if dest.symlink_metadata().is_err() {
         return dest.to_path_buf();
     }

@@ -465,6 +465,23 @@ impl TabState {
             .collect()
     }
 
+    pub(super) fn drag_paths(&self, row: usize) -> Vec<PathBuf> {
+        if self.archive_ctx.is_some() || self.listing_pending() {
+            return Vec::new();
+        }
+        let visible = self.visible_indices();
+        let Some(entry) = visible.get(row).and_then(|index| self.entries.get(*index)) else {
+            return Vec::new();
+        };
+        if entry.is_parent {
+            Vec::new()
+        } else if self.selected.contains(&entry.name) {
+            self.target_paths()
+        } else {
+            vec![entry.path.clone()]
+        }
+    }
+
     pub(super) fn target_entries(&self) -> Vec<&FileEntry> {
         if self.archive_ctx.is_some() || self.listing_pending() {
             return Vec::new();

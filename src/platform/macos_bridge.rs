@@ -46,6 +46,7 @@ mod imp {
 
     extern "C" {
         fn velocommand_install_macos_open_handler();
+        fn velocommand_install_drag_monitor();
         fn velocommand_attach_delegate_open_methods();
         fn velocommand_reveal_in_finder(utf8_path: *const c_char);
         fn velocommand_trash_file(utf8_path: *const c_char) -> c_int;
@@ -67,6 +68,7 @@ mod imp {
     pub fn install_open_handler() {
         unsafe {
             velocommand_install_macos_open_handler();
+            velocommand_install_drag_monitor();
         }
     }
 
@@ -281,5 +283,43 @@ pub fn restore_window_frame(context: &eframe::CreationContext<'_>) {
                 unsafe { velocommand_restore_window_frame(handle.ns_view.as_ptr()) };
             }
         }
+    }
+}
+
+pub(crate) fn begin_file_drag(frame: &eframe::Frame, paths: &[PathBuf]) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = (frame, paths);
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::ffi::{c_char, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            fn velocommand_begin_file_drag(
+                view: *const c_void,
+                paths: *const *const c_char,
+                count: usize,
+            );
+        }
+
+        let Ok(handle) = frame.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        let Ok(paths) = paths
+            .iter()
+            .map(|path| CString::new(path.as_os_str().as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return;
+        };
+        let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
+        // AppKit copies the paths into URLs on the main thread before returning.
+        unsafe {
+            velocommand_begin_file_drag(handle.ns_view.as_ptr(), pointers.as_ptr(), pointers.len())
+        };
     }
 }
