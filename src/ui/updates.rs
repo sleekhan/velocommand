@@ -139,8 +139,14 @@ impl UpdateCheck {
         let mut skip = None;
         let mut install_request = None;
         let pending = self.has_pending_update();
-        let width = (ctx.screen_rect().width() - 40.0).clamp(180.0, 470.0);
-        let notes_height = (ctx.screen_rect().height() - 240.0).clamp(60.0, 210.0);
+        let preferred_width =
+            if !pending && matches!(self, Self::Finished(Outcome::Available { .. })) {
+                680.0
+            } else {
+                470.0
+            };
+        let width = (ctx.screen_rect().width() - 40.0).clamp(180.0, preferred_width);
+        let notes_height = (ctx.screen_rect().height() - 260.0).clamp(60.0, 210.0);
         let window = dialog_window(ctx, t("Software Update"))
             .id(egui::Id::new("velocommand_software_update"))
             .collapsible(false)
@@ -232,7 +238,6 @@ impl UpdateCheck {
                                 if busy {
                                     ui.weak(t("Wait for background transfers to finish before updating."));
                                 }
-                                ui.hyperlink_to(t("View release on GitHub"), release_url.as_str());
                             } else {
                                 let reason = if download_url.is_some() {
                                     "Automatic installation is unavailable."
@@ -250,7 +255,6 @@ impl UpdateCheck {
                     if matches!(self, Self::Finished(Outcome::RateLimited)) {
                         ui.label(t("GitHub is limiting update checks. Try again later."));
                     }
-                    ui.hyperlink_to(t("View releases on GitHub"), RELEASES);
                 }
                 _ => {}
             }
@@ -263,19 +267,26 @@ impl UpdateCheck {
             ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                 if let Some((version, release_url, target)) = release {
-                    if let Some((destination, url, digest)) = target {
-                        if ui.add_enabled(!busy, primary_button(t("Update & Restart"))).clicked() {
-                            install_request = Some((destination, version.clone(), url.clone(), digest));
-                        }
-                    } else if ui.add(primary_button(t("View release on GitHub"))).clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(release_url));
+                    let install_clicked = ui
+                        .add_enabled(!busy && target.is_some(), primary_button(t("Update & Restart")))
+                        .clicked();
+                    if let Some((destination, url, digest)) = target.filter(|_| install_clicked) {
+                        install_request = Some((destination, version.clone(), url.clone(), digest));
                     }
                     close = ui.button(t("Later")).clicked();
+                    if ui.button(t("View release on GitHub")).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(release_url));
+                    }
                     if ui.button(t("Skip This Version")).clicked() {
                         skip = Some(version.clone());
                     }
                 } else {
                     close = ui.button(t("Close")).clicked();
+                    if matches!(self, Self::Finished(Outcome::Failed | Outcome::RateLimited))
+                        && ui.button(t("View releases on GitHub")).clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(RELEASES));
+                    }
                 }
                 if matches!(self, Self::Idle | Self::Finished(_)) {
                     let label = if matches!(self, Self::Idle) { "Check for Updates…" } else { "Check Again" };
@@ -623,7 +634,14 @@ mod tests {
 
     #[test]
     fn release_notes_keep_actions_visible_in_the_footer() {
-        for (width, lang) in [(810.0, Lang::En), (340.0, Lang::Ko)] {
+        for (width, lang) in [
+            (840.0, Lang::En),
+            (840.0, Lang::Ko),
+            (840.0, Lang::Ja),
+            (840.0, Lang::ZhHans),
+            (840.0, Lang::ZhHant),
+            (340.0, Lang::Ko),
+        ] {
             let ctx = Context::default();
             ctx.set_fonts(crate::ui::fonts::load_fonts(None, lang));
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.0));
@@ -670,12 +688,17 @@ mod tests {
                 rect
             };
             let notes = bounds("Release Notes");
-            let primary = bounds("View release on GitHub");
-            for action in ["Later", "Skip This Version", "Check Again"] {
+            let primary = bounds("Update & Restart");
+            for action in [
+                "Later",
+                "View release on GitHub",
+                "Skip This Version",
+                "Check Again",
+            ] {
                 let rect = bounds(action);
                 assert!(rect.top() > notes.bottom());
                 assert!(!rect.intersects(primary));
-                if lang == Lang::En {
+                if width == 840.0 {
                     assert!(rect.right() < primary.left());
                     assert!((rect.center().y - primary.center().y).abs() <= 1.0);
                 }

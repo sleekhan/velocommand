@@ -25,7 +25,7 @@ use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
 use crate::ui::icons::{file_icon_kind, mini_icon_btn, paint_icon, toolbar_icon_btn, IconKind};
 use crate::ui::pane::{PaneSide, PaneState, TabState};
-use crate::ui::theme::{apply_theme, palette_by_name, ThemePalette, THEME_NAMES};
+use crate::ui::theme::{apply_theme, file_list_palette, palette_by_name, ThemePalette, THEME_NAMES};
 use crate::ui::thumbnails::{supports_thumbnail, ThumbnailCache};
 use crate::ui::viewer::FileViewerState;
 use egui::{Color32, Key, RichText, Sense, Stroke};
@@ -2220,111 +2220,172 @@ impl VeloCommandApp {
                     mark_dirty = true;
                 }
 
-                // 3. Column Headers
-                let col_name = self.t("Name");
-                let col_ext = self.t("Ext");
-                let col_size = self.t("Size");
-                let col_date = self.t("Date");
-                let col_attr = self.t("Attr");
-
-                let brief = self.pane_mut(side).tab().view_mode == PaneViewMode::Brief;
+                let list_colors = file_list_palette();
+                let view_mode = self.pane_mut(side).tab().view_mode;
+                let brief = view_mode == PaneViewMode::Brief;
+                let thumbnails = view_mode == PaneViewMode::Thumbnails;
                 let show_ext = !brief && self.config.column_ext;
                 let show_size = !brief && self.config.column_size;
                 let show_date = !brief && self.config.column_date;
                 let show_attr = !brief && self.config.column_attr;
-                let mut sort_clicked: Option<SortField> = None;
-                ui.horizontal(|ui| {
-                    let (cur_field, cur_order) = {
-                        let tab = self.pane_mut(side).tab();
-                        (tab.sort_field, tab.sort_order)
-                    };
-                    let w = ui.available_width();
-                    let ext_w = self.config.column_ext_width;
-                    let size_w = self.config.column_size_width;
-                    let date_w = self.config.column_date_width;
-                    let attr_w = self.config.column_attr_width;
-                    let ext_w = if show_ext { ext_w } else { 0.0 };
-                    let size_w = if show_size { size_w } else { 0.0 };
-                    let date_w = if show_date { date_w } else { 0.0 };
-                    let attr_w = if show_attr { attr_w } else { 0.0 };
-                    let auto_name_w = (w - ext_w - size_w - date_w - attr_w - 30.0).max(110.0);
-                    let name_w = if !brief && self.config.column_name_width > 0.0 {
-                        self.config.column_name_width.clamp(110.0, (w - ext_w - size_w - date_w - attr_w - 15.0).max(110.0))
-                    } else { auto_name_w };
-
-                    let arrow = |f: SortField| -> &'static str {
-                        if cur_field == f {
-                            match cur_order {
-                                SortOrder::Ascending => " ▲",
-                                SortOrder::Descending => " ▼",
-                            }
+                let widths = file_column_widths(
+                    content_width,
+                    self.config.column_name_width,
+                    [
+                        show_ext.then_some(self.config.column_ext_width),
+                        show_size.then_some(self.config.column_size_width),
+                        show_date.then_some(self.config.column_date_width),
+                        show_attr.then_some(self.config.column_attr_width),
+                    ],
+                );
+                let mut sort_clicked = None;
+                if !thumbnails {
+                    ui.add_space(4.0);
+                    let tab = self.pane_mut(side).tab();
+                    let (sort_field, sort_order) = (tab.sort_field, tab.sort_order);
+                    let (header, _) = ui.allocate_exact_size(
+                        egui::vec2(content_width, (font_size + 13.0).max(26.0)),
+                        Sense::hover(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        header,
+                        egui::Rounding {
+                            nw: 6.0,
+                            ne: 6.0,
+                            sw: 0.0,
+                            se: 0.0,
+                        },
+                        list_colors.inactive_header_bg,
+                    );
+                    let gap = egui::Rect::from_min_max(
+                        header.left_bottom(),
+                        egui::pos2(header.right(), ui.available_rect_before_wrap().top()),
+                    );
+                    painter.rect_filled(gap, 0.0, list_colors.panel_bg);
+                    painter.hline(
+                        header.x_range(),
+                        header.bottom(),
+                        Stroke::new(1.0_f32, list_colors.border),
+                    );
+                    let columns = [
+                        (
+                            "Name",
+                            Some(SortField::Name),
+                            &mut self.config.column_name_width,
+                            110.0,
+                            1200.0,
+                        ),
+                        (
+                            "Ext",
+                            Some(SortField::Extension),
+                            &mut self.config.column_ext_width,
+                            40.0,
+                            180.0,
+                        ),
+                        (
+                            "Size",
+                            Some(SortField::Size),
+                            &mut self.config.column_size_width,
+                            40.0,
+                            180.0,
+                        ),
+                        (
+                            "Date",
+                            Some(SortField::Modified),
+                            &mut self.config.column_date_width,
+                            40.0,
+                            180.0,
+                        ),
+                        (
+                            "Attr",
+                            None,
+                            &mut self.config.column_attr_width,
+                            40.0,
+                            240.0,
+                        ),
+                    ];
+                    for ((label, field, target, min, max), rect) in
+                        columns.into_iter().zip(file_column_rects(header, widths))
+                    {
+                        if rect.width() <= 0.0 {
+                            continue;
+                        }
+                        let handle_width = 8.0_f32.min(rect.width() * 0.25);
+                        let mut label_rect = rect;
+                        label_rect.max.x -= handle_width;
+                        let sense = if field.is_some() {
+                            Sense::click()
                         } else {
-                            ""
+                            Sense::hover()
+                        };
+                        let response =
+                            ui.interact(label_rect, ui.id().with(("column", label)), sense);
+                        if response.hovered() && field.is_some() {
+                            painter.rect_filled(label_rect, 3.0, list_colors.active_header_bg);
                         }
-                    };
-
-                    let mut header = |label: &str, field: SortField, width: f32, resize_to: Option<(&mut f32, f32, f32)>| {
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2((width - 10.0).max(30.0), 20.0),
-                            egui::Sense::click(),
-                        );
-                        if response.hovered() {
-                            ui.painter().rect_filled(rect, 2.0, pal.inactive_header_bg);
+                        if response.clicked() {
+                            sort_clicked = field;
                         }
-                        let text_color = if response.hovered() { pal.active_header_fg } else { pal.muted_fg };
-                        ui.painter().with_clip_rect(rect.shrink2(egui::vec2(3.0, 0.0))).text(
-                            egui::pos2(rect.left() + 4.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            egui::FontId::proportional(font_size - 1.0),
-                            text_color,
-                        );
-                        if !arrow(field).is_empty() {
-                            ui.painter().text(
-                                egui::pos2(rect.right() - 6.0, rect.center().y),
+                        let mut text_rect = label_rect.shrink2(egui::vec2(5.0, 0.0));
+                        if field == Some(sort_field) && text_rect.width() > 15.0 {
+                            let arrow = if sort_order == SortOrder::Ascending {
+                                "▲"
+                            } else {
+                                "▼"
+                            };
+                            painter.text(
+                                text_rect.right_center(),
                                 egui::Align2::RIGHT_CENTER,
-                                arrow(field).trim(),
+                                arrow,
                                 egui::FontId::proportional(font_size - 2.0),
-                                pal.accent,
+                                list_colors.accent,
                             );
+                            text_rect.max.x -= 14.0;
                         }
-                        let clicked = response.clicked();
-                        if let Some((target_width, min, max)) = resize_to {
-                            let (handle, drag) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::drag());
-                            ui.painter().rect_filled(handle.shrink2(egui::vec2(3.0, 3.0)), 2.0, if drag.hovered() || drag.dragged() { pal.accent } else { pal.border });
-                            let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(t("Drag to resize this column"));
-                            if drag.dragged() {
-                                let start_width = if *target_width <= 0.0 { width } else { *target_width };
-                                *target_width = (start_width + drag.drag_delta().x).clamp(min, max);
-                                self.config_dirty = true;
-                            }
-                        }
-                        clicked
-                    };
-
-                    if header(&col_name, SortField::Name, name_w, Some((&mut self.config.column_name_width, 110.0, 1200.0))) {
-                        sort_clicked = Some(SortField::Name);
-                    }
-                    if show_ext && header(&col_ext, SortField::Extension, ext_w, Some((&mut self.config.column_ext_width, 40.0, 180.0))) {
-                        sort_clicked = Some(SortField::Extension);
-                    }
-                    if show_size && header(&col_size, SortField::Size, size_w, Some((&mut self.config.column_size_width, 40.0, 180.0))) {
-                        sort_clicked = Some(SortField::Size);
-                    }
-                    if show_date && header(&col_date, SortField::Modified, date_w, Some((&mut self.config.column_date_width, 40.0, 180.0))) {
-                        sort_clicked = Some(SortField::Modified);
-                    }
-                    if show_attr {
-                        ui.add_sized([attr_w, 20.0], egui::Label::new(RichText::new(col_attr).small().color(pal.muted_fg)));
-                        let (handle, drag) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::drag());
-                        ui.painter().rect_filled(handle.shrink2(egui::vec2(3.0, 3.0)), 2.0, if drag.hovered() || drag.dragged() { pal.accent } else { pal.border });
-                        let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(t("Drag to resize this column"));
+                        paint_file_cell(
+                            ui,
+                            text_rect,
+                            t(label).to_owned(),
+                            egui::FontId::proportional(font_size - 1.0),
+                            list_colors.muted_fg,
+                            egui::Align::Min,
+                        );
+                        let handle = egui::Rect::from_min_max(
+                            egui::pos2(label_rect.right(), rect.top()),
+                            rect.right_bottom(),
+                        );
+                        let drag = ui
+                            .interact(
+                                handle,
+                                ui.id().with(("column_resize", label)),
+                                Sense::drag(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                            .on_hover_text(t("Drag to resize this column"));
+                        let color = if drag.hovered() || drag.dragged() {
+                            list_colors.accent
+                        } else {
+                            list_colors.border
+                        };
+                        painter.vline(
+                            handle.center().x,
+                            handle.shrink2(egui::vec2(0.0, 7.0)).y_range(),
+                            Stroke::new(1.0_f32, color),
+                        );
                         if drag.dragged() {
-                            self.config.column_attr_width = (self.config.column_attr_width + drag.drag_delta().x).clamp(40.0, 240.0);
-                            self.config_dirty = true;
+                            let start_width = if *target <= 0.0 {
+                                rect.width()
+                            } else {
+                                *target
+                            };
+                            *target = (start_width + drag.drag_delta().x).clamp(min, max);
+                            mark_dirty = true;
                         }
                     }
-                });
+                } else {
+                    ui.add_space(6.0);
+                }
 
                 if let Some(sf) = sort_clicked {
                     self.pane_mut(side).tab_mut().set_sort(sf, df);
@@ -2336,12 +2397,14 @@ impl VeloCommandApp {
                 if mark_dirty {
                     self.config_dirty = true;
                 }
-                ui.separator();
 
                 // 4. Listing status
-                let list_colors = palette_by_name("Classic Light");
                 if self.pane_mut(side).tab().listing_pending() {
-                    ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::WHITE);
+                    ui.painter().rect_filled(
+                        ui.available_rect_before_wrap(),
+                        0.0,
+                        list_colors.panel_bg,
+                    );
                     let label = if self.pane_mut(side).tab().archive_ctx.is_some() {
                         "Reading archive…"
                     } else {
@@ -2353,16 +2416,6 @@ impl VeloCommandApp {
                     });
                     return;
                 }
-                if self.pane_mut(side).tab().size_pending() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak(self.t("Calculating folder size…"));
-                    });
-                }
-                if let Some(err) = self.pane_mut(side).tab().last_error.clone() {
-                    ui.colored_label(Color32::from_rgb(248, 113, 113), err);
-                }
-
                 let want_filter_focus = self.focus_filter == Some(side);
                 render_pane_footer(
                     ui,
@@ -2378,10 +2431,21 @@ impl VeloCommandApp {
                 }
 
                 // 5. Virtualized File List
-                ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, Color32::WHITE);
-                let thumbs_mode =
-                    self.pane_mut(side).tab().view_mode == PaneViewMode::Thumbnails;
-                if thumbs_mode {
+                ui.painter().rect_filled(
+                    ui.available_rect_before_wrap(),
+                    0.0,
+                    list_colors.panel_bg,
+                );
+                if self.pane_mut(side).tab().size_pending() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().color(list_colors.muted_fg));
+                        ui.colored_label(list_colors.muted_fg, self.t("Calculating folder size…"));
+                    });
+                }
+                if let Some(err) = self.pane_mut(side).tab().last_error.clone() {
+                    ui.colored_label(Color32::from_rgb(153, 27, 27), err);
+                }
+                if thumbnails {
                     self.render_thumbnail_grid(ctx, ui, side, &list_colors);
                 } else {
                 let row_h = if brief { font_size + 4.0 } else { (font_size + 7.0).max(20.0) };
@@ -2403,15 +2467,6 @@ impl VeloCommandApp {
                 scroll_to_visible_row(ui, scroll, salt, scroll_flag.then_some(cursor), row_h, list_h)
                     .show_rows(ui, row_h, total_rows, |ui, row_range| {
                         let w = ui.available_width();
-                        let ext_w = if show_ext { self.config.column_ext_width } else { 0.0 };
-                        let size_w = if show_size { self.config.column_size_width } else { 0.0 };
-                        let date_w = if show_date { self.config.column_date_width } else { 0.0 };
-                        let attr_w = if show_attr { self.config.column_attr_width } else { 0.0 };
-                        let auto_name_w = (w - ext_w - size_w - date_w - attr_w - 28.0).max(110.0);
-                        let name_w = if !brief && self.config.column_name_width > 0.0 {
-                            self.config.column_name_width.clamp(110.0, (w - ext_w - size_w - date_w - attr_w - 15.0).max(110.0))
-                        } else { auto_name_w };
-
                         for vis_pos in row_range {
                             let entry_idx = vis[vis_pos];
                             let (entry, is_cursor, is_selected) = {
@@ -2438,92 +2493,97 @@ impl VeloCommandApp {
                                 egui::vec2(w, row_h),
                                 Sense::click(),
                             );
-                            if is_cursor {
-                                let bg = if is_active {
-                                    list_colors.cursor_active_bg
-                                } else {
-                                    list_colors.cursor_inactive_bg
-                                };
-                                ui.painter().rect_filled(rect, 0.0, bg);
+                            let bg = if is_cursor && is_active {
+                                list_colors.cursor_active_bg
+                            } else if is_cursor {
+                                list_colors.cursor_inactive_bg
+                            } else if is_selected {
+                                list_colors
+                                    .cursor_active_bg
+                                    .lerp_to_gamma(list_colors.panel_bg, 0.45)
+                            } else if vis_pos % 2 == 1 {
+                                list_colors.alt_row_bg
+                            } else {
+                                list_colors.panel_bg
+                            };
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, 0.0, bg);
+                            if is_selected || (is_cursor && is_active) {
+                                let marker =
+                                    egui::Rect::from_min_size(rect.min, egui::vec2(2.0, row_h));
+                                painter.rect_filled(marker, 0.0, list_colors.accent);
                             }
 
-                            let display_name = if entry.is_dir && !entry.is_parent {
-                                format!("[{}]", display_filename(&entry.name))
-                            } else if !show_ext {
-                                display_filename(&entry.name).into_owned()
-                            } else {
-                                display_filename(&entry.stem).into_owned()
+                            let [mut name_rect, ext_rect, size_rect, date_rect, attr_rect] =
+                                file_column_rects(rect, widths);
+                            name_rect = name_rect.shrink2(egui::vec2(5.0, 0.0));
+                            if self.config.show_file_icons {
+                                let icon_size = (row_h - 5.0).min(17.0);
+                                let icon = file_icon_kind(
+                                    entry.is_parent,
+                                    entry.is_dir,
+                                    entry.is_symlink,
+                                    entry.is_archive,
+                                    &entry.extension,
+                                );
+                                let icon_rect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        name_rect.left(),
+                                        name_rect.center().y - icon_size / 2.0,
+                                    ),
+                                    egui::Vec2::splat(icon_size),
+                                );
+                                paint_icon(
+                                    &painter.with_clip_rect(name_rect),
+                                    icon_rect,
+                                    icon,
+                                    fg,
+                                    list_colors.accent,
+                                );
+                                name_rect.min.x += icon_size + 7.0;
+                            }
+                            let name = if show_ext { &entry.stem } else { &entry.name };
+                            let name =
+                                if entry.is_dir && !entry.is_parent && !self.config.show_file_icons
+                                {
+                                    format!("[{}]", display_filename(name))
+                                } else {
+                                    display_filename(name).into_owned()
+                                };
+                            paint_file_cell(
+                                ui,
+                                name_rect,
+                                name,
+                                egui::FontId::proportional(font_size),
+                                fg,
+                                egui::Align::Min,
+                            );
+                            let detail = |cell: egui::Rect, text: String, align| {
+                                paint_file_cell(
+                                    ui,
+                                    cell.shrink2(egui::vec2(5.0, 0.0)),
+                                    text,
+                                    egui::FontId::monospace((font_size - 1.0).max(9.0)),
+                                    list_colors.muted_fg,
+                                    align,
+                                );
                             };
-
-                            let row_ui_rect = rect.shrink2(egui::vec2(4.0, 0.0));
-                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_ui_rect), |ui| {
-                                // Anchor the row's columns at the pane's left edge so the
-                                // displayed filename starts at the same position in every row.
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let name_rect = ui.allocate_space(egui::vec2(name_w, row_h)).1;
-                                    let painter = ui.painter().with_clip_rect(name_rect);
-                                    let mut name_x = name_rect.left();
-                                    if self.config.show_file_icons {
-                                        let icon = file_icon_kind(entry.is_parent, entry.is_dir, entry.is_symlink, entry.is_archive, &entry.extension);
-                                        let icon_size = (row_h - 5.0).min(17.0);
-                                        let rect = egui::Rect::from_center_size(
-                                            egui::pos2(name_x + icon_size / 2.0, name_rect.center().y),
-                                            egui::Vec2::splat(icon_size),
-                                        );
-                                        paint_icon(&painter, rect, icon, fg, list_colors.accent);
-                                        name_x += icon_size + 5.0;
-                                    }
-                                    painter.text(
-                                        egui::pos2(name_x, name_rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        display_name,
-                                        egui::FontId::proportional(font_size),
-                                        fg,
-                                    );
-                                    if show_ext { ui.add_sized(
-                                        [ext_w, row_h],
-                                        egui::Label::new(
-                                            RichText::new(display_filename(&entry.extension).into_owned())
-                                                .color(fg)
-                                                .monospace()
-                                                .size(font_size - 0.5),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    ); }
-                                    if show_size { ui.add_sized(
-                                        [size_w, row_h],
-                                        egui::Label::new(
-                                            RichText::new(entry.display_size())
-                                                .color(fg)
-                                                .monospace()
-                                                .size(font_size - 0.5),
-                                        )
-                                        .selectable(false),
-                                    ); }
-                                    if show_date { ui.add_sized(
-                                        [date_w, row_h],
-                                        egui::Label::new(
-                                            RichText::new(entry.display_modified())
-                                                .color(list_colors.muted_fg)
-                                                .monospace()
-                                                .size(font_size - 1.0),
-                                        )
-                                        .selectable(false),
-                                    ); }
-                                    if show_attr { ui.add_sized(
-                                        [attr_w, row_h],
-                                        egui::Label::new(
-                                            RichText::new(&entry.permissions_str)
-                                                .color(list_colors.muted_fg)
-                                                .monospace()
-                                                .size(font_size - 1.5),
-                                        )
-                                        .selectable(false),
-                                    ); }
-                                });
-                            });
+                            if show_ext {
+                                detail(
+                                    ext_rect,
+                                    display_filename(&entry.extension).into_owned(),
+                                    egui::Align::Min,
+                                );
+                            }
+                            if show_size {
+                                detail(size_rect, entry.display_size(), egui::Align::Max);
+                            }
+                            if show_date {
+                                detail(date_rect, entry.display_modified(), egui::Align::Min);
+                            }
+                            if show_attr {
+                                detail(attr_rect, entry.permissions_str, egui::Align::Min);
+                            }
 
                             if resp.clicked() {
                                 clicked_row = Some((vis_pos, ui.input(|i| i.modifiers), false));
@@ -2980,7 +3040,8 @@ impl VeloCommandApp {
                                     });
                                 }
                                 let painter = ui.painter_at(rect);
-                                painter.rect_filled(rect, 3.0, list_colors.alt_row_bg);
+                                painter.rect_filled(rect, 6.0, list_colors.alt_row_bg);
+                                painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, list_colors.border));
                                 let inner = rect.shrink(3.0);
                                 let texture = if !entry.is_dir && !entry.is_parent && supports_thumbnail(&entry.extension) {
                                     self.thumbnails.texture(ctx, &entry.path)
@@ -3022,7 +3083,7 @@ impl VeloCommandApp {
                                 if is_selected || cursor_vis == n {
                                     painter.rect_stroke(
                                         rect.expand(1.0),
-                                        3.0,
+                                        6.0,
                                         Stroke::new(
                                             if is_selected { 2.0 } else { 1.2_f32 },
                                             if is_selected || is_active {
@@ -5208,6 +5269,65 @@ fn pane_filter_id(side: PaneSide) -> egui::Id {
     egui::Id::new(("file_pane_filter", side))
 }
 
+fn file_column_widths(width: f32, requested_name: f32, details: [Option<f32>; 4]) -> [f32; 5] {
+    let inner_width = (width - 16.0).max(0.0);
+    let min_name = inner_width.min(110.0);
+    let details = details.map(|width| width.unwrap_or_default().max(0.0));
+    let detail_width = details.iter().sum::<f32>();
+    let scale = ((inner_width - min_name) / detail_width.max(1.0)).min(1.0);
+    let [ext, size, date, attr] = details.map(|width| width * scale);
+    let remaining = (inner_width - (ext + size + date + attr)).max(min_name);
+    let name = if requested_name > 0.0 {
+        requested_name.clamp(min_name, remaining)
+    } else {
+        remaining
+    };
+    [name, ext, size, date, attr]
+}
+
+fn file_column_rects(row: egui::Rect, widths: [f32; 5]) -> [egui::Rect; 5] {
+    let mut x = row.left() + 8.0;
+    widths.map(|width| {
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(width, row.height()));
+        x += width;
+        rect
+    })
+}
+
+fn paint_file_cell(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    text: String,
+    font: egui::FontId,
+    color: Color32,
+    align: egui::Align,
+) {
+    if text.is_empty() || rect.width() <= 0.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+    job.wrap.max_width = rect.width();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let x = align
+        .align_size_within_range(galley.size().x, rect.x_range())
+        .min;
+    let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+    if galley.elided {
+        ui.interact(
+            rect,
+            ui.next_auto_id()
+                .with(rect.min.x.to_bits())
+                .with(rect.min.y.to_bits()),
+            Sense::hover(),
+        )
+        .on_hover_text(&galley.job.text);
+    }
+    ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+}
+
 fn render_pane_footer(
     ui: &mut egui::Ui,
     filter_id: egui::Id,
@@ -5517,7 +5637,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_views_keep_names_readable_on_white_with_a_dark_theme() {
+    fn file_views_keep_names_readable_on_light_backgrounds_with_a_dark_theme() {
         let fixture = tempfile::tempdir().unwrap();
         for name in ["plain.txt", "selected.txt"] {
             fs::write(fixture.path().join(name), b"sample").unwrap();
@@ -5532,6 +5652,7 @@ mod tests {
         tab.focus_by_name("selected.txt");
         tab.select_names(&["selected.txt".to_string()]);
 
+        let list_colors = file_list_palette();
         let luminance = |color: Color32| {
             let linear = egui::Rgba::from(color);
             0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
@@ -5557,29 +5678,105 @@ mod tests {
                 },
             );
 
-            assert!(output.shapes.iter().any(|shape| matches!(
-                &shape.shape,
-                egui::Shape::Rect(rect) if rect.fill == Color32::WHITE
-                    && rect.rect.contains(egui::pos2(400.0, 450.0))
-            )), "{mode:?} should show a white background below the file entries");
+            assert!(
+                output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Rect(rect) if rect.fill == list_colors.panel_bg
+                        && rect.rect.contains(egui::pos2(400.0, 450.0))
+                )),
+                "{mode:?} should show a light background below the file entries"
+            );
 
             for filename in ["plain.txt", "selected.txt"] {
-                let (index, text) = output.shapes.iter().enumerate().find_map(|(index, shape)| {
-                    match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.job.text == filename => Some((index, text)),
+                let (index, text) = output
+                    .shapes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, shape)| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == filename => {
+                            Some((index, text))
+                        }
                         _ => None,
-                    }
-                }).unwrap_or_else(|| panic!("{mode:?} should display {filename}"));
+                    })
+                    .unwrap_or_else(|| panic!("{mode:?} should display {filename}"));
                 let fg = text.galley.job.sections[0].format.color;
                 let center = text.galley.rect.translate(text.pos.to_vec2()).center();
-                let bg = output.shapes[..index].iter().rev().find_map(|shape| match &shape.shape {
-                    egui::Shape::Rect(rect) if rect.fill.is_opaque()
-                        && rect.rect.contains(center) && shape.clip_rect.contains(center) => Some(rect.fill),
-                    _ => None,
-                }).expect("file name should be drawn over a solid background");
+                let bg = output.shapes[..index]
+                    .iter()
+                    .rev()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill.is_opaque()
+                                && rect.rect.contains(center)
+                                && shape.clip_rect.contains(center) =>
+                        {
+                            Some(rect.fill)
+                        }
+                        _ => None,
+                    })
+                    .expect("file name should be drawn over a solid background");
                 let contrast = (luminance(bg) + 0.05) / (luminance(fg) + 0.05);
-                assert!(contrast >= 4.5, "{mode:?} {filename} contrast was {contrast}");
+                assert!(
+                    contrast >= 4.5,
+                    "{mode:?} {filename} contrast was {contrast}"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn narrow_file_pane_aligns_details_with_their_headers() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("sample.txt");
+        fs::write(&path, b"sample").unwrap();
+        let entry = crate::core::fs_entry::FileEntry::from_path(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.language = "en".to_string();
+        config.column_name_width = 550.0;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        app.left
+            .tab_mut()
+            .navigate_to(fixture.path().to_path_buf(), false, true);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(390.0, 520.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_pane(ctx, ui, PaneSide::Left);
+                });
+            },
+        );
+
+        let text_position = |label: &str| {
+            let (clip, text) = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some((shape.clip_rect, text))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(clip.right() < screen.right());
+            text.pos
+        };
+        for (header, value) in [
+            ("Ext", "txt".to_owned()),
+            ("Date", entry.display_modified()),
+            ("Attr", entry.permissions_str),
+        ] {
+            let header_pos = text_position(header);
+            let cell_pos = text_position(&value);
+            assert!(
+                (header_pos.x - cell_pos.x).abs() <= 1.0,
+                "{header} is misaligned"
+            );
+            assert!(header_pos.y < cell_pos.y);
         }
     }
 

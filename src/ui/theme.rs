@@ -283,6 +283,21 @@ pub fn palette_by_name(name: &str) -> ThemePalette {
     }
 }
 
+pub(super) fn file_list_palette() -> ThemePalette {
+    ThemePalette {
+        panel_bg: rgb(0xf8fafc),
+        alt_row_bg: rgb(0xf0f4f8),
+        inactive_header_bg: rgb(0xe6edf5),
+        active_header_bg: rgb(0xd9e5f3),
+        cursor_active_bg: rgb(0xdceaff),
+        cursor_inactive_bg: rgb(0xe1e8f0),
+        selected_fg: rgb(0x174580),
+        dir_fg: rgb(0x223b59),
+        border: rgb(0xc4d1df),
+        ..palette_by_name("Classic Light")
+    }
+}
+
 pub fn apply_theme(ctx: &egui::Context, palette: &ThemePalette) {
     let mut visuals = if palette.dark {
         Visuals::dark()
