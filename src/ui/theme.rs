@@ -1,3 +1,4 @@
+use crate::storage::config::DEFAULT_THEME;
 use egui::{Color32, Stroke, Visuals};
 
 #[derive(Debug, Clone)]
@@ -24,6 +25,7 @@ pub struct ThemePalette {
 }
 
 pub const THEME_NAMES: &[&str] = &[
+    DEFAULT_THEME,
     "Commander Dark",
     "Midnight Blue",
     "Classic Light",
@@ -259,7 +261,7 @@ pub fn palette_by_name(name: &str) -> ThemePalette {
                 link: 0x1b6d65,
             },
         ),
-        _ => ThemePalette {
+        "Commander Dark" => ThemePalette {
             name: "Commander Dark",
             dark: true,
             panel_bg: Color32::from_rgb(22, 26, 35),
@@ -280,6 +282,37 @@ pub fn palette_by_name(name: &str) -> ThemePalette {
             border: Color32::from_rgb(51, 61, 82),
             accent: Color32::from_rgb(56, 189, 248),
         },
+        _ => ThemePalette {
+            name: DEFAULT_THEME,
+            dark: false,
+            panel_bg: rgb(0xe7e7e7),
+            alt_row_bg: rgb(0xf2f2f2),
+            active_header_bg: rgb(0xd3e5fa),
+            inactive_header_bg: rgb(0xf0f0f0),
+            active_header_fg: rgb(0x173d61),
+            inactive_header_fg: rgb(0x3a3a3a),
+            cursor_active_bg: rgb(0xcce2fb),
+            cursor_inactive_bg: rgb(0xd9d9d9),
+            selected_fg: rgb(0x154e86),
+            dir_fg: rgb(0x284864),
+            archive_fg: rgb(0x92400e),
+            symlink_fg: rgb(0x115e59),
+            hidden_fg: rgb(0x535353),
+            file_fg: rgb(0x252525),
+            muted_fg: rgb(0x535353),
+            border: rgb(0xbcbcbc),
+            accent: rgb(0x175da6),
+        },
+    }
+}
+
+impl ThemePalette {
+    pub(super) fn success_fg(&self) -> Color32 {
+        if self.dark {
+            rgb(0x34d399)
+        } else {
+            rgb(0x176642)
+        }
     }
 }
 
@@ -314,6 +347,11 @@ pub fn apply_theme(ctx: &egui::Context, palette: &ThemePalette) {
     visuals.selection.bg_fill = palette.cursor_active_bg;
     visuals.selection.stroke = Stroke::new(1.0_f32, palette.file_fg);
     visuals.hyperlink_color = palette.accent;
+    visuals.error_fg_color = if palette.dark {
+        rgb(0xf87171)
+    } else {
+        rgb(0xa32020)
+    };
 
     let surface = palette.inactive_header_bg;
     let hover = surface.lerp_to_gamma(palette.accent, 0.16);
@@ -356,4 +394,30 @@ pub fn apply_theme(ctx: &egui::Context, palette: &ThemePalette) {
         style.spacing.button_padding = egui::vec2(9.0, 4.0);
         style.spacing.interact_size.y = 23.0;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::config::AppConfig;
+
+    #[test]
+    fn gray_is_the_default_and_saved_theme_choices_still_load() {
+        let default: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.theme, "Windows Gray");
+        assert!(THEME_NAMES.contains(&default.theme.as_str()));
+        let palette = palette_by_name(&default.theme);
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, &palette);
+        let visuals = ctx.style().visuals.clone();
+        assert!(!visuals.dark_mode);
+        assert_eq!(visuals.panel_fill, rgb(0xe7e7e7));
+        assert_eq!(visuals.window_fill, rgb(0xf2f2f2));
+        assert_eq!(file_list_palette().panel_bg, rgb(0xf8fafc));
+        assert_eq!(palette_by_name("unknown").name, DEFAULT_THEME);
+
+        let saved: AppConfig = serde_json::from_str(r#"{"theme":"Commander Dark"}"#).unwrap();
+        assert_eq!(saved.theme, "Commander Dark");
+        assert!(palette_by_name(&saved.theme).dark);
+    }
 }

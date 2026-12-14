@@ -5,7 +5,7 @@ use crate::ui::dialogs::dialog_window;
 use crate::ui::fonts::monospace_font_names;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{palette_by_name, ThemePalette, THEME_NAMES};
-use egui::{Color32, Context, RichText, Ui};
+use egui::{Context, RichText, Ui};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Category {
@@ -493,7 +493,7 @@ impl SettingsWindow {
             });
             if !proxy.is_valid() {
                 ui.colored_label(
-                    Color32::from_rgb(248, 113, 113),
+                    ui.visuals().error_fg_color,
                     t("Enter an HTTP, HTTPS, or SOCKS5 proxy URL without credentials."),
                 );
             }
@@ -582,7 +582,7 @@ impl SettingsWindow {
             });
         if profile.host.trim().is_empty() {
             ui.colored_label(
-                Color32::from_rgb(248, 113, 113),
+                ui.visuals().error_fg_color,
                 t("Enter a hostname before applying."),
             );
         }

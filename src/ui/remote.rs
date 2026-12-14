@@ -643,7 +643,7 @@ impl RemoteBrowser {
                     }
                 }
                 if let Some(error) = &self.error {
-                    ui.colored_label(Color32::from_rgb(248, 113, 113), error);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 if !self.status.is_empty() {
                     ui.weak(&self.status);

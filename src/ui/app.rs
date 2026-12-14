@@ -2923,11 +2923,11 @@ impl VeloCommandApp {
                             }
                             crate::core::transfer::TransferState::Completed => (
                                 t("Completed"),
-                                Color32::from_rgb(52, 211, 153),
+                                self.palette.success_fg(),
                             ),
                             crate::core::transfer::TransferState::Failed => (
                                 t("Failed"),
-                                Color32::from_rgb(248, 113, 113),
+                                ui.visuals().error_fg_color,
                             ),
                         };
                         ui.horizontal(|ui| {
@@ -2958,7 +2958,7 @@ impl VeloCommandApp {
                             crate::core::transfer::TransferState::Failed => {
                                 if let Some(err) = &item.error {
                                     ui.colored_label(
-                                        Color32::from_rgb(248, 113, 113),
+                                        ui.visuals().error_fg_color,
                                         format!("    {}", err),
                                     );
                                 }
@@ -3531,7 +3531,7 @@ impl VeloCommandApp {
                         ui.separator();
                         ui.horizontal(|ui| {
                             let action = if *permanent {
-                                RichText::new(t("Delete Permanently")).color(Color32::from_rgb(248, 113, 113))
+                                RichText::new(t("Delete Permanently")).color(ui.visuals().error_fg_color)
                             } else {
                                 RichText::new(t("Move to Trash"))
                             };
@@ -3703,7 +3703,7 @@ impl VeloCommandApp {
                         }
 
                         if let Some(ref err) = preview_error {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                            ui.colored_label(ui.visuals().error_fg_color, err);
                         }
 
                         ui.separator();
@@ -3717,9 +3717,9 @@ impl VeloCommandApp {
                                     ui.label(&item.old_name);
                                     ui.label("→");
                                     let col = if item.conflict {
-                                        Color32::from_rgb(248, 113, 113)
+                                        ui.visuals().error_fg_color
                                     } else if item.old_name != item.new_name {
-                                        Color32::from_rgb(52, 211, 153)
+                                        self.palette.success_fg()
                                     } else {
                                         self.palette.muted_fg
                                     };
@@ -3909,7 +3909,7 @@ impl VeloCommandApp {
                         });
 
                         if let Some(ref e) = error {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                            ui.colored_label(ui.visuals().error_fg_color, e);
                         }
 
                         ui.separator();
@@ -4019,7 +4019,7 @@ impl VeloCommandApp {
                     .resizable(true)
                     .show(ctx, |ui| {
                         if let Some(message) = error.as_ref() {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), message);
+                            ui.colored_label(ui.visuals().error_fg_color, message);
                         }
                         if let Some(buffer) = editor {
                             ui.label(buffer.path.display().to_string());
@@ -4075,7 +4075,7 @@ impl VeloCommandApp {
                         });
                         ui.horizontal(|ui| {
                             if result.identical {
-                                ui.colored_label(Color32::from_rgb(52, 211, 153), t("Files are identical!"));
+                                ui.colored_label(self.palette.success_fg(), t("Files are identical!"));
                             } else if let Some(offset) = result.first_difference {
                                 ui.label(format!("{} {offset:#x}", self.t("First differing byte")));
                             } else {
@@ -4109,8 +4109,8 @@ impl VeloCommandApp {
                                 }
                                 let (prefix, col) = match line.tag {
                                     DiffTag::Equal => (" ", self.palette.muted_fg),
-                                    DiffTag::Delete => ("-", Color32::from_rgb(248, 113, 113)),
-                                    DiffTag::Insert => ("+", Color32::from_rgb(52, 211, 153)),
+                                    DiffTag::Delete => ("-", ui.visuals().error_fg_color),
+                                    DiffTag::Insert => ("+", self.palette.success_fg()),
                                 };
                                 let l = line.left_line.map(|n| format!("{:>5}", n)).unwrap_or_else(|| "     ".into());
                                 let r = line.right_line.map(|n| format!("{:>5}", n)).unwrap_or_else(|| "     ".into());
@@ -4197,7 +4197,7 @@ impl VeloCommandApp {
                             }
                         });
                         if let Some(ref e) = error {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                            ui.colored_label(ui.visuals().error_fg_color, e);
                         }
                         ui.separator();
                         egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
@@ -4334,7 +4334,7 @@ impl VeloCommandApp {
                                     && (c.crc32 == needle || c.md5 == needle || c.sha256 == needle);
                                 ui.strong(format!("{} ({})", c.path.display(), format_size(c.size)));
                                 if matched {
-                                    ui.colored_label(Color32::from_rgb(52, 211, 153), t("Hash matches"));
+                                    ui.colored_label(self.palette.success_fg(), t("Hash matches"));
                                 }
                                 ui.label(RichText::new(format!("CRC32 : {}", c.crc32)).monospace().small());
                                 ui.label(RichText::new(format!("MD5   : {}", c.md5)).monospace().small());
@@ -4497,7 +4497,7 @@ impl VeloCommandApp {
                         });
 
                         if let Some(ref e) = error {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                            ui.colored_label(ui.visuals().error_fg_color, e);
                         }
 
                         ui.separator();
@@ -4831,7 +4831,7 @@ impl VeloCommandApp {
                         ui.label(t("Destination file:"));
                         ui.add(egui::TextEdit::singleline(dest).desired_width(440.0));
                         if let Some(ref e) = error {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+                            ui.colored_label(ui.visuals().error_fg_color, e);
                         }
                         ui.horizontal(|ui| {
                             if confirm_button(ui, true, if *decoding { t("Decode") } else { t("Encode") }) {
@@ -5044,7 +5044,7 @@ impl VeloCommandApp {
                         ui.label(t("Description (stored in descript.ion):"));
                         ui.add(egui::TextEdit::multiline(text).desired_width(420.0).desired_rows(4));
                         if let Some(message) = error {
-                            ui.label(RichText::new(message.as_str()).color(Color32::from_rgb(239, 68, 68)));
+                            ui.label(RichText::new(message.as_str()).color(ui.visuals().error_fg_color));
                         }
                         ui.horizontal(|ui| {
                             if ui.button(t("Save")).clicked() {

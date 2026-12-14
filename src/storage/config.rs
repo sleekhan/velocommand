@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+pub(crate) const DEFAULT_THEME: &str = "Windows Gray";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BookmarkEntry {
     pub title: String,
@@ -164,7 +166,7 @@ impl Default for AppConfig {
 
         Self {
             language: "auto".to_string(),
-            theme: "Commander Dark".to_string(),
+            theme: DEFAULT_THEME.to_string(),
             show_hidden: false,
             dirs_first: true,
             font_family: "System Monospace".to_string(),

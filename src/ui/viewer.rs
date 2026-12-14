@@ -307,7 +307,7 @@ impl FileViewerState {
             }
         }
         if let Some(ref err) = self.error {
-            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+            ui.colored_label(ui.visuals().error_fg_color, err);
             return;
         }
         if let Some(ref summary) = self.dir_summary {
