@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,13 @@ struct ForegroundWork {
     result: Receiver<WorkResult>,
     progress: Receiver<operations::CopyProgress>,
     latest: Option<operations::CopyProgress>,
+}
+
+struct ThumbnailMarquee {
+    side: PaneSide,
+    visible: Rc<[usize]>,
+    origin: egui::Vec2,
+    initial_selection: HashSet<String>,
 }
 
 pub struct VeloCommandApp {
@@ -79,6 +87,7 @@ pub struct VeloCommandApp {
     tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
     tree_expanded: HashSet<(PaneSide, PathBuf)>,
     file_drag: Option<Vec<PathBuf>>,
+    thumbnail_marquee: Option<ThumbnailMarquee>,
 }
 
 impl VeloCommandApp {
@@ -147,6 +156,7 @@ impl VeloCommandApp {
             tree_cache: HashMap::new(),
             tree_expanded,
             file_drag: None,
+            thumbnail_marquee: None,
         }
     }
 
@@ -3019,6 +3029,21 @@ impl VeloCommandApp {
         let cell_h = thumb + 30.0;
         let spacing = 8.0;
         let height = ui.available_height().max(0.0);
+        let background = ui.interact(
+            ui.available_rect_before_wrap(),
+            ui.id().with(("thumbnail_background", side)),
+            Sense::click_and_drag(),
+        );
+        let primary = egui::PointerButton::Primary;
+        let (press_origin, pointer, held, modifiers) = ctx.input(|input| {
+            (
+                input.pointer.press_origin(),
+                input.pointer.interact_pos(),
+                input.pointer.primary_down(),
+                input.modifiers,
+            )
+        });
+        let mut start_marquee = background.drag_started_by(primary);
 
         let tab = match side {
             PaneSide::Left => self.left.tab_mut(),
@@ -3031,125 +3056,261 @@ impl VeloCommandApp {
         let mut double_clicked = None;
         let mut dragged_row = None;
         let mut permissions_target = None;
-        let per_row = ((ui.available_width() - 12.0 + spacing) / (cell_w + spacing)).floor().max(1.0) as usize;
+        let per_row = ((ui.available_width() - 12.0 + spacing) / (cell_w + spacing))
+            .floor()
+            .max(1.0) as usize;
+        let cells = egui::vec2(cell_w, cell_h);
+        let stride = cells + egui::Vec2::splat(spacing);
         let salt = ("thumbnail_grid", side == PaneSide::Left);
         ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
-        let scroll = egui::ScrollArea::vertical().id_salt(salt).max_height(height)
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .max_height(height)
+            .drag_to_scroll(false)
             .auto_shrink([false, false]);
-        scroll_to_visible_row(ui, scroll, salt, scroll_flag.then_some(cursor_vis / per_row), cell_h, height)
-            .show_rows(ui, cell_h, visible.len().div_ceil(per_row), |ui, rows| {
-                for row in rows {
-                    ui.horizontal(|ui| {
-                        let start = row * per_row;
-                        let end = (start + per_row).min(visible.len());
-                        for n in start..end {
-                            let entry = &tab.entries[visible[n]];
-                            let is_selected = tab.selected.contains(&entry.name);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(cell_w, cell_h),
-                            egui::Layout::top_down(egui::Align::Center),
-                            |ui| {
-                                let resp = ui.interact(
-                                    ui.max_rect(),
-                                    ui.id().with(("thumbnail_item", &entry.path)),
-                                    file_row_sense(!entry.is_parent && tab.archive_ctx.is_none()),
-                                );
-                                let (_, rect) = ui.allocate_space(egui::vec2(thumb, thumb));
-                                if resp.drag_started_by(egui::PointerButton::Primary) {
-                                    dragged_row = Some(n);
-                                }
-                                if resp.clicked() {
-                                    clicked = Some((n, ui.input(|i| i.modifiers)));
-                                }
-                                if resp.double_clicked() {
-                                    double_clicked = Some(n);
-                                }
-                                if !entry.is_parent && tab.archive_ctx.is_none() {
-                                    resp.context_menu(|ui| {
-                                        if ui.button(tr(self.lang, "Change Permissions...")).clicked() {
-                                            permissions_target = Some((n, entry.path.clone()));
-                                            ui.close_menu();
-                                        }
-                                    });
-                                }
-                                let painter = ui.painter_at(rect);
-                                painter.rect_filled(rect, 6.0, list_colors.alt_row_bg);
-                                painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, list_colors.border));
-                                let inner = rect.shrink(3.0);
-                                let texture = if !entry.is_dir && !entry.is_parent && supports_thumbnail(&entry.extension) {
-                                    self.thumbnails.texture(ctx, &entry.path)
-                                } else {
-                                    None
-                                };
-                                if let Some(tex) = texture {
-                                    let size = tex.size_vec2();
-                                    let scale = (inner.width() / size.x)
-                                        .min(inner.height() / size.y)
-                                        .min(1.0);
-                                    let draw = egui::Rect::from_center_size(
-                                        inner.center(),
-                                        size * scale.max(0.05),
-                                    );
-                                    painter.image(
-                                        tex.id(),
-                                        draw,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        Color32::WHITE,
-                                    );
-                                } else if self.config.show_file_icons {
-                                    let kind = file_icon_kind(
-                                        entry.is_parent,
-                                        entry.is_dir,
-                                        entry.is_symlink,
-                                        entry.is_archive,
-                                        &entry.extension,
-                                    );
-                                    let icon_rect = egui::Rect::from_center_size(
-                                        inner.center(),
-                                        egui::vec2(thumb * 0.55, thumb * 0.55),
-                                    );
-                                    paint_icon(&painter, icon_rect, kind, list_colors.file_fg, list_colors.accent);
-                                }
-                                if is_selected || cursor_vis == n {
-                                    painter.rect_stroke(
-                                        rect.expand(1.0),
-                                        6.0,
-                                        Stroke::new(
-                                            if is_selected { 2.0 } else { 1.2_f32 },
-                                            if is_selected || is_active {
-                                                list_colors.accent
-                                            } else {
-                                                list_colors.muted_fg
-                                            },
-                                        ),
-                                    );
-                                }
-                                let name = display_filename(&entry.name);
-                                let label = if name.chars().count() > 18 {
-                                    format!("{}…", name.chars().take(17).collect::<String>())
-                                } else {
-                                    name.to_string()
-                                };
-                                let color = if is_selected { list_colors.selected_fg } else { list_colors.file_fg };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(label)
-                                            .size((font_size - 1.5).max(9.0))
-                                            .color(color),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                )
-                                .on_hover_text(name.as_ref());
-                            },
+        let grid = scroll_to_visible_row(
+            ui,
+            scroll,
+            salt,
+            scroll_flag.then_some(cursor_vis / per_row),
+            cell_h,
+            height,
+        )
+        .show_rows(ui, cell_h, visible.len().div_ceil(per_row), |ui, rows| {
+            let grid_origin =
+                ui.next_widget_position() - egui::vec2(0.0, rows.start as f32 * stride.y);
+            for row in rows {
+                ui.horizontal(|ui| {
+                    let start = row * per_row;
+                    let end = (start + per_row).min(visible.len());
+                    for n in start..end {
+                        let entry = &tab.entries[visible[n]];
+                        let is_selected = tab.selected.contains(&entry.name);
+                        let (_, cell) = ui.allocate_space(cells);
+                        let mut ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(cell)
+                                .layout(egui::Layout::top_down(egui::Align::Center)),
                         );
+                        let can_drag_file = cfg!(target_os = "macos")
+                            && !entry.is_parent
+                            && tab.archive_ctx.is_none();
+                        let resp = ui.interact(
+                            cell,
+                            ui.id().with(("thumbnail_item", &entry.path)),
+                            Sense::click_and_drag(),
+                        );
+                        let (_, rect) = ui.allocate_space(egui::vec2(thumb, thumb));
+                        if resp.drag_started_by(primary) {
+                            if can_drag_file && !modifiers.shift {
+                                dragged_row = Some(n);
+                            } else {
+                                start_marquee = true;
+                            }
                         }
-                    });
-                }
+                        if resp.clicked() {
+                            clicked = Some((n, ui.input(|i| i.modifiers)));
+                        }
+                        if resp.double_clicked() {
+                            double_clicked = Some(n);
+                        }
+                        if !entry.is_parent && tab.archive_ctx.is_none() {
+                            resp.context_menu(|ui| {
+                                if ui.button(tr(self.lang, "Change Permissions...")).clicked() {
+                                    permissions_target = Some((n, entry.path.clone()));
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                        let is_cursor = cursor_vis == n;
+                        let is_hovered = resp.contains_pointer() && !held;
+                        let painter = ui.painter();
+                        let cell_bg = if is_cursor {
+                            if is_active {
+                                list_colors.cursor_active_bg
+                            } else {
+                                list_colors.cursor_inactive_bg
+                            }
+                        } else if is_selected {
+                            list_colors
+                                .cursor_active_bg
+                                .lerp_to_gamma(list_colors.panel_bg, 0.35)
+                        } else if is_hovered {
+                            list_colors.alt_row_bg
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        painter.rect_filled(cell, 6.0, cell_bg);
+                        if is_cursor {
+                            let border = if is_active {
+                                list_colors.accent
+                            } else {
+                                list_colors.muted_fg
+                            };
+                            painter.rect_stroke(
+                                cell.shrink(1.0),
+                                6.0,
+                                Stroke::new(2.0_f32, border),
+                            );
+                        } else if is_hovered {
+                            painter.rect_stroke(
+                                cell.shrink(1.0),
+                                6.0,
+                                Stroke::new(1.0_f32, list_colors.border),
+                            );
+                        }
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, 6.0, list_colors.alt_row_bg);
+                        painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, list_colors.border));
+                        let inner = rect.shrink(3.0);
+                        let texture = if !entry.is_dir
+                            && !entry.is_parent
+                            && supports_thumbnail(&entry.extension)
+                        {
+                            self.thumbnails.texture(ctx, &entry.path)
+                        } else {
+                            None
+                        };
+                        if let Some(tex) = texture {
+                            let size = tex.size_vec2();
+                            let scale = (inner.width() / size.x)
+                                .min(inner.height() / size.y)
+                                .min(1.0);
+                            let draw = egui::Rect::from_center_size(
+                                inner.center(),
+                                size * scale.max(0.05),
+                            );
+                            painter.image(
+                                tex.id(),
+                                draw,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        } else if self.config.show_file_icons {
+                            let kind = file_icon_kind(
+                                entry.is_parent,
+                                entry.is_dir,
+                                entry.is_symlink,
+                                entry.is_archive,
+                                &entry.extension,
+                            );
+                            let icon_rect = egui::Rect::from_center_size(
+                                inner.center(),
+                                egui::vec2(thumb * 0.55, thumb * 0.55),
+                            );
+                            paint_icon(
+                                &painter,
+                                icon_rect,
+                                kind,
+                                list_colors.file_fg,
+                                list_colors.accent,
+                            );
+                        }
+                        let name = display_filename(&entry.name);
+                        let label = if name.chars().count() > 18 {
+                            format!("{}…", name.chars().take(17).collect::<String>())
+                        } else {
+                            name.to_string()
+                        };
+                        let color = if is_selected {
+                            list_colors.selected_fg
+                        } else {
+                            list_colors.file_fg
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .size((font_size - 1.5).max(9.0))
+                                    .color(color),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        )
+                        .on_hover_text(name.as_ref());
+                    }
+                });
+            }
+            grid_origin
+        });
+
+        let mut marquee = self
+            .thumbnail_marquee
+            .take_if(|marquee| marquee.side == side)
+            .filter(|marquee| Rc::ptr_eq(&marquee.visible, &visible));
+        if let Some(origin) = press_origin.filter(|_| start_marquee) {
+            marquee = Some(ThumbnailMarquee {
+                side,
+                visible: Rc::clone(&visible),
+                // Keep the start anchored to the content if the user scrolls during the drag.
+                origin: grid.inner_rect.clamp(origin) - grid.inner,
+                initial_selection: if modifiers.command {
+                    tab.selected.clone()
+                } else {
+                    HashSet::new()
+                },
             });
+        }
+        if let Some(marquee) = marquee {
+            if let Some(pointer) = pointer {
+                let region = egui::Rect::from_two_pos(
+                    grid.inner + marquee.origin,
+                    grid.inner_rect.clamp(pointer),
+                );
+                let region_in_grid = region.translate(-grid.inner.to_vec2());
+                let mut selection = marquee.initial_selection.clone();
+                let first_row = (region_in_grid.top() / stride.y).floor().max(0.0) as usize;
+                let last_row = (region_in_grid.bottom() / stride.y).floor().max(0.0) as usize;
+                let mut first_hit = None;
+                for (n, &entry_idx) in visible
+                    .iter()
+                    .enumerate()
+                    .take(((last_row + 1) * per_row).min(visible.len()))
+                    .skip(first_row * per_row)
+                {
+                    let offset = egui::pos2(
+                        (n % per_row) as f32 * stride.x,
+                        (n / per_row) as f32 * stride.y,
+                    );
+                    let entry = &tab.entries[entry_idx];
+                    if !entry.is_parent
+                        && region_in_grid.intersects(egui::Rect::from_min_size(offset, cells))
+                    {
+                        selection.insert(entry.name.clone());
+                        first_hit.get_or_insert(n);
+                    }
+                }
+                if tab.selected != selection {
+                    tab.selected = selection;
+                    ctx.request_repaint();
+                }
+                if held {
+                    ui.painter().with_clip_rect(grid.inner_rect).rect(
+                        region,
+                        1.0,
+                        list_colors.accent.gamma_multiply(0.18),
+                        Stroke::new(1.0_f32, list_colors.accent),
+                    );
+                } else if let Some(first_hit) = first_hit {
+                    if !tab
+                        .current_entry()
+                        .is_some_and(|entry| tab.selected.contains(&entry.name))
+                    {
+                        tab.cursor = first_hit;
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if held {
+                self.thumbnail_marquee = Some(marquee);
+            }
+        }
+        if start_marquee {
+            self.focus_file_pane(ctx, side);
+            ctx.request_repaint();
+        }
 
         if let Some(pos) = dragged_row {
             self.queue_file_drag(ctx, side, pos);
@@ -5665,6 +5826,9 @@ impl eframe::App for VeloCommandApp {
         if let Some(paths) = self.file_drag.take() {
             macos_bridge::begin_file_drag(frame, &paths);
         }
+        if !ctx.input(|input| input.pointer.primary_down()) {
+            self.thumbnail_marquee = None;
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -5823,6 +5987,115 @@ mod tests {
                 "{mode:?} {name}"
             );
         }
+    }
+
+    #[test]
+    fn thumbnail_marquee_selects_tiles_and_keeps_the_cursor_visible() {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["first.txt", "second.txt", "third.txt"] {
+            fs::write(fixture.path().join(name), b"sample").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        let tab = app.left.tab_mut();
+        tab.navigate_to(fixture.path().to_path_buf(), false, true);
+        tab.set_view_mode(PaneViewMode::Thumbnails);
+        tab.focus_by_name("third.txt");
+        tab.select_names(&["third.txt".into()]);
+        let palette = file_list_palette(&app.config);
+
+        let render = |app: &mut VeloCommandApp, modifiers, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(390.0, 550.0),
+                    )),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.render_pane(ctx, ui, PaneSide::Left));
+                },
+            )
+        };
+        let neutral = egui::Modifiers::NONE;
+        render(&mut app, neutral, vec![]);
+        let output = render(&mut app, neutral, vec![]);
+        let label_center = |output: &egui::FullOutput, name: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == name => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let first = label_center(&output, "first.txt");
+        let second = label_center(&output, "second.txt");
+        let parent = label_center(&output, "..");
+        let start = egui::pos2((first.x + parent.x) * 0.5, first.y - 20.0);
+        let finish = second;
+        let button = |pos, pressed, modifiers| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        render(
+            &mut app,
+            neutral,
+            vec![
+                egui::Event::PointerMoved(start),
+                button(start, true, neutral),
+            ],
+        );
+        let dragging = render(&mut app, neutral, vec![egui::Event::PointerMoved(finish)]);
+        assert_eq!(
+            app.left.tab().selected,
+            HashSet::from(["first.txt".into(), "second.txt".into()])
+        );
+        assert!(dragging.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(rect) if rect.fill == palette.accent.gamma_multiply(0.18)
+        )));
+        assert!(app.file_drag.is_none());
+        render(&mut app, neutral, vec![button(finish, false, neutral)]);
+        assert_eq!(app.left.tab().current_entry().unwrap().name, "first.txt");
+        let current = render(&mut app, neutral, vec![]);
+        assert!(current.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(rect) if rect.stroke == Stroke::new(2.0_f32, palette.accent)
+                && rect.rect.contains(first) && !rect.rect.contains(second)
+        )));
+
+        let third = label_center(&current, "third.txt");
+        let additive = egui::Modifiers {
+            shift: true,
+            command: true,
+            ..neutral
+        };
+        let end = third + egui::vec2(24.0, -20.0);
+        render(
+            &mut app,
+            additive,
+            vec![
+                egui::Event::PointerMoved(third),
+                button(third, true, additive),
+            ],
+        );
+        render(&mut app, additive, vec![egui::Event::PointerMoved(end)]);
+        render(&mut app, additive, vec![button(end, false, additive)]);
+        assert_eq!(
+            app.left.tab().selected,
+            HashSet::from(["first.txt".into(), "second.txt".into(), "third.txt".into()])
+        );
+        assert!(app.file_drag.is_none());
     }
 
     #[test]
