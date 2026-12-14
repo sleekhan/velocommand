@@ -652,3 +652,7 @@ Toggle selection	선택 전환	選択の切り替え	切换选择	切換選取
 Select group	그룹 선택	グループを選択	选择组	選取群組
 Unselect group	그룹 선택 해제	グループの選択を解除	取消选择组	取消選取群組
 Remote connections	원격 연결	リモート接続	远程连接	遠端連線
+Extend selection up	위로 선택 범위 확장	選択範囲を上へ広げる	向上扩展选择	向上擴展選取
+Extend selection down	아래로 선택 범위 확장	選択範囲を下へ広げる	向下扩展选择	向下擴展選取
+Extend thumbnail selection left	왼쪽으로 썸네일 선택 범위 확장	サムネイルの選択範囲を左へ広げる	向左扩展缩略图选择	向左擴展縮圖選取
+Extend thumbnail selection right	오른쪽으로 썸네일 선택 범위 확장	サムネイルの選択範囲を右へ広げる	向右扩展缩略图选择	向右擴展縮圖選取

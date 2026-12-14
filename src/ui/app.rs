@@ -54,6 +54,15 @@ struct ThumbnailMarquee {
     initial_selection: HashSet<String>,
 }
 
+struct ArrowSelection {
+    visible: Rc<[usize]>,
+    anchor: usize,
+    end: usize,
+    initial: HashSet<String>,
+    select: bool,
+    shift: bool,
+}
+
 pub struct VeloCommandApp {
     config: AppConfig,
     lang: Lang,
@@ -89,6 +98,7 @@ pub struct VeloCommandApp {
     tree_expanded: HashSet<(PaneSide, PathBuf)>,
     file_drag: Option<Vec<PathBuf>>,
     thumbnail_marquee: Option<ThumbnailMarquee>,
+    arrow_selection: Option<ArrowSelection>,
 }
 
 impl VeloCommandApp {
@@ -158,6 +168,7 @@ impl VeloCommandApp {
             tree_expanded,
             file_drag: None,
             thumbnail_marquee: None,
+            arrow_selection: None,
         }
     }
 
@@ -1113,6 +1124,17 @@ impl VeloCommandApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use ShortcutAction::*;
+        if ctx.input(|input| {
+            input.pointer.any_pressed()
+                || !input.focused
+                || (!input.modifiers.shift
+                    && self
+                        .arrow_selection
+                        .as_ref()
+                        .is_some_and(|range| range.shift))
+        }) {
+            self.arrow_selection = None;
+        }
         if self.foreground_work.is_some() {
             return;
         }
@@ -1159,52 +1181,69 @@ impl VeloCommandApp {
         let thumbnails = tab.view_mode == PaneViewMode::Thumbnails;
         let mappings = &self.config.shortcuts;
         let action = ctx.input_mut(|input| {
-            let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
-                let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    repeat,
-                    modifiers,
-                    ..
-                } = *event
-                else {
-                    return None;
-                };
-                let mut action = ShortcutAction::matching(mappings, key, modifiers);
-                // macOS Backspace shares the default parent gesture with Delete.
-                if cfg!(target_os = "macos")
-                    && key == Key::Backspace
-                    && !modifiers.alt
-                    && !self.lister_open
-                    && !mappings.contains_key(&Parent)
-                    && (action.is_none() || action == Some(Parent))
-                    && (modifiers.command
-                        || !tab.selected.is_empty()
-                        || tab.current_entry().is_some_and(|entry| !entry.is_parent))
-                {
-                    let delete = if modifiers.shift {
-                        DeletePermanently
-                    } else {
-                        Delete
+            let (index, action, shift) =
+                input.events.iter().enumerate().find_map(|(index, event)| {
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                        ..
+                    } = *event
+                    else {
+                        return None;
                     };
-                    if !mappings.contains_key(&delete) {
-                        action = Some(delete);
+                    let mut action = ShortcutAction::matching(mappings, key, modifiers);
+                    // macOS Backspace shares the default parent gesture with Delete.
+                    if cfg!(target_os = "macos")
+                        && key == Key::Backspace
+                        && !modifiers.alt
+                        && !self.lister_open
+                        && !mappings.contains_key(&Parent)
+                        && (action.is_none() || action == Some(Parent))
+                        && (modifiers.command
+                            || !tab.selected.is_empty()
+                            || tab.current_entry().is_some_and(|entry| !entry.is_parent))
+                    {
+                        let delete = if modifiers.shift {
+                            DeletePermanently
+                        } else {
+                            Delete
+                        };
+                        if !mappings.contains_key(&delete) {
+                            action = Some(delete);
+                        }
                     }
-                }
-                let action = action?;
-                let enabled = match action {
-                    Preferences => true,
-                    SwitchPane => !self.lister_open && (pane_has_focus || filter_side.is_some()),
-                    Left | Right => pane_has_focus && thumbnails,
-                    Delete | DeletePermanently => pane_has_focus && !self.lister_open,
-                    _ => pane_has_focus,
-                };
-                (enabled && (!repeat || action.repeats())).then_some((index, action))
-            })?;
+                    let action = action?;
+                    let enabled = match action {
+                        Preferences => true,
+                        SwitchPane => {
+                            !self.lister_open && (pane_has_focus || filter_side.is_some())
+                        }
+                        Left | Right | SelectLeft | SelectRight => pane_has_focus && thumbnails,
+                        Delete | DeletePermanently => pane_has_focus && !self.lister_open,
+                        _ => pane_has_focus,
+                    };
+                    (enabled && (!repeat || action.repeats())).then_some((
+                        index,
+                        action,
+                        modifiers.shift,
+                    ))
+                })?;
             input.events.remove(index);
-            Some(action)
+            Some((action, shift))
         });
-        let Some(action) = action else { return };
+        let Some((action, shift)) = action else {
+            return;
+        };
+        let (action, extend) = match action {
+            SelectUp => (Up, true),
+            SelectDown => (Down, true),
+            SelectLeft => (Left, true),
+            SelectRight => (Right, true),
+            action => (action, false),
+        };
+        let selection = self.arrow_selection.take().filter(|_| extend);
         let sh = self.config.show_hidden;
         let df = self.config.dirs_first;
         match action {
@@ -1215,14 +1254,15 @@ impl VeloCommandApp {
             }
             Up | Down | Left | Right | PageUp | PageDown | FirstItem | LastItem => {
                 let tab = self.active_pane_mut().tab_mut();
-                let len = tab.visible_indices().len();
+                let visible = tab.visible_indices();
+                let len = visible.len();
                 if len == 0 {
                     return;
                 }
                 let last = len - 1;
                 let current = tab.cursor.min(last);
                 let columns = tab.thumbnail_columns;
-                tab.cursor = match action {
+                let next = match action {
                     Up if thumbnails => current.checked_sub(columns).unwrap_or(current),
                     Down if thumbnails && current / columns < last / columns => {
                         (current + columns).min(last)
@@ -1239,8 +1279,30 @@ impl VeloCommandApp {
                     LastItem => last,
                     _ => unreachable!(),
                 };
+                let mut selection = selection
+                    .filter(|range| Rc::ptr_eq(&visible, &range.visible) && range.end == current);
+                if extend && current != next {
+                    let range = selection.get_or_insert_with(|| ArrowSelection {
+                        visible,
+                        anchor: current,
+                        end: current,
+                        initial: tab.selected.clone(),
+                        select: !tab
+                            .current_entry()
+                            .is_some_and(|entry| tab.selected.contains(&entry.name)),
+                        shift,
+                    });
+                    tab.selected.clone_from(&range.initial);
+                    if range.anchor != next {
+                        tab.set_range_selection(range.anchor, next, range.select);
+                    }
+                    range.end = next;
+                }
+                tab.cursor = next;
                 tab.scroll_to_cursor = true;
+                self.arrow_selection = selection;
             }
+            SelectUp | SelectDown | SelectLeft | SelectRight => unreachable!(),
             Activate => {
                 if let Some(file_path) = self.active_pane_mut().tab_mut().activate_current(sh, df) {
                     macos_bridge::open_with_default_app(&file_path);
@@ -6054,6 +6116,56 @@ mod tests {
             HashSet::from(["first.txt".into(), "second.txt".into(), "third.txt".into()])
         );
         assert!(app.file_drag.is_none());
+    }
+
+    #[test]
+    fn shift_arrows_select_or_unselect_a_range_and_restore_it_on_reversal() {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(fixture.path().join(name), b"sample").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        let tab = app.left.tab_mut();
+        tab.navigate_to(fixture.path().to_path_buf(), false, true);
+        tab.focus_by_name("a");
+        tab.select_names(&["d".into()]);
+        let press = |app: &mut VeloCommandApp, key, modifiers, repeat| {
+            let events = vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            }];
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.handle_shortcuts(ctx),
+            );
+        };
+        let shift = egui::Modifiers::SHIFT;
+        press(&mut app, Key::ArrowDown, shift, false);
+        press(&mut app, Key::ArrowDown, shift, true);
+        assert_eq!(app.left.tab().current_entry().unwrap().name, "c");
+        assert_eq!(app.left.tab().selected.len(), 4);
+        press(&mut app, Key::ArrowUp, shift, false);
+        assert_eq!(
+            app.left.tab().selected,
+            HashSet::from(["a".into(), "b".into(), "d".into()])
+        );
+        press(&mut app, Key::ArrowUp, shift, true);
+        assert_eq!(app.left.tab().selected, HashSet::from(["d".into()]));
+        press(&mut app, Key::End, egui::Modifiers::NONE, false);
+        press(&mut app, Key::ArrowUp, shift, false);
+        assert!(app.left.tab().selected.is_empty());
+        press(&mut app, Key::ArrowDown, shift, false);
+        assert_eq!(app.left.tab().selected, HashSet::from(["d".into()]));
     }
 
     #[test]

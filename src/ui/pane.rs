@@ -437,6 +437,10 @@ impl TabState {
     }
 
     pub fn select_range(&mut self, from: usize, to: usize) {
+        self.set_range_selection(from, to, true);
+    }
+
+    pub(super) fn set_range_selection(&mut self, from: usize, to: usize, selected: bool) {
         let visible = self.visible_indices();
         for entry in visible
             .iter()
@@ -445,7 +449,11 @@ impl TabState {
         {
             let entry = &self.entries[*entry];
             if !entry.is_parent {
-                self.selected.insert(entry.name.clone());
+                if selected {
+                    self.selected.insert(entry.name.clone());
+                } else {
+                    self.selected.remove(&entry.name);
+                }
             }
         }
     }

@@ -86,6 +86,10 @@ actions! {
     Down: "Cursor down" => [ArrowDown];
     Left: "Thumbnail cursor left" => [ArrowLeft];
     Right: "Thumbnail cursor right" => [ArrowRight];
+    SelectUp: "Extend selection up" => [ArrowUp + SHIFT];
+    SelectDown: "Extend selection down" => [ArrowDown + SHIFT];
+    SelectLeft: "Extend thumbnail selection left" => [ArrowLeft + SHIFT];
+    SelectRight: "Extend thumbnail selection right" => [ArrowRight + SHIFT];
     PageUp: "Page up" => [PageUp];
     PageDown: "Page down" => [PageDown];
     FirstItem: "First item" => [Home];
@@ -136,12 +140,15 @@ actions! {
 impl ShortcutAction {
     pub(crate) fn primary_caption(self, ctx: &Context, mappings: &ShortcutMappings) -> String {
         self.shortcuts(mappings)
-            .next()
+            .find(|shortcut| custom_action(mappings, *shortcut).is_none_or(|action| action == self))
             .map_or_else(String::new, |shortcut| ctx.format_shortcut(&shortcut))
     }
 
     pub(crate) fn caption(self, ctx: &Context, mappings: &ShortcutMappings) -> String {
         self.shortcuts(mappings)
+            .filter(|shortcut| {
+                custom_action(mappings, *shortcut).is_none_or(|action| action == self)
+            })
             .map(|shortcut| ctx.format_shortcut(&shortcut))
             .collect::<Vec<_>>()
             .join(" / ")
@@ -167,10 +174,12 @@ impl ShortcutAction {
         modifiers: Modifiers,
     ) -> Option<Self> {
         let input = KeyboardShortcut::new(normalized(modifiers), key);
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|action| action.shortcuts(mappings).any(|shortcut| shortcut == input))
+        custom_action(mappings, input).or_else(|| {
+            Self::ALL
+                .iter()
+                .copied()
+                .find(|action| !mappings.contains_key(action) && action.defaults().contains(&input))
+        })
     }
 
     pub(crate) fn conflict(self, mappings: &ShortcutMappings) -> Option<Self> {
@@ -191,6 +200,10 @@ impl ShortcutAction {
                 | Self::Down
                 | Self::Left
                 | Self::Right
+                | Self::SelectUp
+                | Self::SelectDown
+                | Self::SelectLeft
+                | Self::SelectRight
                 | Self::PageUp
                 | Self::PageDown
                 | Self::FirstItem
@@ -198,4 +211,10 @@ impl ShortcutAction {
                 | Self::ToggleSelection
         )
     }
+}
+
+fn custom_action(mappings: &ShortcutMappings, input: KeyboardShortcut) -> Option<ShortcutAction> {
+    mappings.iter().find_map(|(&action, binding)| {
+        (binding.as_ref().and_then(ShortcutBinding::shortcut) == Some(input)).then_some(action)
+    })
 }
