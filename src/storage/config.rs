@@ -1,6 +1,7 @@
 use crate::core::fs_entry::{PaneViewMode, SortField, SortOrder};
 use crate::core::multi_rename::MultiRenameConfig;
 use crate::core::operations::OverwritePolicy;
+use crate::storage::shortcuts::ShortcutMappings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -97,6 +98,8 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) theme_colors: BTreeMap<String, ThemeCustomization>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) shortcuts: ShortcutMappings,
     pub show_hidden: bool,
     pub dirs_first: bool,
     pub font_family: String,
@@ -204,6 +207,7 @@ impl Default for AppConfig {
             language: "auto".to_string(),
             theme: DEFAULT_THEME.to_string(),
             theme_colors: BTreeMap::new(),
+            shortcuts: ShortcutMappings::new(),
             show_hidden: false,
             dirs_first: true,
             font_family: "System Monospace".to_string(),

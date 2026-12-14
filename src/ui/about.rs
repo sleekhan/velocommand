@@ -1,4 +1,5 @@
 use crate::i18n::{tr, Lang};
+use crate::storage::shortcuts::{ShortcutAction, ShortcutMappings};
 use crate::ui::dialogs::dialog_window;
 use crate::ui::theme::ThemePalette;
 use egui::{Context, RichText, TextureHandle};
@@ -9,7 +10,12 @@ pub enum Action {
     CheckForUpdates,
 }
 
-pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> Action {
+pub(super) fn show(
+    ctx: &Context,
+    lang: Lang,
+    palette: &ThemePalette,
+    shortcuts: &ShortcutMappings,
+) -> Action {
     let t = |key| tr(lang, key);
     let mut open = true;
     let mut close = false;
@@ -57,15 +63,19 @@ pub fn show(ctx: &Context, lang: Lang, palette: &ThemePalette) -> Action {
                 .num_columns(2)
                 .spacing(egui::vec2(18.0, 4.0))
                 .show(ui, |ui| {
-                    for (key, label) in [
-                        ("Tab", "Switch active panel"),
-                        ("F3", "View (Lister)"),
-                        ("F5 / F6", "Copy / Move"),
-                        ("⌥ F7", "Find Files"),
-                        ("⌘ ,", "Preferences"),
+                    for action in [
+                        ShortcutAction::SwitchPane,
+                        ShortcutAction::View,
+                        ShortcutAction::Copy,
+                        ShortcutAction::Find,
+                        ShortcutAction::Preferences,
                     ] {
+                        let key = action.primary_caption(ctx, shortcuts);
+                        if key.is_empty() {
+                            continue;
+                        }
                         ui.label(RichText::new(key).monospace().color(palette.accent));
-                        ui.label(t(label));
+                        ui.label(t(action.label()));
                         ui.end_row();
                     }
                 });

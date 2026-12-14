@@ -623,7 +623,7 @@ mod tests {
         });
         let palette = super::super::theme::palette_by_name("Commander Dark");
         let about = height(&ctx, "about_velocommand", |ctx| {
-            super::super::about::show(ctx, Lang::En, &palette);
+            super::super::about::show(ctx, Lang::En, &palette, &Default::default());
         });
 
         assert!(

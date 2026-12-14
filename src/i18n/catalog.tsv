@@ -633,3 +633,22 @@ Folder name color	폴더명 색	フォルダー名の色	文件夹名称颜色	�
 Archive name color	압축 파일명 색	アーカイブ名の色	压缩文件名颜色	壓縮檔名稱色彩
 Symbolic link name color	심볼릭 링크 이름 색	シンボリックリンク名の色	符号链接名称颜色	符號鏈接名稱色彩
 Hidden file name color	숨김 파일명 색	隠しファイル名の色	隐藏文件名颜色	隱藏檔案名稱色彩
+Keyboard shortcuts	키보드 단축키	キーボードショートカット	键盘快捷键	鍵盤快速鍵
+Click a shortcut to change it.	변경할 단축키를 클릭하세요.	変更するショートカットをクリックしてください。	点击要更改的快捷键。	點選要更改的快速鍵。
+Press a shortcut for {0}. Esc cancels.	{0}에 지정할 키를 누르세요. Esc로 취소합니다.	{0} に割り当てるキーを押してください。Esc で取り消せます。	按下要分配给 {0} 的快捷键。按 Esc 取消。	按下要指派給 {0} 的快速鍵。按 Esc 取消。
+This shortcut is already assigned to {0}.	이 단축키는 이미 {0}에 할당되어 있습니다.	このショートカットはすでに {0} に割り当てられています。	此快捷键已分配给 {0}。	此快速鍵已指派給 {0}。
+Press keys…	키를 누르세요…	キーを押してください…	按下按键…	按下按鍵…
+Unassigned	할당되지 않음	未割り当て	未分配	未指派
+Cursor up	커서를 위로 이동	カーソルを上へ移動	光标上移	游標上移
+Cursor down	커서를 아래로 이동	カーソルを下へ移動	光标下移	游標下移
+Thumbnail cursor left	썸네일 커서를 왼쪽으로 이동	サムネイルのカーソルを左へ移動	缩略图光标左移	縮圖游標左移
+Thumbnail cursor right	썸네일 커서를 오른쪽으로 이동	サムネイルのカーソルを右へ移動	缩略图光标右移	縮圖游標右移
+Page up	이전 페이지	前のページ	上一页	上一頁
+Page down	다음 페이지	次のページ	下一页	下一頁
+First item	첫 항목	最初の項目	第一项	第一項
+Last item	마지막 항목	最後の項目	最后一项	最後一項
+Open selected item	현재 항목 열기	現在の項目を開く	打开当前项目	開啟目前項目
+Toggle selection	선택 전환	選択の切り替え	切换选择	切換選取
+Select group	그룹 선택	グループを選択	选择组	選取群組
+Unselect group	그룹 선택 해제	グループの選択を解除	取消选择组	取消選取群組
+Remote connections	원격 연결	リモート接続	远程连接	遠端連線

@@ -19,6 +19,7 @@ use crate::platform::macos_bridge;
 use crate::storage::config::{
     load_config, save_config, AppConfig, BookmarkEntry, RenamePreset, UserCommand,
 };
+use crate::storage::shortcuts::ShortcutAction;
 use crate::ui::dialogs::{confirm_button, dialog_window, target_list, ActiveDialog, FileTarget};
 use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
@@ -1111,11 +1112,16 @@ impl VeloCommandApp {
     // ---- Keyboard Shortcuts ----
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.foreground_work.is_some() { return; }
-        if self.dialog.is_none() && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
-            self.open_preferences();
+        use ShortcutAction::*;
+        if self.foreground_work.is_some() {
             return;
         }
+        if let Some(ActiveDialog::Preferences(window)) = &mut self.dialog {
+            if window.capture_shortcut(ctx) {
+                return;
+            }
+        }
+
         let focused = ctx.memory(|memory| memory.focused());
         let pane_has_focus = focused.is_none_or(|id| {
             id == pane_focus_id(PaneSide::Left) || id == pane_focus_id(PaneSide::Right)
@@ -1123,274 +1129,215 @@ impl VeloCommandApp {
         let filter_side = [PaneSide::Left, PaneSide::Right]
             .into_iter()
             .find(|side| focused == Some(pane_filter_id(*side)));
-        if self.dialog.is_none()
-            && !self.lister_open
-            && (pane_has_focus || filter_side.is_some())
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab))
+        if (self.dialog.is_some() || self.lister_open)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
-            self.focus_file_pane(ctx, filter_side.unwrap_or(self.active_side).opposite());
-            self.active_pane_mut().tab_mut().scroll_to_cursor = true;
-            return;
-        }
-        if self.dialog.is_some() || !pane_has_focus {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if matches!(self.dialog, Some(ActiveDialog::Updates)) && self.updates.is_installing()
-                {
+            if matches!(self.dialog, Some(ActiveDialog::Updates)) && self.updates.is_installing() {
+                return;
+            }
+            if let Some(ActiveDialog::CompareFiles {
+                editor: Some(editor),
+                ..
+            }) = &self.dialog
+            {
+                if editor.changed() {
                     return;
                 }
-                if let Some(ActiveDialog::CompareFiles { editor: Some(editor), .. }) = &self.dialog {
-                    if editor.changed() {
-                        return;
-                    }
-                    self.dialog = None;
-                } else if self.dialog.is_some() {
-                    self.dialog = None;
-                } else if self.lister_open {
-                    self.lister_open = false;
-                }
+            }
+            if self.dialog.is_some() {
+                self.dialog = None;
+            } else if self.lister_open {
+                self.lister_open = false;
             }
             return;
         }
+        if self.dialog.is_some() {
+            return;
+        }
 
+        let tab = self.active_pane().tab();
+        let thumbnails = tab.view_mode == PaneViewMode::Thumbnails;
+        let mappings = &self.config.shortcuts;
+        let action = ctx.input_mut(|input| {
+            let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = *event
+                else {
+                    return None;
+                };
+                let mut action = ShortcutAction::matching(mappings, key, modifiers);
+                // macOS Backspace shares the default parent gesture with Delete.
+                if cfg!(target_os = "macos")
+                    && key == Key::Backspace
+                    && !modifiers.alt
+                    && !self.lister_open
+                    && !mappings.contains_key(&Parent)
+                    && (action.is_none() || action == Some(Parent))
+                    && (modifiers.command
+                        || !tab.selected.is_empty()
+                        || tab.current_entry().is_some_and(|entry| !entry.is_parent))
+                {
+                    let delete = if modifiers.shift {
+                        DeletePermanently
+                    } else {
+                        Delete
+                    };
+                    if !mappings.contains_key(&delete) {
+                        action = Some(delete);
+                    }
+                }
+                let action = action?;
+                let enabled = match action {
+                    Preferences => true,
+                    SwitchPane => !self.lister_open && (pane_has_focus || filter_side.is_some()),
+                    Left | Right => pane_has_focus && thumbnails,
+                    Delete | DeletePermanently => pane_has_focus && !self.lister_open,
+                    _ => pane_has_focus,
+                };
+                (enabled && (!repeat || action.repeats())).then_some((index, action))
+            })?;
+            input.events.remove(index);
+            Some(action)
+        });
+        let Some(action) = action else { return };
         let sh = self.config.show_hidden;
         let df = self.config.dirs_first;
-
-        let mut move_delta: isize = 0;
-        let mut jump_home = false;
-        let mut jump_end = false;
-        let mut activate = false;
-        let mut go_parent = false;
-        let mut toggle_space = false;
-        let mut action_key: Option<&'static str> = None;
-
-        ctx.input(|i| {
-            let cmd = i.modifiers.command;
-            let shift = i.modifiers.shift;
-            let alt = i.modifiers.alt;
-            let pressed_once = |key| {
-                i.events.iter().any(|event| matches!(event, egui::Event::Key {
-                    key: pressed, pressed: true, repeat: false, ..
-                } if *pressed == key))
-            };
-            let mac_delete = cfg!(target_os = "macos") && !alt && pressed_once(Key::Backspace) && {
-                let tab = self.active_pane().tab();
-                cmd || !tab.selected.is_empty() || tab.current_entry().is_some_and(|entry| !entry.is_parent)
-            };
-
-            if alt && i.key_pressed(Key::ArrowDown) {
-                action_key = Some("HISTORY");
-            } else if i.key_pressed(Key::ArrowUp) {
-                move_delta = -1;
-            } else if i.key_pressed(Key::ArrowDown) {
-                move_delta = 1;
-            } else if i.key_pressed(Key::PageUp) {
-                move_delta = -15;
-            } else if i.key_pressed(Key::PageDown) {
-                move_delta = 15;
-            } else if i.key_pressed(Key::Home) {
-                jump_home = true;
-            } else if i.key_pressed(Key::End) {
-                jump_end = true;
-            } else if alt && i.key_pressed(Key::Enter) {
-                action_key = Some("PROPERTIES");
-            } else if i.key_pressed(Key::Enter) {
-                activate = true;
-            } else if !self.lister_open && (pressed_once(Key::Delete) || mac_delete) {
-                let shift_delete = i.events.iter().any(|event| matches!(
-                    event,
-                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                        if (*key == Key::Delete || (*key == Key::Backspace && mac_delete))
-                            && *modifiers == egui::Modifiers::SHIFT
-                ));
-                action_key = Some(if shift_delete { "SF8" } else { "F8" });
-            } else if pressed_once(Key::Backspace) {
-                go_parent = true;
-            } else if i.key_pressed(Key::Space) {
-                toggle_space = true;
-            } else if alt && i.key_pressed(Key::F2) {
-                action_key = Some("FTP");
-            } else if cmd && shift && i.key_pressed(Key::F3) {
-                action_key = Some("BRIEF");
-            } else if i.key_pressed(Key::F3) {
-                action_key = Some("F3");
-            } else if i.key_pressed(Key::F4) {
-                action_key = Some(if shift { "SF4" } else { "F4" });
-            } else if i.key_pressed(Key::F5) {
-                action_key = Some(if alt { "AF5" } else { "F5" });
-            } else if i.key_pressed(Key::F6) {
-                action_key = Some(if shift { "SF6" } else { "F6" });
-            } else if i.key_pressed(Key::F7) {
-                action_key = Some(if alt { "AF7" } else { "F7" });
-            } else if i.key_pressed(Key::F8) {
-                action_key = Some(if shift { "SF8" } else { "F8" });
-            } else if i.key_pressed(Key::F9) && alt {
-                action_key = Some("AF9");
-            } else if cmd && shift && i.key_pressed(Key::F1) {
-                action_key = Some("THUMBS");
-            } else if cmd && shift && i.key_pressed(Key::F2) {
-                action_key = Some("LISTVIEW");
-            } else if cmd && shift && i.key_pressed(Key::D) {
-                action_key = Some("DUPLICATES");
-            } else if cmd && shift && i.key_pressed(Key::B) {
-                action_key = Some("BRANCH");
-            } else if cmd && shift && i.key_pressed(Key::E) {
-                action_key = Some("ENCODE");
-            } else if cmd && shift && i.key_pressed(Key::T) {
-                action_key = Some("TREE");
-            } else if cmd && shift && i.key_pressed(Key::J) {
-                action_key = Some("TRANSFERS");
-            } else if cmd && i.key_pressed(Key::R) {
-                action_key = Some("REFRESH");
-            } else if cmd && i.key_pressed(Key::T) {
-                action_key = Some("NEWTAB");
-            } else if cmd && i.key_pressed(Key::W) {
-                action_key = Some("CLOSETAB");
-            } else if cmd && i.key_pressed(Key::U) {
-                action_key = Some("SWAP");
-            } else if cmd && i.key_pressed(Key::D) {
-                action_key = Some("HOTLIST");
-            } else if cmd && i.key_pressed(Key::M) {
-                action_key = Some("MULTIRENAME");
-            } else if cmd && shift && i.key_pressed(Key::F) {
-                action_key = Some("FIND");
-            } else if cmd && i.key_pressed(Key::Q) {
-                action_key = Some("QUICKVIEW");
-            } else if cmd && i.key_pressed(Key::A) {
-                action_key = Some("SELECTALL");
-            } else if cmd && i.key_pressed(Key::S) {
-                action_key = Some("QUICKFILTER");
-            } else if cmd && i.key_pressed(Key::Period) {
-                action_key = Some("HIDDEN");
-            } else if cmd && i.key_pressed(Key::OpenBracket) {
-                action_key = Some("BACK");
-            } else if cmd && i.key_pressed(Key::CloseBracket) {
-                action_key = Some("FORWARD");
-            } else if i.key_pressed(Key::Slash) {
-                action_key = Some("RESTORESELECTION");
-            } else if i.key_pressed(Key::Plus) || (shift && i.key_pressed(Key::Equals)) {
-                action_key = Some("SELPLUS");
-            } else if i.key_pressed(Key::Minus) {
-                action_key = Some("SELMINUS");
-            } else if i.key_pressed(Key::Escape) && self.lister_open {
-                action_key = Some("CLOSE_LISTER");
+        match action {
+            Preferences => self.open_preferences(),
+            SwitchPane => {
+                self.focus_file_pane(ctx, filter_side.unwrap_or(self.active_side).opposite());
+                self.active_pane_mut().tab_mut().scroll_to_cursor = true;
             }
-        });
-
-        if move_delta != 0 {
-            let tab = self.active_pane_mut().tab_mut();
-            let len = tab.visible_indices().len();
-            if len > 0 {
-                let next = (tab.cursor as isize + move_delta).clamp(0, (len - 1) as isize) as usize;
-                tab.cursor = next;
+            Up | Down | Left | Right | PageUp | PageDown | FirstItem | LastItem => {
+                let tab = self.active_pane_mut().tab_mut();
+                let len = tab.visible_indices().len();
+                if len == 0 {
+                    return;
+                }
+                let last = len - 1;
+                let current = tab.cursor.min(last);
+                let columns = tab.thumbnail_columns;
+                tab.cursor = match action {
+                    Up if thumbnails => current.checked_sub(columns).unwrap_or(current),
+                    Down if thumbnails && current / columns < last / columns => {
+                        (current + columns).min(last)
+                    }
+                    Down if thumbnails => current,
+                    Left if current % columns != 0 => current - 1,
+                    Right if current % columns != columns - 1 => (current + 1).min(last),
+                    Left | Right => current,
+                    Up => current.saturating_sub(1),
+                    Down => (current + 1).min(last),
+                    PageUp => current.saturating_sub(15),
+                    PageDown => (current + 15).min(last),
+                    FirstItem => 0,
+                    LastItem => last,
+                    _ => unreachable!(),
+                };
                 tab.scroll_to_cursor = true;
             }
-        }
-        if jump_home {
-            let tab = self.active_pane_mut().tab_mut();
-            tab.cursor = 0;
-            tab.scroll_to_cursor = true;
-        }
-        if jump_end {
-            let tab = self.active_pane_mut().tab_mut();
-            let len = tab.visible_indices().len();
-            if len > 0 {
-                tab.cursor = len - 1;
-                tab.scroll_to_cursor = true;
+            Activate => {
+                if let Some(file_path) = self.active_pane_mut().tab_mut().activate_current(sh, df) {
+                    macos_bridge::open_with_default_app(&file_path);
+                }
+                self.config_dirty = true;
+            }
+            Parent => {
+                self.active_pane_mut().tab_mut().go_parent(sh, df);
+                self.config_dirty = true;
+            }
+            ToggleSelection => self
+                .active_pane_mut()
+                .tab_mut()
+                .toggle_select_current(ctx, true),
+            View => self.action_view_lister(ctx),
+            Edit => self.action_edit_external(),
+            NewFile => self.action_open_new_file(),
+            Copy => self.action_open_copy_move(false),
+            Pack => self.action_open_pack(),
+            Move => self.action_open_copy_move(true),
+            Rename => self.action_open_rename(),
+            NewFolder => self.action_open_mkdir(),
+            Find => self.action_open_find_files(),
+            Delete => self.action_open_delete(ctx, false),
+            DeletePermanently => self.action_open_delete(ctx, true),
+            Unpack => self.action_open_unpack(),
+            Refresh => self.refresh_both(),
+            NewTab => {
+                let dir = self.active_pane().tab().current_dir.clone();
+                self.active_pane_mut().new_tab(&dir, sh, df);
+                self.config_dirty = true;
+            }
+            CloseTab => {
+                self.active_pane_mut().close_active_tab();
+                self.config_dirty = true;
+            }
+            Swap => self.action_swap_panes(),
+            Hotlist => {
+                let dir = self.active_pane().tab().current_dir.clone();
+                let title = dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "/".to_string());
+                self.dialog = Some(ActiveDialog::Hotlist {
+                    new_title: title,
+                    new_path: dir.to_string_lossy().into_owned(),
+                });
+            }
+            MultiRename => self.action_open_multi_rename(ctx),
+            QuickView => self.quick_view = !self.quick_view,
+            SelectAll => self.active_pane_mut().tab_mut().select_all(),
+            Hidden => {
+                self.config.show_hidden = !self.config.show_hidden;
+                self.refresh_both();
+                self.config_dirty = true;
+            }
+            Back => self.active_pane_mut().tab_mut().go_back(sh, df),
+            Forward => self.active_pane_mut().tab_mut().go_forward(sh, df),
+            SelectGroup => {
+                self.dialog = Some(ActiveDialog::SelectPattern {
+                    select: true,
+                    pattern: "*.*".to_string(),
+                });
+            }
+            UnselectGroup => {
+                self.dialog = Some(ActiveDialog::SelectPattern {
+                    select: false,
+                    pattern: "*.*".to_string(),
+                });
+            }
+            Thumbnails => self.action_set_view_mode(PaneViewMode::Thumbnails),
+            DetailedList => self.action_set_view_mode(PaneViewMode::List),
+            BriefList => self.action_set_view_mode(PaneViewMode::Brief),
+            Branch => self.action_toggle_branch(),
+            Duplicates => self.action_open_duplicates(),
+            Encode => self.action_open_encode(),
+            Properties => self.action_show_properties(ctx),
+            History => self.action_open_history(),
+            RestoreSelection => self.action_restore_selection(),
+            Tree => {
+                self.config.show_tree = !self.config.show_tree;
+                self.config_dirty = true;
+            }
+            Transfers => self.show_transfers = !self.show_transfers,
+            Ftp => self.action_open_ftp(),
+            QuickFilter => {
+                self.focus_filter = Some(self.active_side);
             }
         }
-        if activate {
-            if let Some(file_path) = self.active_pane_mut().tab_mut().activate_current(sh, df) {
-                macos_bridge::open_with_default_app(&file_path);
-            }
-            self.config_dirty = true;
-        }
-        if go_parent {
-            self.active_pane_mut().tab_mut().go_parent(sh, df);
-            self.config_dirty = true;
-        }
-        if toggle_space {
-            self.active_pane_mut().tab_mut().toggle_select_current(ctx, true);
-        }
+    }
 
-        if let Some(k) = action_key {
-            match k {
-                "F3" => self.action_view_lister(ctx),
-                "F4" => self.action_edit_external(),
-                "SF4" => self.action_open_new_file(),
-                "F5" => self.action_open_copy_move(false),
-                "AF5" => self.action_open_pack(),
-                "F6" => self.action_open_copy_move(true),
-                "SF6" => self.action_open_rename(),
-                "F7" => self.action_open_mkdir(),
-                "AF7" | "FIND" => self.action_open_find_files(),
-                "F8" => self.action_open_delete(ctx, false),
-                "SF8" => self.action_open_delete(ctx, true),
-                "AF9" => self.action_open_unpack(),
-                "REFRESH" => self.refresh_both(),
-                "NEWTAB" => {
-                    let dir = self.active_pane().tab().current_dir.clone();
-                    self.active_pane_mut().new_tab(&dir, sh, df);
-                    self.config_dirty = true;
-                }
-                "CLOSETAB" => {
-                    self.active_pane_mut().close_active_tab();
-                    self.config_dirty = true;
-                }
-                "SWAP" => self.action_swap_panes(),
-                "HOTLIST" => {
-                    let dir = self.active_pane().tab().current_dir.clone();
-                    let title = dir
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "/".to_string());
-                    self.dialog = Some(ActiveDialog::Hotlist {
-                        new_title: title,
-                        new_path: dir.to_string_lossy().into_owned(),
-                    });
-                }
-                "MULTIRENAME" => self.action_open_multi_rename(ctx),
-                "QUICKVIEW" => self.quick_view = !self.quick_view,
-                "SELECTALL" => self.active_pane_mut().tab_mut().select_all(),
-                "HIDDEN" => {
-                    self.config.show_hidden = !self.config.show_hidden;
-                    self.refresh_both();
-                    self.config_dirty = true;
-                }
-                "BACK" => self.active_pane_mut().tab_mut().go_back(sh, df),
-                "FORWARD" => self.active_pane_mut().tab_mut().go_forward(sh, df),
-                "SELPLUS" => {
-                    self.dialog = Some(ActiveDialog::SelectPattern {
-                        select: true,
-                        pattern: "*.*".to_string(),
-                    });
-                }
-                "SELMINUS" => {
-                    self.dialog = Some(ActiveDialog::SelectPattern {
-                        select: false,
-                        pattern: "*.*".to_string(),
-                    });
-                }
-                "THUMBS" => self.action_set_view_mode(PaneViewMode::Thumbnails),
-                "LISTVIEW" => self.action_set_view_mode(PaneViewMode::List),
-                "BRIEF" => self.action_set_view_mode(PaneViewMode::Brief),
-                "BRANCH" => self.action_toggle_branch(),
-                "DUPLICATES" => self.action_open_duplicates(),
-                "ENCODE" => self.action_open_encode(),
-                "PROPERTIES" => self.action_show_properties(ctx),
-                "HISTORY" => self.action_open_history(),
-                "RESTORESELECTION" => self.action_restore_selection(),
-                "TREE" => {
-                    self.config.show_tree = !self.config.show_tree;
-                    self.config_dirty = true;
-                }
-                "TRANSFERS" => self.show_transfers = !self.show_transfers,
-                "FTP" => self.action_open_ftp(),
-                "QUICKFILTER" => {
-                    self.focus_filter = Some(self.active_side);
-                }
-                "CLOSE_LISTER" => self.lister_open = false,
-                _ => {}
-            }
+    fn shortcut_label(&self, ctx: &egui::Context, label: &str, action: ShortcutAction) -> String {
+        let shortcut = action.caption(ctx, &self.config.shortcuts);
+        if shortcut.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{label} ({shortcut})")
         }
     }
 
@@ -1403,54 +1350,54 @@ impl VeloCommandApp {
         let df = self.config.dirs_first;
         egui::menu::bar(ui, |ui| {
             ui.menu_button(self.t("Files"), |ui| {
-                if ui.button(format!("{} (F3)", self.t("View (Lister)"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("View (Lister)"), ShortcutAction::View)).clicked() {
                     self.action_view_lister(ctx);
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (F4)", self.t("Edit"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Edit"), ShortcutAction::Edit)).clicked() {
                     self.action_edit_external();
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⇧ F4)", self.t("New File..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("New File..."), ShortcutAction::NewFile)).clicked() {
                     self.action_open_new_file();
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (F5)", self.t("Copy..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Copy..."), ShortcutAction::Copy)).clicked() {
                     self.action_open_copy_move(false);
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (F6)", self.t("Move / Rename..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Move / Rename..."), ShortcutAction::Move)).clicked() {
                     self.action_open_copy_move(true);
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⇧ F6)", self.t("Rename In-Place..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Rename In-Place..."), ShortcutAction::Rename)).clicked() {
                     self.action_open_rename();
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (F7)", self.t("New Folder..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("New Folder..."), ShortcutAction::NewFolder)).clicked() {
                     self.action_open_mkdir();
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (Delete / F8)", self.t("Delete (Trash)"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Delete (Trash)"), ShortcutAction::Delete)).clicked() {
                     self.action_open_delete(ctx, false);
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⇧ Delete / ⇧ F8)", self.t("Delete Permanently"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Delete Permanently"), ShortcutAction::DeletePermanently)).clicked() {
                     self.action_open_delete(ctx, true);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (⌥ F5)", self.t("Pack Archive..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Pack Archive..."), ShortcutAction::Pack)).clicked() {
                     self.action_open_pack();
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⌥ F9)", self.t("Unpack Archive..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Unpack Archive..."), ShortcutAction::Unpack)).clicked() {
                     self.action_open_unpack();
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (⌘ M)", self.t("Multi-Rename Tool..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Multi-Rename Tool..."), ShortcutAction::MultiRename)).clicked() {
                     self.action_open_multi_rename(ctx);
                     ui.close_menu();
                 }
@@ -1475,7 +1422,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (⌥ Enter)", self.t("Properties..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Properties..."), ShortcutAction::Properties)).clicked() {
                     self.action_show_properties(ctx);
                     ui.close_menu();
                 }
@@ -1483,7 +1430,7 @@ impl VeloCommandApp {
                     self.action_open_attributes(ctx);
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⇧ ⌘ E)", self.t("Encode / Decode (UUE, Base64)..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Encode / Decode (UUE, Base64)..."), ShortcutAction::Encode)).clicked() {
                     self.action_open_encode();
                     ui.close_menu();
                 }
@@ -1519,21 +1466,21 @@ impl VeloCommandApp {
             });
 
             ui.menu_button(self.t("Mark"), |ui| {
-                if ui.button(self.t("Select Group (+)...")).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Select group"), ShortcutAction::SelectGroup)).clicked() {
                     self.dialog = Some(ActiveDialog::SelectPattern {
                         select: true,
                         pattern: "*.*".to_string(),
                     });
                     ui.close_menu();
                 }
-                if ui.button(self.t("Unselect Group (-)...")).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Unselect group"), ShortcutAction::UnselectGroup)).clicked() {
                     self.dialog = Some(ActiveDialog::SelectPattern {
                         select: false,
                         pattern: "*.*".to_string(),
                     });
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⌘ A)", self.t("Select All"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Select All"), ShortcutAction::SelectAll)).clicked() {
                     self.active_pane_mut().tab_mut().select_all();
                     ui.close_menu();
                 }
@@ -1568,7 +1515,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (/)", self.t("Restore Selection"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Restore Selection"), ShortcutAction::RestoreSelection)).clicked() {
                     self.action_restore_selection();
                     ui.close_menu();
                 }
@@ -1583,15 +1530,15 @@ impl VeloCommandApp {
             });
 
             ui.menu_button(self.t("Commands"), |ui| {
-                if ui.button(format!("{} (⌥ F7)", self.t("Find Files..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Find Files..."), ShortcutAction::Find)).clicked() {
                     self.action_open_find_files();
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⇧ ⌘ D)", self.t("Find Duplicate Files..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Find Duplicate Files..."), ShortcutAction::Duplicates)).clicked() {
                     self.action_open_duplicates();
                     ui.close_menu();
                 }
-                if ui.button(self.t("FTP / FTPS / SFTP Connection (⌥ F2)").to_string()).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("FTP / FTPS / SFTP Connection..."), ShortcutAction::Ftp)).clicked() {
                     self.action_open_ftp();
                     ui.close_menu();
                 }
@@ -1604,7 +1551,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (⌘ D)", self.t("Directory Hotlist (Bookmarks)...")))
+                if ui.button(self.shortcut_label(ctx, t("Directory Hotlist (Bookmarks)..."), ShortcutAction::Hotlist))
                     .clicked()
                 {
                     let dir = self.active_pane().tab().current_dir.clone();
@@ -1629,7 +1576,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (⌘ U)", self.t("Swap Panels (Left <-> Right)")))
+                if ui.button(self.shortcut_label(ctx, t("Swap Panels (Left <-> Right)"), ShortcutAction::Swap))
                     .clicked()
                 {
                     self.action_swap_panes();
@@ -1653,7 +1600,7 @@ impl VeloCommandApp {
                     self.action_open_user_commands();
                     ui.close_menu();
                 }
-                if ui.button(self.t("History...")).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("History..."), ShortcutAction::History)).clicked() {
                     self.action_open_history();
                     ui.close_menu();
                 }
@@ -1662,15 +1609,15 @@ impl VeloCommandApp {
             ui.menu_button(self.t("Show"), |ui| {
                 let is_thumbs = self.active_pane().tab().view_mode == PaneViewMode::Thumbnails;
                 let is_branch = self.active_pane().tab().branch_view;
-                let lbl_thumbs = format!("{} (⇧ ⌘ F1)", self.t("Thumbnails View"));
-                let lbl_list = format!("{} (⇧ ⌘ F2)", self.t("Detailed List View"));
-                let lbl_branch = format!("{} (⇧ ⌘ B)", self.t("Branch View (All Files)"));
+                let lbl_thumbs = self.shortcut_label(ctx, t("Thumbnails View"), ShortcutAction::Thumbnails);
+                let lbl_list = self.shortcut_label(ctx, t("Detailed List View"), ShortcutAction::DetailedList);
+                let lbl_branch = self.shortcut_label(ctx, t("Branch View (All Files)"), ShortcutAction::Branch);
                 if ui.selectable_label(is_thumbs, lbl_thumbs).clicked() {
                     self.action_set_view_mode(PaneViewMode::Thumbnails);
                     ui.close_menu();
                 }
                 let mode = self.active_pane().tab().view_mode;
-                if ui.selectable_label(mode == PaneViewMode::Brief, format!("{} (⇧ ⌘ F3)", self.t("Brief List View"))).clicked() {
+                if ui.selectable_label(mode == PaneViewMode::Brief, self.shortcut_label(ctx, t("Brief List View"), ShortcutAction::BriefList)).clicked() {
                     self.action_set_view_mode(PaneViewMode::Brief);
                     ui.close_menu();
                 }
@@ -1690,7 +1637,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (⌘ S)", self.t("Quick Filter"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Quick Filter"), ShortcutAction::QuickFilter)).clicked() {
                     self.focus_filter = Some(self.active_side);
                     ui.close_menu();
                 }
@@ -1702,7 +1649,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 if ui
-                    .selectable_label(self.config.show_tree, format!("{} (⌘ ⇧ T)", self.t("Directory Tree")))
+                    .selectable_label(self.config.show_tree, self.shortcut_label(ctx, t("Directory Tree"), ShortcutAction::Tree))
                     .clicked()
                 {
                     self.config.show_tree = !self.config.show_tree;
@@ -1710,9 +1657,9 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 let transfer_label = if self.transfers.is_busy() {
-                    format!("{} (⌘ ⇧ J)", t("Background transfers in progress"))
+                    self.shortcut_label(ctx, t("Background transfers in progress"), ShortcutAction::Transfers)
                 } else {
-                    format!("{} (⌘ ⇧ J)", self.t("Background Transfers"))
+                    self.shortcut_label(ctx, t("Background Transfers"), ShortcutAction::Transfers)
                 };
                 if ui
                     .selectable_label(self.show_transfers, transfer_label)
@@ -1722,8 +1669,8 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                let lbl_qv = format!("{} (⌘ Q)", self.t("Quick View Panel"));
-                let lbl_hid = format!("{} (⌘ .)", self.t("Show Hidden Files"));
+                let lbl_qv = self.shortcut_label(ctx, t("Quick View Panel"), ShortcutAction::QuickView);
+                let lbl_hid = self.shortcut_label(ctx, t("Show Hidden Files"), ShortcutAction::Hidden);
                 let lbl_df = self.t("Folders First").to_string();
                 if ui.checkbox(&mut self.quick_view, lbl_qv).clicked() {
                     ui.close_menu();
@@ -1739,17 +1686,17 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} (⌘ R)", self.t("Refresh"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Refresh"), ShortcutAction::Refresh)).clicked() {
                     self.refresh_both();
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⌘ T)", self.t("New Tab"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("New Tab"), ShortcutAction::NewTab)).clicked() {
                     let dir = self.active_pane().tab().current_dir.clone();
                     self.active_pane_mut().new_tab(&dir, sh, df);
                     self.config_dirty = true;
                     ui.close_menu();
                 }
-                if ui.button(format!("{} (⌘ W)", self.t("Close Tab"))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Close Tab"), ShortcutAction::CloseTab)).clicked() {
                     self.active_pane_mut().close_active_tab();
                     self.config_dirty = true;
                     ui.close_menu();
@@ -1789,7 +1736,7 @@ impl VeloCommandApp {
                     }
                 });
                 ui.separator();
-                if ui.button(format!("{} (⌘ ,)", self.t("Preferences..."))).clicked() {
+                if ui.button(self.shortcut_label(ctx, t("Preferences..."), ShortcutAction::Preferences)).clicked() {
                     self.open_preferences();
                     ui.close_menu();
                 }
@@ -1810,6 +1757,7 @@ impl VeloCommandApp {
     }
 
     fn render_toolbar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let lang = self.lang;
         let t = |key| tr(lang, key);
         let mut pending_cmd: Option<String> = None;
@@ -1817,23 +1765,23 @@ impl VeloCommandApp {
             ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
             let fg = self.palette.inactive_header_fg;
             let accent = self.palette.accent;
-            if toolbar_icon_btn(ui, IconKind::Refresh, false, accent, fg, t("Refresh both panels (⌘ R)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::Refresh, false, accent, fg, &self.shortcut_label(&ctx, t("Refresh"), ShortcutAction::Refresh)).clicked() {
                 self.refresh_both();
             }
-            if toolbar_icon_btn(ui, IconKind::SwapPanes, false, accent, fg, t("Swap left and right panels (⌘ U)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::SwapPanes, false, accent, fg, &self.shortcut_label(&ctx, t("Swap Panels (Left <-> Right)"), ShortcutAction::Swap)).clicked() {
                 self.action_swap_panes();
             }
             if toolbar_icon_btn(ui, IconKind::EqualPanes, false, accent, fg, t("Target = Source")).clicked() {
                 self.action_target_equals_source();
             }
             ui.separator();
-            if toolbar_icon_btn(ui, IconKind::FindFiles, false, accent, fg, t("Find Files (⌥ F7)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::FindFiles, false, accent, fg, &self.shortcut_label(&ctx, t("Find Files..."), ShortcutAction::Find)).clicked() {
                 self.action_open_find_files();
             }
-            if toolbar_icon_btn(ui, IconKind::Duplicates, false, accent, fg, t("Find Duplicate Files (⇧ ⌘ D)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::Duplicates, false, accent, fg, &self.shortcut_label(&ctx, t("Find Duplicate Files..."), ShortcutAction::Duplicates)).clicked() {
                 self.action_open_duplicates();
             }
-            if toolbar_icon_btn(ui, IconKind::MultiRename, false, accent, fg, t("Multi-Rename Tool (⌘ M)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::MultiRename, false, accent, fg, &self.shortcut_label(&ctx, t("Multi-Rename Tool..."), ShortcutAction::MultiRename)).clicked() {
                 self.action_open_multi_rename(ui.ctx());
             }
             if toolbar_icon_btn(ui, IconKind::SyncDirs, false, accent, fg, t("Synchronize Directories")).clicked() {
@@ -1843,10 +1791,10 @@ impl VeloCommandApp {
                 self.action_compare_by_content(ui.ctx());
             }
             ui.separator();
-            if toolbar_icon_btn(ui, IconKind::Pack, false, accent, fg, t("Pack Archive (⌥ F5)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::Pack, false, accent, fg, &self.shortcut_label(&ctx, t("Pack Archive..."), ShortcutAction::Pack)).clicked() {
                 self.action_open_pack();
             }
-            if toolbar_icon_btn(ui, IconKind::Unpack, false, accent, fg, t("Unpack Archive (⌥ F9)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::Unpack, false, accent, fg, &self.shortcut_label(&ctx, t("Unpack Archive..."), ShortcutAction::Unpack)).clicked() {
                 self.action_open_unpack();
             }
             if toolbar_icon_btn(ui, IconKind::Checksum, false, accent, fg, t("Checksums: CRC32 / MD5 / SHA-256")).clicked() {
@@ -1855,13 +1803,13 @@ impl VeloCommandApp {
             if toolbar_icon_btn(ui, IconKind::Attributes, false, accent, fg, t("Change Attributes / Permissions")).clicked() {
                 self.action_open_attributes(ui.ctx());
             }
-            if toolbar_icon_btn(ui, IconKind::EncodeDecode, false, accent, fg, t("Encode / Decode UUE or Base64 (⇧ ⌘ E)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::EncodeDecode, false, accent, fg, &self.shortcut_label(&ctx, t("Encode / Decode (UUE, Base64)..."), ShortcutAction::Encode)).clicked() {
                 self.action_open_encode();
             }
             ui.separator();
             let is_thumbs = self.active_pane().tab().view_mode == PaneViewMode::Thumbnails;
             let is_branch = self.active_pane().tab().branch_view;
-            if toolbar_icon_btn(ui, IconKind::ViewThumbs, is_thumbs, accent, fg, t("Thumbnails View (⇧ ⌘ F1)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::ViewThumbs, is_thumbs, accent, fg, &self.shortcut_label(&ctx, t("Thumbnails View"), ShortcutAction::Thumbnails)).clicked() {
                 let target = if is_thumbs {
                     PaneViewMode::List
                 } else {
@@ -1869,19 +1817,19 @@ impl VeloCommandApp {
                 };
                 self.action_set_view_mode(target);
             }
-            if toolbar_icon_btn(ui, IconKind::BranchView, is_branch, accent, fg, t("Branch View: all files in subdirectories (⇧ ⌘ B)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::BranchView, is_branch, accent, fg, &self.shortcut_label(&ctx, t("Branch View (All Files)"), ShortcutAction::Branch)).clicked() {
                 self.action_toggle_branch();
             }
             ui.separator();
-            if toolbar_icon_btn(ui, IconKind::QuickView, self.quick_view, accent, fg, t("Quick View in Opposite Pane (⌘ Q)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::QuickView, self.quick_view, accent, fg, &self.shortcut_label(&ctx, t("Quick View Panel"), ShortcutAction::QuickView)).clicked() {
                 self.quick_view = !self.quick_view;
             }
-            if toolbar_icon_btn(ui, IconKind::HiddenFiles, self.config.show_hidden, accent, fg, t("Show Hidden Files (⌘ .)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::HiddenFiles, self.config.show_hidden, accent, fg, &self.shortcut_label(&ctx, t("Show Hidden Files"), ShortcutAction::Hidden)).clicked() {
                 self.config.show_hidden = !self.config.show_hidden;
                 self.refresh_both();
                 self.config_dirty = true;
             }
-            if toolbar_icon_btn(ui, IconKind::Hotlist, false, accent, fg, t("Directory Hotlist (⌘ D)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::Hotlist, false, accent, fg, &self.shortcut_label(&ctx, t("Directory Hotlist (Bookmarks)..."), ShortcutAction::Hotlist)).clicked() {
                 let dir = self.active_pane().tab().current_dir.clone();
                 let title = dir
                     .file_name()
@@ -1892,15 +1840,15 @@ impl VeloCommandApp {
                     new_path: dir.to_string_lossy().into_owned(),
                 });
             }
-            if toolbar_icon_btn(ui, IconKind::History, false, accent, fg, t("Directory History (⌥ ↓)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::History, false, accent, fg, &self.shortcut_label(&ctx, t("History..."), ShortcutAction::History)).clicked() {
                 self.action_open_history();
             }
-            if toolbar_icon_btn(ui, IconKind::BranchView, self.config.show_tree, accent, fg, t("Directory Tree (⌘ ⇧ T)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::BranchView, self.config.show_tree, accent, fg, &self.shortcut_label(&ctx, t("Directory Tree"), ShortcutAction::Tree)).clicked() {
                 self.config.show_tree = !self.config.show_tree;
                 self.config_dirty = true;
             }
-            let queue_tip = if self.transfers.is_busy() { t("Background transfers in progress (⌘ ⇧ J)") } else { t("Background Transfers (⌘ ⇧ J)") };
-            if toolbar_icon_btn(ui, IconKind::SwapPanes, self.show_transfers, accent, fg, queue_tip).clicked()
+            let queue_tip = self.shortcut_label(&ctx, t(if self.transfers.is_busy() { "Background transfers in progress" } else { "Background Transfers" }), ShortcutAction::Transfers);
+            if toolbar_icon_btn(ui, IconKind::SwapPanes, self.show_transfers, accent, fg, &queue_tip).clicked()
             {
                 self.show_transfers = !self.show_transfers;
             }
@@ -1908,7 +1856,7 @@ impl VeloCommandApp {
                 macos_bridge::open_terminal_at(&self.active_pane().tab().current_dir);
             }
 
-            if toolbar_icon_btn(ui, IconKind::Drive, false, accent, fg, t("FTP / FTPS / SFTP (⌥ F2)")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::Drive, false, accent, fg, &self.shortcut_label(&ctx, t("FTP / FTPS / SFTP Connection..."), ShortcutAction::Ftp)).clicked() {
                 self.action_open_ftp();
             }
             if toolbar_icon_btn(ui, IconKind::Settings, false, accent, fg, self.t("Preferences...")).clicked() {
@@ -1999,6 +1947,15 @@ impl VeloCommandApp {
         let sh = self.config.show_hidden;
         let df = self.config.dirs_first;
         let font_size = self.config.font_size;
+        let newtab_tip = self.shortcut_label(ctx, t("New Tab"), ShortcutAction::NewTab);
+        let back_tip = self.shortcut_label(ctx, t("Back"), ShortcutAction::Back);
+        let forward_tip = self.shortcut_label(ctx, t("Forward"), ShortcutAction::Forward);
+        let parent_tip = self.shortcut_label(ctx, t("Parent"), ShortcutAction::Parent);
+        let hotlist_tip = self.shortcut_label(ctx, t("Directory Hotlist (Bookmarks)..."), ShortcutAction::Hotlist);
+        let history_tip = self.shortcut_label(ctx, t("History..."), ShortcutAction::History);
+        let thumbnails_tip = self.shortcut_label(ctx, t("Thumbnails View"), ShortcutAction::Thumbnails);
+        let detailedlist_tip = self.shortcut_label(ctx, t("Detailed List View"), ShortcutAction::DetailedList);
+        let branch_tip = self.shortcut_label(ctx, t("Branch View (All Files)"), ShortcutAction::Branch);
         let pal = self.palette.clone();
 
         // Check if this pane should render Quick View instead of files
@@ -2095,7 +2052,7 @@ impl VeloCommandApp {
                             }
                         }
                     }
-                    if ui.small_button("+").on_hover_text(t("New Tab (⌘ T)")).clicked() {
+                    if ui.small_button("+").on_hover_text(&newtab_tip).clicked() {
                         add_tab = true;
                         activate_this_side = true;
                     }
@@ -2134,15 +2091,15 @@ impl VeloCommandApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             let tab = self.pane_mut(side).tab_mut();
-                            if mini_icon_btn(ui, IconKind::Back, hdr_fg, pal.accent, t("Back (⌘ [)")).clicked() {
+                            if mini_icon_btn(ui, IconKind::Back, hdr_fg, pal.accent, &back_tip).clicked() {
                                 tab.go_back(sh, df);
                                 activate_this_side = true;
                             }
-                            if mini_icon_btn(ui, IconKind::Forward, hdr_fg, pal.accent, t("Forward (⌘ ])")).clicked() {
+                            if mini_icon_btn(ui, IconKind::Forward, hdr_fg, pal.accent, &forward_tip).clicked() {
                                 tab.go_forward(sh, df);
                                 activate_this_side = true;
                             }
-                            if mini_icon_btn(ui, IconKind::ParentUp, hdr_fg, pal.accent, t("Parent (Backspace)")).clicked() {
+                            if mini_icon_btn(ui, IconKind::ParentUp, hdr_fg, pal.accent, &parent_tip).clicked() {
                                 tab.go_parent(sh, df);
                                 activate_this_side = true;
                                 mark_dirty = true;
@@ -2159,11 +2116,11 @@ impl VeloCommandApp {
                                     mark_dirty = true;
                                 }
                             }
-                            if mini_icon_btn(ui, IconKind::Hotlist, hdr_fg, pal.accent, t("Hotlist (⌘ D)")).clicked() {
+                            if mini_icon_btn(ui, IconKind::Hotlist, hdr_fg, pal.accent, &hotlist_tip).clicked() {
                                 activate_this_side = true;
                                 open_hotlist = true;
                             }
-                            if mini_icon_btn(ui, IconKind::History, hdr_fg, pal.accent, t("History (⌥ ↓)")).clicked() {
+                            if mini_icon_btn(ui, IconKind::History, hdr_fg, pal.accent, &history_tip).clicked() {
                                 activate_this_side = true;
                                 open_history = true;
                             }
@@ -2171,7 +2128,7 @@ impl VeloCommandApp {
                             let is_thumbs = tab.view_mode == PaneViewMode::Thumbnails;
                             if ui
                                 .selectable_label(is_thumbs, "▦")
-                                .on_hover_text(t("Thumbnails View (⇧ ⌘ F1)"))
+                                .on_hover_text(&thumbnails_tip)
                                 .clicked()
                             {
                                 view_mode_target = Some(PaneViewMode::Thumbnails);
@@ -2179,7 +2136,7 @@ impl VeloCommandApp {
                             }
                             if ui
                                 .selectable_label(tab.view_mode == PaneViewMode::List, "☰")
-                                .on_hover_text(t("Detailed List View (⇧ ⌘ F2)"))
+                                .on_hover_text(&detailedlist_tip)
                                 .clicked()
                             {
                                 view_mode_target = Some(PaneViewMode::List);
@@ -2187,7 +2144,7 @@ impl VeloCommandApp {
                             }
                             if ui
                                 .selectable_label(tab.branch_view, "⑂")
-                                .on_hover_text(t("Branch View (⇧ ⌘ B)"))
+                                .on_hover_text(&branch_tip)
                                 .clicked()
                             {
                                 toggle_branch_flag = true;
@@ -2627,37 +2584,37 @@ impl VeloCommandApp {
                             }
                             resp.context_menu(|ui| {
                                 ctx_menu_row = Some(vis_pos);
-                                if ui.button(t("View (F3)")).clicked() {
+                                if ui.button(self.shortcut_label(ctx, t("View (Lister)"), ShortcutAction::View)).clicked() {
                                     trigger_view = true;
                                     ui.close_menu();
                                 }
-                                if ui.button(t("Edit (F4)")).clicked() {
+                                if ui.button(self.shortcut_label(ctx, t("Edit"), ShortcutAction::Edit)).clicked() {
                                     trigger_edit = true;
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                if ui.button(t("Copy (F5)")).clicked() {
+                                if ui.button(self.shortcut_label(ctx, t("Copy"), ShortcutAction::Copy)).clicked() {
                                     trigger_copy = true;
                                     ui.close_menu();
                                 }
-                                if ui.button(t("Move (F6)")).clicked() {
+                                if ui.button(self.shortcut_label(ctx, t("Move"), ShortcutAction::Move)).clicked() {
                                     trigger_move = true;
                                     ui.close_menu();
                                 }
-                                if ui.button(t("Rename (⇧ F6)")).clicked() {
+                                if ui.button(self.shortcut_label(ctx, t("Rename In-Place..."), ShortcutAction::Rename)).clicked() {
                                     trigger_rename = true;
                                     ui.close_menu();
                                 }
-                                if ui.button(t("Delete (F8)")).clicked() {
+                                if ui.button(self.shortcut_label(ctx, t("Delete (Trash)"), ShortcutAction::Delete)).clicked() {
                                     trigger_delete = true;
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                if ui.button(t("Pack Archive (⌥ F5)")).clicked() {
+                                if ui.button(self.shortcut_label(ctx, t("Pack Archive..."), ShortcutAction::Pack)).clicked() {
                                     trigger_pack = true;
                                     ui.close_menu();
                                 }
-                                if entry.is_archive && ui.button(t("Unpack Archive (⌥ F9)")).clicked() {
+                                if entry.is_archive && ui.button(self.shortcut_label(ctx, t("Unpack Archive..."), ShortcutAction::Unpack)).clicked() {
                                     trigger_unpack = true;
                                     ui.close_menu();
                                 }
@@ -3059,6 +3016,7 @@ impl VeloCommandApp {
         let per_row = ((ui.available_width() - 12.0 + spacing) / (cell_w + spacing))
             .floor()
             .max(1.0) as usize;
+        tab.thumbnail_columns = per_row;
         let cells = egui::vec2(cell_w, cell_h);
         let stride = cells + egui::Vec2::splat(spacing);
         let salt = ("thumbnail_grid", side == PaneSide::Left);
@@ -3246,7 +3204,7 @@ impl VeloCommandApp {
                 visible: Rc::clone(&visible),
                 // Keep the start anchored to the content if the user scrolls during the drag.
                 origin: grid.inner_rect.clamp(origin) - grid.inner,
-                initial_selection: if modifiers.command {
+                initial_selection: if modifiers.shift || modifiers.command {
                     tab.selected.clone()
                 } else {
                     HashSet::new()
@@ -3464,26 +3422,27 @@ impl VeloCommandApp {
         }
 
         if self.config.show_function_keys {
-            let actions: [(&str, fn(&mut Self, &egui::Context)); 6] = [
-                ("F3 View", Self::action_view_lister),
-                ("F4 Edit", |app, _| app.action_edit_external()),
-                ("F5 Copy", |app, _| app.action_open_copy_move(false)),
-                ("F6 Move", |app, _| app.action_open_copy_move(true)),
-                ("F7 MkDir", |app, _| app.action_open_mkdir()),
-                ("F8 Delete", |app, ctx| app.action_open_delete(ctx, false)),
+            let actions: [(ShortcutAction, &str, fn(&mut Self, &egui::Context)); 6] = [
+                (ShortcutAction::View, "F3 View", Self::action_view_lister),
+                (ShortcutAction::Edit, "F4 Edit", |app, _| app.action_edit_external()),
+                (ShortcutAction::Copy, "F5 Copy", |app, _| app.action_open_copy_move(false)),
+                (ShortcutAction::Move, "F6 Move", |app, _| app.action_open_copy_move(true)),
+                (ShortcutAction::NewFolder, "F7 MkDir", |app, _| app.action_open_mkdir()),
+                (ShortcutAction::Delete, "F8 Delete", |app, ctx| app.action_open_delete(ctx, false)),
             ];
             ui.horizontal(|ui| {
                 let width = ((ui.available_width() - ui.spacing().item_spacing.x * 5.0) / 6.0).max(66.0);
-                for (label, action) in actions {
+                for (shortcut_action, label, action) in actions {
                     let text = self.t(label);
-                    let (key, title) = text.split_once(' ').unwrap_or(("", text));
+                    let title = text.split_once(' ').map_or(text, |(_, title)| title);
+                    let key = shortcut_action.primary_caption(ctx, &self.config.shortcuts);
                     let mut caption = egui::text::LayoutJob::default();
-                    caption.append(key, 0.0, egui::TextFormat {
+                    caption.append(&key, 0.0, egui::TextFormat {
                         font_id: egui::FontId::monospace(11.0),
                         color: self.palette.accent,
                         ..Default::default()
                     });
-                    caption.append(title, 8.0, egui::TextFormat {
+                    caption.append(title, if key.is_empty() { 0.0 } else { 8.0 }, egui::TextFormat {
                         font_id: egui::FontId::proportional(13.0),
                         color: self.palette.file_fg,
                         ..Default::default()
@@ -3521,8 +3480,8 @@ impl VeloCommandApp {
         }
         self.release_file_pane_focus(ctx);
         let title = match &self.lister.path {
-            Some(p) => format!("{} — {}", self.t("Lister (F3)"), p.display()),
-            None => self.t("Lister (F3)").to_string(),
+            Some(p) => format!("{} — {}", self.t("Lister"), p.display()),
+            None => self.t("Lister").to_string(),
         };
         let mut open = self.lister_open;
         let font_size = self.config.font_size;
@@ -3558,7 +3517,7 @@ impl VeloCommandApp {
                 policy,
                 background,
             } => {
-                let title = if *is_move { t("Move (F6)") } else { t("Copy (F5)") };
+                let title = if *is_move { t("Move") } else { t("Copy") };
                 dialog_window(ctx, title)
                     .collapsible(false)
                     .resizable(false)
@@ -3632,7 +3591,7 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::RenameInPlace { target, new_name } => {
-                dialog_window(ctx, t("Rename In-Place (⇧ F6)"))
+                dialog_window(ctx, t("Rename In-Place..."))
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -3659,7 +3618,7 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::NewFolder { base_dir, name } => {
-                dialog_window(ctx, t("New Folder (F7)"))
+                dialog_window(ctx, t("New Folder"))
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -3687,7 +3646,7 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::NewFile { base_dir, name } => {
-                dialog_window(ctx, t("New File (⇧ F4)"))
+                dialog_window(ctx, t("New File..."))
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -3716,9 +3675,9 @@ impl VeloCommandApp {
 
             ActiveDialog::DeleteConfirm { paths, permanent } => {
                 let title = if *permanent {
-                    t("Delete Permanently (⇧ F8)")
+                    t("Delete Permanently")
                 } else {
-                    t("Move to Trash (F8)")
+                    t("Delete (Trash)")
                 };
                 dialog_window(ctx, title)
                     .collapsible(false)
@@ -3787,7 +3746,7 @@ impl VeloCommandApp {
                 let mut save_preset: Option<String> = None;
                 let mut delete_preset: Option<String> = None;
                 let mut open = true;
-                dialog_window(ctx, t("Multi-Rename Tool (⌘ M)"))
+                dialog_window(ctx, t("Multi-Rename Tool..."))
                     .open(&mut open)
                     .default_size([780.0, 520.0])
                     .resizable(true)
@@ -4030,7 +3989,7 @@ impl VeloCommandApp {
                     }
                 }
 
-                dialog_window(ctx, t("Find Files (⌥ F7)"))
+                dialog_window(ctx, t("Find Files..."))
                     .open(&mut open)
                     .default_size([780.0, 540.0])
                     .resizable(true)
@@ -4118,7 +4077,7 @@ impl VeloCommandApp {
                                     if ui.button(t("Go")).clicked() {
                                         jump_to = Some(hit.clone());
                                     }
-                                    if !hit.is_dir && ui.small_button("F3").clicked() {
+                                    if !hit.is_dir && ui.small_button(t("View (Lister)")).clicked() {
                                         view_path = Some(hit.clone());
                                     }
                                     let location = if let Some(member) = &hit.archive_member {
@@ -4439,7 +4398,7 @@ impl VeloCommandApp {
                 output_path,
                 format,
             } => {
-                dialog_window(ctx, t("Pack Archive (⌥ F5)"))
+                dialog_window(ctx, t("Pack Archive..."))
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -4485,7 +4444,7 @@ impl VeloCommandApp {
                 archive_path,
                 dest_dir,
             } => {
-                dialog_window(ctx, t("Unpack Archive (⌥ F9)"))
+                dialog_window(ctx, t("Unpack Archive..."))
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
@@ -4628,7 +4587,7 @@ impl VeloCommandApp {
                 let mut select_here: Vec<String> = Vec::new();
                 let current_dir = self.active_pane().tab().current_dir.clone();
 
-                dialog_window(ctx, t("Find Duplicate Files (⇧ ⌘ D)"))
+                dialog_window(ctx, t("Find Duplicate Files..."))
                     .open(&mut open)
                     .default_size([780.0, 540.0])
                     .resizable(true)
@@ -4763,7 +4722,7 @@ impl VeloCommandApp {
             ActiveDialog::History { entries } => {
                 let mut open = true;
                 let mut target: Option<PathBuf> = None;
-                dialog_window(ctx, t("Directory History (⌥ ↓)"))
+                dialog_window(ctx, t("History..."))
                     .open(&mut open)
                     .default_size([560.0, 420.0])
                     .resizable(true)
@@ -4798,7 +4757,7 @@ impl VeloCommandApp {
             ActiveDialog::Properties { props } => {
                 let mut open = true;
                 let mut change_permissions = false;
-                dialog_window(ctx, t("Properties (⌥ Enter)"))
+                dialog_window(ctx, t("Properties..."))
                     .open(&mut open)
                     .default_size([560.0, 420.0])
                     .resizable(true)
@@ -5322,7 +5281,7 @@ impl VeloCommandApp {
                     PaneSide::Left => self.left.tab(),
                     PaneSide::Right => self.right.tab(),
                 };
-                let title = format!("{} (⌥ F2)", self.t("FTP / FTPS / SFTP Connection..."));
+                let title = t("FTP / FTPS / SFTP Connection...");
                 (keep_open, need_refresh) = browser.show(
                     ctx,
                     &title,
@@ -5346,7 +5305,7 @@ impl VeloCommandApp {
                 let mut navigate_target: Option<PathBuf> = None;
                 let mut remove_idx: Option<usize> = None;
 
-                dialog_window(ctx, t("Directory Hotlist (⌘ D)"))
+                dialog_window(ctx, t("Directory Hotlist (Bookmarks)..."))
                     .open(&mut open)
                     .default_size([520.0, 380.0])
                     .resizable(true)
@@ -5423,7 +5382,7 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::About => {
-                match super::about::show(ctx, lang, &self.palette) {
+                match super::about::show(ctx, lang, &self.palette, &self.config.shortcuts) {
                     super::about::Action::KeepOpen => {}
                     super::about::Action::Close => keep_open = false,
                     super::about::Action::CheckForUpdates => {
@@ -6077,7 +6036,6 @@ mod tests {
         let third = label_center(&current, "third.txt");
         let additive = egui::Modifiers {
             shift: true,
-            command: true,
             ..neutral
         };
         let end = third + egui::vec2(24.0, -20.0);
@@ -6096,6 +6054,71 @@ mod tests {
             HashSet::from(["first.txt".into(), "second.txt".into(), "third.txt".into()])
         );
         assert!(app.file_drag.is_none());
+    }
+
+    #[test]
+    fn thumbnail_cursor_moves_in_four_directions_and_remapped_keys_take_effect() {
+        use crate::storage::shortcuts::ShortcutBinding;
+
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            fs::write(fixture.path().join(name), b"sample").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        config.shortcuts.insert(
+            ShortcutAction::SelectAll,
+            Some(ShortcutBinding::new(Key::K, egui::Modifiers::COMMAND)),
+        );
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        let tab = app.left.tab_mut();
+        tab.navigate_to(fixture.path().to_path_buf(), false, true);
+        tab.set_view_mode(PaneViewMode::Thumbnails);
+        tab.focus_by_name("a");
+
+        let render = |app: &mut VeloCommandApp, key, modifiers| {
+            let events = [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(390.0, 550.0),
+                    )),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.handle_shortcuts(ctx);
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.render_pane(ctx, ui, PaneSide::Left));
+                },
+            );
+        };
+        render(&mut app, Key::A, egui::Modifiers::COMMAND);
+        assert!(app.left.tab().selected.is_empty());
+        let columns = app.left.tab().thumbnail_columns;
+        assert_eq!(columns, 3);
+        for (key, name) in [
+            (Key::ArrowRight, "b"),
+            (Key::ArrowLeft, "a"),
+            (Key::ArrowDown, "d"),
+            (Key::ArrowUp, "a"),
+        ] {
+            render(&mut app, key, egui::Modifiers::NONE);
+            assert_eq!(app.left.tab().current_entry().unwrap().name, name);
+        }
+        render(&mut app, Key::K, egui::Modifiers::COMMAND);
+        assert_eq!(app.left.tab().selected.len(), 6);
     }
 
     #[test]

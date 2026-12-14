@@ -3,6 +3,7 @@ use crate::i18n::{tr, Lang};
 use crate::storage::config::{
     AppConfig, ColorOverrides, RemoteProfile, RemoteProtocol, ThemeColor, UpdateProxy,
 };
+use crate::storage::shortcuts::{ShortcutAction, ShortcutBinding};
 use crate::ui::dialogs::dialog_window;
 use crate::ui::fonts::monospace_font_names;
 use crate::ui::icons::{paint_icon, IconKind};
@@ -21,10 +22,11 @@ enum Category {
     Operations,
     Editor,
     Connections,
+    Shortcuts,
 }
 
 impl Category {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::FileList,
         Self::Columns,
@@ -32,6 +34,7 @@ impl Category {
         Self::Operations,
         Self::Editor,
         Self::Connections,
+        Self::Shortcuts,
     ];
 
     fn presentation(self) -> (&'static str, IconKind) {
@@ -43,6 +46,7 @@ impl Category {
             Self::Operations => ("File operations", IconKind::SwapPanes),
             Self::Editor => ("Viewer and editor", IconKind::FileDoc),
             Self::Connections => ("Connections", IconKind::Drive),
+            Self::Shortcuts => ("Keyboard shortcuts", IconKind::Settings),
         }
     }
 
@@ -91,6 +95,7 @@ impl Category {
             ),
             Self::Editor => fields!(external_editor, quick_view_at_startup),
             Self::Connections => fields!(remote_profiles, update_proxy, auto_check_updates),
+            Self::Shortcuts => fields!(shortcuts),
         }
         changed
     }
@@ -102,6 +107,8 @@ pub struct SettingsWindow {
     draft: AppConfig,
     default_settings: AppConfig,
     selected_profile: Option<usize>,
+    shortcut_capture: Option<ShortcutAction>,
+    shortcut_conflict: Option<ShortcutAction>,
 }
 
 #[derive(Default)]
@@ -119,6 +126,8 @@ impl SettingsWindow {
             draft: config.clone(),
             default_settings: AppConfig::default(),
             selected_profile: None,
+            shortcut_capture: None,
+            shortcut_conflict: None,
         }
     }
 
@@ -138,12 +147,50 @@ impl SettingsWindow {
     }
 
     fn can_apply(&self) -> bool {
-        self.draft.update_proxy.is_valid()
+        self.shortcut_capture.is_none()
+            && self.draft.update_proxy.is_valid()
             && self
                 .draft
                 .remote_profiles
                 .iter()
                 .all(|profile| !profile.host.trim().is_empty() && profile.port != 0)
+    }
+
+    pub(super) fn capture_shortcut(&mut self, ctx: &Context) -> bool {
+        let Some(action) = self.shortcut_capture else {
+            return false;
+        };
+        let event = ctx.input_mut(|input| {
+            let index = input.events.iter().position(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })?;
+            Some(input.events.remove(index))
+        });
+        if let Some(egui::Event::Key { key, modifiers, .. }) = event {
+            self.shortcut_capture = None;
+            if key != egui::Key::Escape {
+                let previous = self
+                    .draft
+                    .shortcuts
+                    .insert(action, Some(ShortcutBinding::new(key, modifiers)));
+                self.shortcut_conflict = action.conflict(&self.draft.shortcuts);
+                if self.shortcut_conflict.is_some() {
+                    if let Some(previous) = previous {
+                        self.draft.shortcuts.insert(action, previous);
+                    } else {
+                        self.draft.shortcuts.remove(&action);
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn show(
@@ -195,6 +242,8 @@ impl SettingsWindow {
                                         .clicked()
                                     {
                                         self.category = category;
+                                        self.shortcut_capture = None;
+                                        self.shortcut_conflict = None;
                                     }
                                 });
                             }
@@ -220,6 +269,8 @@ impl SettingsWindow {
                     {
                         self.category
                             .copy(&self.default_settings, None, &mut self.draft);
+                        self.shortcut_capture = None;
+                        self.shortcut_conflict = None;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -459,6 +510,64 @@ impl SettingsWindow {
                 );
             }
             Category::Connections => self.show_connections(ui, lang),
+            Category::Shortcuts => self.show_shortcuts(ui, lang),
+        }
+    }
+
+    fn show_shortcuts(&mut self, ui: &mut Ui, lang: Lang) {
+        let t = |key| tr(lang, key);
+        if let Some(action) = self.shortcut_capture {
+            ui.label(crate::i18n::message(
+                lang,
+                "Press a shortcut for {0}. Esc cancels.",
+                &[t(action.label())],
+            ));
+        } else if let Some(action) = self.shortcut_conflict {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                crate::i18n::message(
+                    lang,
+                    "This shortcut is already assigned to {0}.",
+                    &[t(action.label())],
+                ),
+            );
+        } else {
+            ui.label(t("Click a shortcut to change it."));
+        }
+        let name_width = ui.available_width() * 0.43;
+        let key_width = ui.available_width() * 0.35;
+        for &action in ShortcutAction::ALL {
+            ui.push_id(action, |ui| {
+                ui.horizontal(|ui| {
+                    let label = t(action.label());
+                    ui.add_sized([name_width, 23.0], egui::Label::new(label).truncate())
+                        .on_hover_text(label);
+                    let current = action.caption(ui.ctx(), &self.draft.shortcuts);
+                    let key = if self.shortcut_capture == Some(action) {
+                        t("Press keys…")
+                    } else if current.is_empty() {
+                        t("Unassigned")
+                    } else {
+                        &current
+                    };
+                    if ui
+                        .add_sized([key_width, 23.0], egui::Button::new(key).truncate())
+                        .on_hover_text(key)
+                        .clicked()
+                    {
+                        self.shortcut_capture = Some(action);
+                        self.shortcut_conflict = None;
+                    }
+                    if ui
+                        .add_enabled(!current.is_empty(), egui::Button::new(t("Clear")))
+                        .clicked()
+                    {
+                        self.draft.shortcuts.insert(action, None);
+                        self.shortcut_capture = None;
+                        self.shortcut_conflict = None;
+                    }
+                });
+            });
         }
     }
 
@@ -704,6 +813,52 @@ fn edit_colors(
 mod tests {
     use super::*;
     use crate::ui::theme::file_list_palette;
+
+    #[test]
+    fn captures_persists_and_resets_shortcuts_without_overwriting_conflicts() {
+        use egui::{Key, Modifiers};
+        let mut config = AppConfig::default();
+        let mut window = SettingsWindow::new(&config);
+        let ctx = Context::default();
+        let capture = |window: &mut SettingsWindow, key, modifiers| {
+            window.shortcut_capture = Some(ShortcutAction::View);
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| assert!(window.capture_shortcut(ctx)));
+        };
+        capture(&mut window, Key::F5, Modifiers::NONE);
+        assert_eq!(window.shortcut_conflict, Some(ShortcutAction::Copy));
+        assert!(!window.apply(&mut config).changed);
+        capture(&mut window, Key::K, Modifiers::COMMAND);
+        assert_eq!(window.shortcut_conflict, None);
+        assert!(config.shortcuts.is_empty());
+        assert!(window.apply(&mut config).changed);
+
+        let saved = serde_json::to_string(&config).unwrap();
+        let mut restored: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            ShortcutAction::matching(&restored.shortcuts, Key::K, Modifiers::COMMAND),
+            Some(ShortcutAction::View)
+        );
+        assert_eq!(
+            ShortcutAction::matching(&restored.shortcuts, Key::F3, Modifiers::NONE),
+            None
+        );
+        Category::Shortcuts.copy(&window.default_settings, None, &mut window.draft);
+        assert!(window.apply(&mut restored).changed);
+        assert_eq!(
+            ShortcutAction::matching(&restored.shortcuts, Key::F3, Modifiers::NONE),
+            Some(ShortcutAction::View)
+        );
+    }
 
     #[test]
     fn applies_persists_and_restores_colors_per_theme() {
