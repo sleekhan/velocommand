@@ -13,7 +13,7 @@ use crate::core::multi_rename::{self, MultiRenameConfig, RenameCase};
 use crate::core::operations::{self, OverwritePolicy};
 use crate::core::search::{self, SearchQuery};
 use crate::core::tools;
-use crate::core::transfer::{TransferKind, TransferQueue};
+use crate::core::transfer::{run_transfer_with_progress, ArchiveLocation, TransferKind, TransferQueue};
 use crate::i18n::{tr, Lang};
 use crate::platform::macos_bridge;
 use crate::storage::config::{
@@ -25,7 +25,7 @@ use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
 use crate::ui::icons::{file_icon_kind, mini_icon_btn, paint_icon, toolbar_icon_btn, IconKind};
-use crate::ui::pane::{PaneSide, PaneState, TabState};
+use crate::ui::pane::{ActivatedEntry, PaneSide, PaneState, TabState};
 use crate::ui::theme::{apply_theme, file_list_palette, interface_palette, ThemePalette, THEME_NAMES};
 use crate::ui::thumbnails::{supports_thumbnail, ThumbnailCache};
 use crate::ui::viewer::FileViewerState;
@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 type WorkResult = Box<dyn FnOnce(&mut VeloCommandApp) + Send>;
 
@@ -61,6 +61,18 @@ struct ArrowSelection {
     initial: HashSet<String>,
     select: bool,
     shift: bool,
+}
+
+struct TrackedArchiveEdit {
+    id: u64,
+    archive_path: PathBuf,
+    internal_path: String,
+    display_name: String,
+    _temp_dir: tempfile::TempDir,
+    temp_file: PathBuf,
+    last_modified: Option<SystemTime>,
+    last_len: u64,
+    writable: bool,
 }
 
 pub struct VeloCommandApp {
@@ -99,6 +111,9 @@ pub struct VeloCommandApp {
     file_drag: Option<Vec<PathBuf>>,
     thumbnail_marquee: Option<ThumbnailMarquee>,
     arrow_selection: Option<ArrowSelection>,
+    archive_edits: Vec<TrackedArchiveEdit>,
+    next_archive_edit_id: u64,
+    last_archive_edit_poll: Instant,
 }
 
 impl VeloCommandApp {
@@ -169,6 +184,9 @@ impl VeloCommandApp {
             file_drag: None,
             thumbnail_marquee: None,
             arrow_selection: None,
+            archive_edits: Vec::new(),
+            next_archive_edit_id: 1,
+            last_archive_edit_poll: Instant::now(),
         }
     }
 
@@ -440,11 +458,141 @@ impl VeloCommandApp {
         self.lister_open = true;
     }
 
-    fn action_edit_external(&mut self) {
+    fn open_archive_entry_externally(
+        &mut self,
+        ctx: &egui::Context,
+        archive_path: PathBuf,
+        internal_path: String,
+        display_name: String,
+        in_editor: bool,
+    ) {
+        let arc_for_job = archive_path.clone();
+        let internal_for_job = internal_path.clone();
+        self.run_work(
+            ctx,
+            "Extracting archive…",
+            move |_| archive::extract_entry_to_temp(&arc_for_job, &internal_for_job),
+            move |app, result| match result {
+                Ok((temp_dir, temp_file)) => {
+                    let meta = fs::metadata(&temp_file).ok();
+                    let last_modified = meta.as_ref().and_then(|m| m.modified().ok());
+                    let last_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let writable = archive::is_writable_archive(&archive_path);
+                    if in_editor {
+                        macos_bridge::open_in_editor(&temp_file, &app.config.external_editor);
+                        let key = if writable {
+                            "Opened in editor: {0}"
+                        } else {
+                            "Opened read-only copy in editor: {0}"
+                        };
+                        app.status_message =
+                            crate::i18n::message(app.lang, key, &[&display_name]);
+                    } else {
+                        macos_bridge::open_with_default_app(&temp_file);
+                        app.status_message = crate::i18n::message(
+                            app.lang,
+                            "Opened from archive: {0}",
+                            &[&display_name],
+                        );
+                    }
+                    app.log_op(app.status_message.clone());
+                    app.archive_edits.retain(|e| {
+                        !(e.archive_path == archive_path && e.internal_path == internal_path)
+                    });
+                    let id = app.next_archive_edit_id;
+                    app.next_archive_edit_id += 1;
+                    app.archive_edits.push(TrackedArchiveEdit {
+                        id,
+                        archive_path,
+                        internal_path,
+                        display_name,
+                        _temp_dir: temp_dir,
+                        temp_file,
+                        last_modified,
+                        last_len,
+                        writable,
+                    });
+                }
+                Err(error) => {
+                    app.status_message = error;
+                }
+            },
+        );
+    }
+
+    fn poll_archive_edits(&mut self, ctx: &egui::Context) {
+        if self.archive_edits.is_empty() {
+            return;
+        }
+        if self.archive_edits.iter().any(|e| e.writable) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if self.last_archive_edit_poll.elapsed() < Duration::from_millis(800)
+            || self.dialog.is_some()
+            || self.foreground_work.is_some()
+        {
+            return;
+        }
+        self.last_archive_edit_poll = Instant::now();
+        for edit in &self.archive_edits {
+            if !edit.writable {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&edit.temp_file) {
+                let mtime = meta.modified().ok();
+                let len = meta.len();
+                if mtime != edit.last_modified || len != edit.last_len {
+                    self.dialog = Some(ActiveDialog::RepackArchiveFile {
+                        edit_id: edit.id,
+                        archive_path: edit.archive_path.clone(),
+                        internal_path: edit.internal_path.clone(),
+                        display_name: edit.display_name.clone(),
+                        temp_file: edit.temp_file.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    fn sync_archive_edit_metadata(&mut self, edit_id: u64) {
+        if let Some(edit) = self.archive_edits.iter_mut().find(|e| e.id == edit_id) {
+            if let Ok(meta) = fs::metadata(&edit.temp_file) {
+                edit.last_modified = meta.modified().ok();
+                edit.last_len = meta.len();
+            }
+        }
+    }
+
+    fn activate_entry(&mut self, ctx: &egui::Context, side: PaneSide) {
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        match self.pane_mut(side).tab_mut().activate_current(sh, df) {
+            Some(ActivatedEntry::LocalFile(file_path)) => {
+                macos_bridge::open_with_default_app(&file_path);
+            }
+            Some(ActivatedEntry::ArchiveFile {
+                archive_path,
+                internal_path,
+                name,
+            }) => {
+                self.open_archive_entry_externally(ctx, archive_path, internal_path, name, false);
+            }
+            None => {}
+        }
+        self.config_dirty = true;
+    }
+
+    fn action_edit_external(&mut self, ctx: &egui::Context) {
         let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
             return;
         };
-        if entry.is_parent || entry.is_dir || self.active_pane().tab().archive_ctx.is_some() {
+        if entry.is_parent || entry.is_dir {
+            return;
+        }
+        if let Some(arc) = self.active_pane().tab().archive_ctx.clone() {
+            let internal = entry.path.to_string_lossy().into_owned();
+            self.open_archive_entry_externally(ctx, arc.archive_path, internal, entry.name, true);
             return;
         }
         macos_bridge::open_in_editor(&entry.path, &self.config.external_editor);
@@ -452,22 +600,56 @@ impl VeloCommandApp {
     }
 
     fn action_open_copy_move(&mut self, is_move: bool) {
+        let source_archive = self.active_pane().tab().archive_ctx.as_ref().map(|arc| {
+            ArchiveLocation {
+                archive_path: arc.archive_path.clone(),
+                inner_dir: arc.inner_dir.clone(),
+            }
+        });
+        if is_move
+            && source_archive
+                .as_ref()
+                .is_some_and(|arc| !archive::is_writable_archive(&arc.archive_path))
+        {
+            self.status_message = self
+                .t("Modifying this archive format is not supported.")
+                .to_string();
+            return;
+        }
         let sources: Vec<_> = self.active_pane().tab().target_entries().into_iter().map(FileTarget::from).collect();
         if sources.is_empty() {
             self.status_message = self.t("No files selected.").to_string();
             return;
         }
         self.snapshot_active_selection();
-        let dest_dir = self
-            .opposite_pane()
-            .tab()
-            .current_dir
-            .to_string_lossy()
-            .into_owned();
+        let (dest_dir, dest_archive) = match self.opposite_pane().tab().archive_ctx.as_ref() {
+            Some(arc) if archive::is_writable_archive(&arc.archive_path) => {
+                let formatted = if arc.inner_dir.is_empty() {
+                    arc.archive_path.to_string_lossy().into_owned()
+                } else {
+                    format!("{}/{}", arc.archive_path.display(), arc.inner_dir)
+                };
+                let loc = ArchiveLocation {
+                    archive_path: arc.archive_path.clone(),
+                    inner_dir: arc.inner_dir.clone(),
+                };
+                (formatted.clone(), Some((loc, formatted)))
+            }
+            _ => (
+                self.opposite_pane()
+                    .tab()
+                    .current_dir
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+            ),
+        };
         self.dialog = Some(ActiveDialog::CopyMove {
             is_move,
             sources,
+            source_archive,
             dest_dir,
+            dest_archive,
             policy: self.config.default_overwrite_policy,
             background: self.config.default_background_transfer,
         });
@@ -477,11 +659,23 @@ impl VeloCommandApp {
         let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
             return;
         };
-        if entry.is_parent || self.active_pane().tab().archive_ctx.is_some() {
+        if entry.is_parent {
             return;
         }
+        let archive_path = if let Some(arc) = self.active_pane().tab().archive_ctx.as_ref() {
+            if !archive::is_writable_archive(&arc.archive_path) {
+                self.status_message = self
+                    .t("Modifying this archive format is not supported.")
+                    .to_string();
+                return;
+            }
+            Some(arc.archive_path.clone())
+        } else {
+            None
+        };
         self.dialog = Some(ActiveDialog::RenameInPlace {
             target: entry.path,
+            archive_path,
             new_name: entry.name,
         });
     }
@@ -509,15 +703,31 @@ impl VeloCommandApp {
     }
 
     fn action_open_delete(&mut self, ctx: &egui::Context, permanent: bool) {
+        let archive_path = if let Some(arc) = self.active_pane().tab().archive_ctx.as_ref() {
+            if !archive::is_writable_archive(&arc.archive_path) {
+                self.status_message = self
+                    .t("Modifying this archive format is not supported.")
+                    .to_string();
+                return;
+            }
+            Some(arc.archive_path.clone())
+        } else {
+            None
+        };
         let paths: Vec<_> = self.active_pane().tab().target_entries().into_iter().map(FileTarget::from).collect();
         if paths.is_empty() {
             return;
         }
         self.snapshot_active_selection();
-        if !self.config.confirm_delete && !permanent {
+        if archive_path.is_none() && !self.config.confirm_delete && !permanent {
             self.run_delete(ctx, paths.into_iter().map(|target| target.path).collect(), false);
         } else {
-            self.dialog = Some(ActiveDialog::DeleteConfirm { paths, permanent });
+            let permanent = permanent || archive_path.is_some();
+            self.dialog = Some(ActiveDialog::DeleteConfirm {
+                paths,
+                archive_path,
+                permanent,
+            });
         }
     }
 
@@ -1304,10 +1514,8 @@ impl VeloCommandApp {
             }
             SelectUp | SelectDown | SelectLeft | SelectRight => unreachable!(),
             Activate => {
-                if let Some(file_path) = self.active_pane_mut().tab_mut().activate_current(sh, df) {
-                    macos_bridge::open_with_default_app(&file_path);
-                }
-                self.config_dirty = true;
+                let side = self.active_side;
+                self.activate_entry(ctx, side);
             }
             Parent => {
                 self.active_pane_mut().tab_mut().go_parent(sh, df);
@@ -1318,7 +1526,7 @@ impl VeloCommandApp {
                 .tab_mut()
                 .toggle_select_current(ctx, true),
             View => self.action_view_lister(ctx),
-            Edit => self.action_edit_external(),
+            Edit => self.action_edit_external(ctx),
             NewFile => self.action_open_new_file(),
             Copy => self.action_open_copy_move(false),
             Pack => self.action_open_pack(),
@@ -1417,7 +1625,7 @@ impl VeloCommandApp {
                     ui.close_menu();
                 }
                 if ui.button(self.shortcut_label(ctx, t("Edit"), ShortcutAction::Edit)).clicked() {
-                    self.action_edit_external();
+                    self.action_edit_external(ctx);
                     ui.close_menu();
                 }
                 if ui.button(self.shortcut_label(ctx, t("New File..."), ShortcutAction::NewFile)).clicked() {
@@ -2697,7 +2905,12 @@ impl VeloCommandApp {
                                 }
                                 if ui.button(t("Copy Full Path")).clicked() {
                                     if let Ok(mut cb) = arboard::Clipboard::new() {
-                                        let _ = cb.set_text(entry.path.to_string_lossy().into_owned());
+                                        let text = if let Some(ref arc) = self.pane_mut(side).tab().archive_ctx {
+                                            format!("{}/{}", arc.archive_path.display(), entry.path.display())
+                                        } else {
+                                            entry.path.to_string_lossy().into_owned()
+                                        };
+                                        let _ = cb.set_text(text);
                                     }
                                     ui.close_menu();
                                 }
@@ -2724,10 +2937,7 @@ impl VeloCommandApp {
                     } else if modifiers.command {
                         tab.toggle_select_current(ctx, false);
                     } else if dbl {
-                        if let Some(file_path) = tab.activate_current(sh, df) {
-                            macos_bridge::open_with_default_app(&file_path);
-                        }
-                        self.config_dirty = true;
+                        self.activate_entry(ctx, side);
                     }
                 }
 
@@ -2738,7 +2948,7 @@ impl VeloCommandApp {
             self.action_view_lister(ctx);
         }
         if trigger_edit {
-            self.action_edit_external();
+            self.action_edit_external(ctx);
         }
         if trigger_copy {
             self.action_open_copy_move(false);
@@ -3355,6 +3565,10 @@ impl VeloCommandApp {
         if let Some(n) = double_clicked {
             self.focus_file_pane(ctx, side);
             self.pane_mut(side).tab_mut().cursor = n;
+            if self.pane_mut(side).tab().archive_ctx.is_some() {
+                self.activate_entry(ctx, side);
+                return;
+            }
             let (is_dir, path, is_archive) = {
                 let tab = self.pane_mut(side).tab();
                 let Some(vis) = tab.visible_indices().get(n).copied() else {
@@ -3486,7 +3700,7 @@ impl VeloCommandApp {
         if self.config.show_function_keys {
             let actions: [(ShortcutAction, &str, fn(&mut Self, &egui::Context)); 6] = [
                 (ShortcutAction::View, "F3 View", Self::action_view_lister),
-                (ShortcutAction::Edit, "F4 Edit", |app, _| app.action_edit_external()),
+                (ShortcutAction::Edit, "F4 Edit", Self::action_edit_external),
                 (ShortcutAction::Copy, "F5 Copy", |app, _| app.action_open_copy_move(false)),
                 (ShortcutAction::Move, "F6 Move", |app, _| app.action_open_copy_move(true)),
                 (ShortcutAction::NewFolder, "F7 MkDir", |app, _| app.action_open_mkdir()),
@@ -3575,7 +3789,9 @@ impl VeloCommandApp {
             ActiveDialog::CopyMove {
                 is_move,
                 sources,
+                source_archive,
                 dest_dir,
+                dest_archive,
                 policy,
                 background,
             } => {
@@ -3603,12 +3819,25 @@ impl VeloCommandApp {
                         ui.horizontal(|ui| {
                             let go = confirm_button(ui, true, if *is_move { t("Move") } else { t("Copy") });
                             if go {
-                                let dst = PathBuf::from(dest_dir.trim());
+                                let trimmed_dest = dest_dir.trim();
+                                let dst = PathBuf::from(trimmed_dest);
+                                let effective_dest_archive = dest_archive
+                                    .as_ref()
+                                    .filter(|(_, initial)| trimmed_dest == initial.trim())
+                                    .map(|(loc, _)| loc.clone());
+                                let src_arc = source_archive.clone();
                                 let paths: Vec<_> = sources.iter().map(|target| target.path.clone()).collect();
                                 let kind = if *is_move { TransferKind::Move } else { TransferKind::Copy };
                                 let policy = *policy;
                                 if *background {
-                                    let id = self.transfers.enqueue(kind, paths, dst.clone(), policy);
+                                    let id = self.transfers.enqueue_with_archives(
+                                        kind,
+                                        paths,
+                                        src_arc,
+                                        dst.clone(),
+                                        effective_dest_archive,
+                                        policy,
+                                    );
                                     self.status_message = format!(
                                         "Queued background #{}: {} item(s) -> {}",
                                         id,
@@ -3618,14 +3847,28 @@ impl VeloCommandApp {
                                     self.log_op(self.status_message.clone());
                                     self.show_transfers = true;
                                 } else {
-                                    let label = if *is_move { "Moving files…" } else { "Copying files…" };
+                                    let label = if src_arc.is_some() && effective_dest_archive.is_none() {
+                                        "Extracting archive…"
+                                    } else if effective_dest_archive.is_some() {
+                                        "Updating archive…"
+                                    } else if *is_move {
+                                        "Moving files…"
+                                    } else {
+                                        "Copying files…"
+                                    };
                                     self.run_work(ctx, label, move |progress| {
-                                        match kind {
-                                            TransferKind::Move => operations::move_paths(&paths, &dst, policy),
-                                            TransferKind::Copy => operations::copy_paths_with_progress(
-                                                &paths, &dst, policy, &mut |update| { let _ = progress.send(update); },
-                                            ),
-                                        }
+                                        let mut cb = |update| {
+                                            let _ = progress.send(update);
+                                        };
+                                        run_transfer_with_progress(
+                                            kind,
+                                            &paths,
+                                            src_arc.as_ref(),
+                                            &dst,
+                                            effective_dest_archive.as_ref(),
+                                            policy,
+                                            Some(&mut cb),
+                                        )
                                     }, move |app, sum| {
                                         app.status_message = if let Some(error) = sum.errors.first() {
                                             format!("Completed with errors: {error}")
@@ -3652,7 +3895,7 @@ impl VeloCommandApp {
                     });
             }
 
-            ActiveDialog::RenameInPlace { target, new_name } => {
+            ActiveDialog::RenameInPlace { target, archive_path, new_name } => {
                 dialog_window(ctx, t("Rename In-Place..."))
                     .collapsible(false)
                     .resizable(false)
@@ -3662,13 +3905,33 @@ impl VeloCommandApp {
                         ui.horizontal(|ui| {
                             let ok = confirm_button(ui, true, t("OK"));
                             if ok {
-                                match operations::rename_single(target, new_name) {
-                                    Ok(_) => {
-                                        self.status_message = crate::i18n::message(self.lang, "Renamed to {0}", &[&(new_name).to_string()]);
-                                        self.log_op(self.status_message.clone());
-                                        need_refresh = true;
+                                if let Some(arc_path) = archive_path.clone() {
+                                    let old_internal = target.to_string_lossy().into_owned();
+                                    let updated = new_name.clone();
+                                    self.run_work(
+                                        ctx,
+                                        "Updating archive…",
+                                        move |_| archive::rename_archive_entry(&arc_path, &old_internal, &updated).map(|_| updated),
+                                        |app, result| {
+                                            match result {
+                                                Ok(name) => {
+                                                    app.status_message = crate::i18n::message(app.lang, "Renamed to {0}", &[&name]);
+                                                    app.log_op(app.status_message.clone());
+                                                    app.refresh_both();
+                                                }
+                                                Err(e) => app.status_message = e,
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    match operations::rename_single(target, new_name) {
+                                        Ok(_) => {
+                                            self.status_message = crate::i18n::message(self.lang, "Renamed to {0}", &[&(new_name).to_string()]);
+                                            self.log_op(self.status_message.clone());
+                                            need_refresh = true;
+                                        }
+                                        Err(e) => self.status_message = e,
                                     }
-                                    Err(e) => self.status_message = e,
                                 }
                                 keep_open = false;
                             }
@@ -3735,8 +3998,11 @@ impl VeloCommandApp {
                     });
             }
 
-            ActiveDialog::DeleteConfirm { paths, permanent } => {
-                let title = if *permanent {
+            ActiveDialog::DeleteConfirm { paths, archive_path, permanent } => {
+                let in_archive = archive_path.is_some();
+                let title = if in_archive {
+                    t("Delete from Archive")
+                } else if *permanent {
                     t("Delete Permanently")
                 } else {
                     t("Delete (Trash)")
@@ -3745,21 +4011,118 @@ impl VeloCommandApp {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(crate::i18n::message(lang, if *permanent { "Permanently delete {0} selected items?" } else { "Move {0} selected items to the Trash?" }, &[&paths.len().to_string()]));
+                        let prompt_key = if in_archive {
+                            "Delete {0} selected items from archive?"
+                        } else if *permanent {
+                            "Permanently delete {0} selected items?"
+                        } else {
+                            "Move {0} selected items to the Trash?"
+                        };
+                        ui.label(crate::i18n::message(lang, prompt_key, &[&paths.len().to_string()]));
                         target_list(ui, paths, lang, &self.palette);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            let action = if *permanent {
+                            let action = if in_archive {
+                                RichText::new(t("Delete")).color(ui.visuals().error_fg_color)
+                            } else if *permanent {
                                 RichText::new(t("Delete Permanently")).color(ui.visuals().error_fg_color)
                             } else {
                                 RichText::new(t("Move to Trash"))
                             };
                             if confirm_button(ui, true, action) {
-                                let targets = paths.iter().map(|target| target.path.clone()).collect();
-                                self.run_delete(ctx, targets, *permanent);
+                                if let Some(arc_path) = archive_path.clone() {
+                                    let internal_paths: Vec<String> = paths
+                                        .iter()
+                                        .map(|target| target.path.to_string_lossy().into_owned())
+                                        .collect();
+                                    self.run_work(
+                                        ctx,
+                                        "Updating archive…",
+                                        move |_| archive::delete_archive_entries(&arc_path, &internal_paths),
+                                        |app, result| {
+                                            match result {
+                                                Ok(removed) => {
+                                                    app.status_message = crate::i18n::message(
+                                                        app.lang,
+                                                        "Deleted {0} items from archive",
+                                                        &[&removed.to_string()],
+                                                    );
+                                                    app.log_op(app.status_message.clone());
+                                                    app.refresh_both();
+                                                }
+                                                Err(error) => {
+                                                    app.status_message = format!("Delete error: {error}");
+                                                }
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    let targets = paths.iter().map(|target| target.path.clone()).collect();
+                                    self.run_delete(ctx, targets, *permanent);
+                                }
                                 keep_open = false;
                             }
                             if ui.button(t("Cancel")).clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+
+            ActiveDialog::RepackArchiveFile {
+                edit_id,
+                archive_path,
+                internal_path,
+                display_name,
+                temp_file,
+            } => {
+                let arc_name = archive_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| archive_path.display().to_string());
+                dialog_window(ctx, t("Repack Archive"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(crate::i18n::message(
+                            lang,
+                            "The file \"{0}\" was modified. Repack it into \"{1}\"?",
+                            &[display_name, &arc_name],
+                        ));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if confirm_button(ui, true, t("Repack")) {
+                                self.sync_archive_edit_metadata(*edit_id);
+                                let arc_path = archive_path.clone();
+                                let internal = internal_path.clone();
+                                let src = temp_file.clone();
+                                let name = display_name.clone();
+                                let arc_label = arc_name.clone();
+                                self.run_work(
+                                    ctx,
+                                    "Updating archive…",
+                                    move |_| archive::update_archive_entry(&arc_path, &internal, &src),
+                                    move |app, result| {
+                                        match result {
+                                            Ok(()) => {
+                                                app.status_message = crate::i18n::message(
+                                                    app.lang,
+                                                    "Repacked {0} into {1}",
+                                                    &[&name, &arc_label],
+                                                );
+                                                app.log_op(app.status_message.clone());
+                                                app.refresh_both();
+                                            }
+                                            Err(error) => {
+                                                app.status_message = error;
+                                            }
+                                        }
+                                    },
+                                );
+                                keep_open = false;
+                            }
+                            if ui.button(t("Ignore")).clicked() {
+                                self.sync_archive_edit_metadata(*edit_id);
                                 keep_open = false;
                             }
                         });
@@ -5699,6 +6062,7 @@ fn scroll_to_visible_row(
 impl eframe::App for VeloCommandApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_work();
+        self.poll_archive_edits(ctx);
         if !self.delegate_attached {
             macos_bridge::attach_delegate_open_methods();
             self.delegate_attached = true;

@@ -8,6 +8,7 @@ use crate::core::multi_rename::{MultiRenameConfig, RenamePreviewItem};
 use crate::core::operations::OverwritePolicy;
 use crate::core::search::{SearchHit, SearchQuery};
 use crate::core::tools::FileChecksums;
+use crate::core::transfer::ArchiveLocation;
 use crate::i18n::{message, Lang};
 use crate::ui::icons::{file_icon_kind, paint_icon, IconKind};
 use crate::ui::remote::RemoteBrowser;
@@ -170,12 +171,15 @@ pub enum ActiveDialog {
     CopyMove {
         is_move: bool,
         sources: Vec<FileTarget>,
+        source_archive: Option<ArchiveLocation>,
         dest_dir: String,
+        dest_archive: Option<(ArchiveLocation, String)>,
         policy: OverwritePolicy,
         background: bool,
     },
     RenameInPlace {
         target: PathBuf,
+        archive_path: Option<PathBuf>,
         new_name: String,
     },
     NewFolder {
@@ -188,7 +192,15 @@ pub enum ActiveDialog {
     },
     DeleteConfirm {
         paths: Vec<FileTarget>,
+        archive_path: Option<PathBuf>,
         permanent: bool,
+    },
+    RepackArchiveFile {
+        edit_id: u64,
+        archive_path: PathBuf,
+        internal_path: String,
+        display_name: String,
+        temp_file: PathBuf,
     },
     SelectPattern {
         select: bool,

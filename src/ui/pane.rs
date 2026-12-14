@@ -35,6 +35,16 @@ pub struct ArchiveContext {
     pub inner_dir: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivatedEntry {
+    LocalFile(PathBuf),
+    ArchiveFile {
+        archive_path: PathBuf,
+        internal_path: String,
+        name: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct FileFilter {
     pattern: String,
@@ -633,8 +643,8 @@ impl TabState {
         }
     }
 
-    /// Enter directory, archive, or return file path to open externally.
-    pub fn activate_current(&mut self, show_hidden: bool, dirs_first: bool) -> Option<PathBuf> {
+    /// Enter directory, archive, or return file path / archive member to open externally.
+    pub fn activate_current(&mut self, show_hidden: bool, dirs_first: bool) -> Option<ActivatedEntry> {
         let entry = self.current_entry()?.clone();
         if entry.is_parent {
             self.go_parent(show_hidden, dirs_first);
@@ -645,8 +655,13 @@ impl TabState {
                 arc.inner_dir = entry.path.to_string_lossy().into_owned();
                 self.cursor = 0;
                 self.refresh(show_hidden, dirs_first);
+                return None;
             }
-            return None;
+            return Some(ActivatedEntry::ArchiveFile {
+                archive_path: arc.archive_path.clone(),
+                internal_path: entry.path.to_string_lossy().into_owned(),
+                name: entry.name,
+            });
         }
         if entry.is_dir {
             self.navigate_to(entry.path, show_hidden, dirs_first);
@@ -663,7 +678,7 @@ impl TabState {
             self.refresh(show_hidden, dirs_first);
             return None;
         }
-        Some(entry.path)
+        Some(ActivatedEntry::LocalFile(entry.path))
     }
 
     pub fn focus_by_name(&mut self, name: &str) {

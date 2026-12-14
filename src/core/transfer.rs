@@ -1,3 +1,4 @@
+use crate::core::archive;
 use crate::core::operations::{self, OpSummary, OverwritePolicy};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,11 +28,19 @@ pub enum TransferState {
 }
 
 #[derive(Debug, Clone)]
+pub struct ArchiveLocation {
+    pub archive_path: PathBuf,
+    pub inner_dir: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct TransferItem {
     pub id: u64,
     pub kind: TransferKind,
     pub sources: Vec<PathBuf>,
+    pub source_archive: Option<ArchiveLocation>,
     pub dest: PathBuf,
+    pub dest_archive: Option<ArchiveLocation>,
     pub policy: OverwritePolicy,
     pub state: TransferState,
     pub summary: Option<OpSummary>,
@@ -88,14 +97,7 @@ impl TransferQueue {
         thread::spawn(move || {
             while let Ok(job) = job_rx.recv() {
                 let _ = event_tx.send(TransferEvent::Started(job.id));
-                let summary = match job.kind {
-                    TransferKind::Copy => {
-                        operations::copy_paths(&job.sources, &job.dest, job.policy)
-                    }
-                    TransferKind::Move => {
-                        operations::move_paths(&job.sources, &job.dest, job.policy)
-                    }
-                };
+                let summary = run_transfer_job(&job);
                 let error = summary.errors.first().cloned();
                 let _ = event_tx.send(TransferEvent::Finished {
                     id: job.id,
@@ -120,13 +122,27 @@ impl TransferQueue {
         dest: PathBuf,
         policy: OverwritePolicy,
     ) -> u64 {
+        self.enqueue_with_archives(kind, sources, None, dest, None, policy)
+    }
+
+    pub fn enqueue_with_archives(
+        &mut self,
+        kind: TransferKind,
+        sources: Vec<PathBuf>,
+        source_archive: Option<ArchiveLocation>,
+        dest: PathBuf,
+        dest_archive: Option<ArchiveLocation>,
+        policy: OverwritePolicy,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let item = TransferItem {
             id,
             kind,
             sources,
+            source_archive,
             dest,
+            dest_archive,
             policy,
             state: TransferState::Queued,
             summary: None,
@@ -178,6 +194,119 @@ impl TransferQueue {
     }
 }
 
+pub(crate) fn run_transfer_with_progress(
+    kind: TransferKind,
+    sources: &[PathBuf],
+    source_archive: Option<&ArchiveLocation>,
+    dest: &std::path::Path,
+    dest_archive: Option<&ArchiveLocation>,
+    policy: OverwritePolicy,
+    report: Option<&mut dyn FnMut(operations::CopyProgress)>,
+) -> OpSummary {
+    match (source_archive, dest_archive) {
+        (None, None) => match kind {
+            TransferKind::Move => operations::move_paths(sources, dest, policy),
+            TransferKind::Copy => match report {
+                Some(cb) => operations::copy_paths_with_progress(sources, dest, policy, cb),
+                None => operations::copy_paths(sources, dest, policy),
+            },
+        },
+        (Some(src_arc), None) => {
+            let internal_paths: Vec<String> = sources
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let mut summary = archive::extract_archive_entries_with_progress(
+                &src_arc.archive_path,
+                &src_arc.inner_dir,
+                &internal_paths,
+                dest,
+                policy,
+                report,
+            );
+            if kind == TransferKind::Move && summary.errors.is_empty() && summary.skipped == 0 {
+                if let Err(e) =
+                    archive::delete_archive_entries(&src_arc.archive_path, &internal_paths)
+                {
+                    summary.errors.push(e);
+                }
+            }
+            summary
+        }
+        (None, Some(dst_arc)) => {
+            let mut summary = archive::add_paths_to_archive_with_progress(
+                &dst_arc.archive_path,
+                &dst_arc.inner_dir,
+                sources,
+                policy,
+                report,
+            );
+            if kind == TransferKind::Move && summary.errors.is_empty() && summary.skipped == 0 {
+                let del = operations::delete_paths(sources, true);
+                summary.errors.extend(del.errors);
+            }
+            summary
+        }
+        (Some(src_arc), Some(dst_arc)) => {
+            let staging = match tempfile::Builder::new().prefix("velocommand-xarc-").tempdir() {
+                Ok(d) => d,
+                Err(e) => {
+                    let mut s = OpSummary::default();
+                    s.errors.push(format!("Create temp dir: {}", e));
+                    return s;
+                }
+            };
+            let internal_paths: Vec<String> = sources
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let extract_sum = archive::extract_archive_entries(
+                &src_arc.archive_path,
+                &src_arc.inner_dir,
+                &internal_paths,
+                staging.path(),
+                OverwritePolicy::Overwrite,
+            );
+            if !extract_sum.errors.is_empty() {
+                return extract_sum;
+            }
+            let staged: Vec<PathBuf> = std::fs::read_dir(staging.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            let mut summary = archive::add_paths_to_archive_with_progress(
+                &dst_arc.archive_path,
+                &dst_arc.inner_dir,
+                &staged,
+                policy,
+                report,
+            );
+            if kind == TransferKind::Move && summary.errors.is_empty() && summary.skipped == 0 {
+                if let Err(e) =
+                    archive::delete_archive_entries(&src_arc.archive_path, &internal_paths)
+                {
+                    summary.errors.push(e);
+                }
+            }
+            summary
+        }
+    }
+}
+
+fn run_transfer_job(job: &TransferItem) -> OpSummary {
+    run_transfer_with_progress(
+        job.kind,
+        &job.sources,
+        job.source_archive.as_ref(),
+        &job.dest,
+        job.dest_archive.as_ref(),
+        job.policy,
+        None,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +346,66 @@ mod tests {
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"queued copy");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queued_archive_extract_move_and_add_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("one.txt"), b"from archive").unwrap();
+        fs::write(src.join("two.txt"), b"stays in archive").unwrap();
+
+        let arc = dir.path().join("bundle.zip");
+        archive::pack_files(&[src.clone()], &arc, archive::ArchiveFormat::Zip).unwrap();
+
+        let mut queue = TransferQueue::new();
+        // Move one.txt out of archive into dst
+        queue.enqueue_with_archives(
+            TransferKind::Move,
+            vec![PathBuf::from("src/one.txt")],
+            Some(ArchiveLocation {
+                archive_path: arc.clone(),
+                inner_dir: "src".to_string(),
+            }),
+            dst.clone(),
+            None,
+            OverwritePolicy::Overwrite,
+        );
+        // Copy a local file into archive/src
+        let added = dir.path().join("extra.txt");
+        fs::write(&added, b"added via queue").unwrap();
+        queue.enqueue_with_archives(
+            TransferKind::Copy,
+            vec![added],
+            None,
+            arc.clone(),
+            Some(ArchiveLocation {
+                archive_path: arc.clone(),
+                inner_dir: "src".to_string(),
+            }),
+            OverwritePolicy::Overwrite,
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while queue.poll() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!queue.is_busy());
+        assert_eq!(queue.items()[0].state, TransferState::Completed);
+        assert_eq!(queue.items()[1].state, TransferState::Completed);
+
+        assert_eq!(fs::read_to_string(dst.join("one.txt")).unwrap(), "from archive");
+        assert!(archive::read_archive_entry(&arc, "src/one.txt", 1024).is_err());
+        assert_eq!(
+            archive::read_archive_entry(&arc, "src/two.txt", 1024).unwrap(),
+            b"stays in archive"
+        );
+        assert_eq!(
+            archive::read_archive_entry(&arc, "src/extra.txt", 1024).unwrap(),
+            b"added via queue"
+        );
     }
 }
