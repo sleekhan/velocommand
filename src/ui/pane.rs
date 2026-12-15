@@ -1081,13 +1081,19 @@ impl PaneState {
     }
 
     pub fn close_active_tab(&mut self) {
-        if self.tabs.len() <= 1 || self.tab().locked {
-            return;
+        self.close_tab(self.active_tab);
+    }
+
+    pub fn close_tab(&mut self, index: usize) -> bool {
+        if self.tabs.len() <= 1 || self.tabs.get(index).is_none_or(|tab| tab.locked) {
+            return false;
         }
-        self.tabs.remove(self.active_tab);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        self.tabs.remove(index);
+        if index < self.active_tab {
+            self.active_tab -= 1;
         }
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        true
     }
 
     pub fn refresh_all(&mut self, show_hidden: bool, dirs_first: bool) {

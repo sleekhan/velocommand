@@ -2300,6 +2300,7 @@ impl VeloCommandApp {
         let df = self.config.dirs_first;
         let font_size = self.config.font_size;
         let newtab_tip = self.shortcut_label(ctx, t("New Tab"), ShortcutAction::NewTab);
+        let close_tab_tip = t("Close Tab");
         let back_tip = self.shortcut_label(ctx, t("Back"), ShortcutAction::Back);
         let forward_tip = self.shortcut_label(ctx, t("Forward"), ShortcutAction::Forward);
         let parent_tip = self.shortcut_label(ctx, t("Parent"), ShortcutAction::Parent);
@@ -2387,24 +2388,51 @@ impl VeloCommandApp {
                 let mut mark_dirty = false;
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let pane = self.pane_mut(side);
                     let tab_count = pane.tabs.len();
-                    for (idx, t) in pane.tabs.iter().enumerate() {
-                        let sel = idx == pane.active_tab;
-                        let lbl = t.title(lang);
-                        let resp = ui.selectable_label(sel, RichText::new(lbl).small());
-                        if resp.clicked() {
-                            switch_tab = Some(idx);
-                            activate_this_side = true;
-                        }
-                        if tab_count > 1 && !t.locked && sel {
-                            if ui.small_button("×").clicked() {
-                                close_tab_idx = Some(idx);
-                            }
-                        }
-                    }
-                    if ui.small_button("+").on_hover_text(&newtab_tip).clicked() {
+                    let add_button_size = egui::vec2(24.0, 24.0);
+                    let strip_width =
+                        (ui.available_width() - add_button_size.x - ui.spacing().item_spacing.x)
+                            .max(0.0);
+                    let title_width = (strip_width - 36.0).clamp(24.0, 156.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("directory_tabs")
+                        .max_width(strip_width)
+                        .min_scrolled_width(0.0)
+                        .show(ui, |ui| {
+                            let selection_id = ui.id().with("active_tab");
+                            let active_changed = ui.data_mut(|data| {
+                                let previous = data.get_temp::<usize>(selection_id);
+                                data.insert_temp(selection_id, pane.active_tab);
+                                previous != Some(pane.active_tab)
+                            });
+                            ui.horizontal(|ui| {
+                                for (index, tab) in pane.tabs.iter().enumerate() {
+                                    let selected = index == pane.active_tab;
+                                    let close_tip =
+                                        (tab_count > 1 && !tab.locked).then_some(close_tab_tip);
+                                    let (rect, select, close) = directory_tab_button(
+                                        ui, &tab.title(lang), selected, close_tip, title_width, &pal,
+                                    );
+                                    if selected && active_changed {
+                                        ui.scroll_to_rect(rect, None);
+                                    }
+                                    if select {
+                                        switch_tab = Some(index);
+                                        activate_this_side = true;
+                                    }
+                                    if close {
+                                        close_tab_idx = Some(index);
+                                    }
+                                }
+                            });
+                        });
+                    if ui
+                        .add_sized(add_button_size, egui::Button::new("+"))
+                        .on_hover_text(&newtab_tip)
+                        .clicked()
+                    {
                         add_tab = true;
                         activate_this_side = true;
                     }
@@ -2417,13 +2445,7 @@ impl VeloCommandApp {
                         mark_dirty = true;
                     }
                     if let Some(i) = close_tab_idx {
-                        if pane.tabs.len() > 1 && !pane.tabs[i].locked {
-                            pane.tabs.remove(i);
-                            if pane.active_tab >= pane.tabs.len() {
-                                pane.active_tab = pane.tabs.len() - 1;
-                            }
-                            mark_dirty = true;
-                        }
+                        mark_dirty |= pane.close_tab(i);
                     }
                     if add_tab {
                         let dir = pane.tab().current_dir.clone();
@@ -5955,6 +5977,72 @@ impl VeloCommandApp {
     }
 }
 
+fn directory_tab_button(
+    ui: &mut egui::Ui,
+    title: &str,
+    selected: bool,
+    close_tip: Option<&str>,
+    title_width: f32,
+    palette: &ThemePalette,
+) -> (egui::Rect, bool, bool) {
+    let (fill, fg) = if selected {
+        (palette.active_header_bg, palette.active_header_fg)
+    } else {
+        (palette.inactive_header_bg, palette.inactive_header_fg)
+    };
+    let mut tab = egui::Frame::none()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .rounding(6.0)
+        .inner_margin(egui::Margin::symmetric(4.0, 2.0))
+        .begin(ui);
+    let (label, close) = tab
+        .content_ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let label = ui
+                .scope(|ui| {
+                    ui.set_max_width(title_width);
+                    let text = RichText::new(title).small().color(fg);
+                    let text = if selected { text.strong() } else { text };
+                    ui.add(
+                        egui::Button::new(text)
+                            .frame(false)
+                            .truncate()
+                            .min_size(egui::vec2(22.0, 20.0)),
+                    )
+                })
+                .inner
+                .on_hover_text(title);
+            let close = close_tip.map(|tip| {
+                let visuals = &mut ui.visuals_mut().widgets;
+                visuals.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                visuals.inactive.bg_stroke = Stroke::NONE;
+                visuals.hovered.weak_bg_fill = fill.lerp_to_gamma(fg, 0.16);
+                visuals.active.weak_bg_fill = fill.lerp_to_gamma(fg, 0.26);
+                ui.add_sized(
+                    [20.0, 20.0],
+                    egui::Button::new(RichText::new("×").size(15.0).color(fg)).rounding(4.0),
+                )
+                .on_hover_text(tip)
+            });
+            (label, close)
+        })
+        .inner;
+    if !selected && label.hovered() {
+        tab.frame.fill = fill.lerp_to_gamma(fg, 0.08);
+    }
+    if selected || label.has_focus() {
+        tab.frame.stroke = Stroke::new(1.0_f32, palette.accent);
+    }
+    let rect = tab.end(ui).rect;
+    (
+        rect,
+        label.clicked(),
+        close.is_some_and(|button| button.clicked()),
+    )
+}
+
 fn menu_bar_button(
     ui: &mut egui::Ui,
     title: &str,
@@ -6396,6 +6484,81 @@ impl eframe::App for VeloCommandApp {
 mod tests {
     use super::*;
     use crate::ui::theme::palette_by_name;
+
+    #[test]
+    fn directory_tabs_contain_their_close_buttons_and_keep_the_selected_tab() {
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut config = AppConfig {
+            auto_check_updates: false,
+            left_active_tab: 1,
+            ..Default::default()
+        };
+        let saved_tab = config.left_tabs[0].clone();
+        config.left_tabs = ["first", "current", "locked"]
+            .map(|name| {
+                let path = fixture.path().join(name);
+                fs::create_dir(&path).unwrap();
+                crate::storage::config::SavedTab {
+                    path,
+                    locked: name == "locked",
+                    ..saved_tab.clone()
+                }
+            })
+            .to_vec();
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        let inactive_fill = app.palette.inactive_header_bg;
+        let active_fill = app.palette.active_header_bg;
+        let frame = |app: &mut VeloCommandApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_pane(ctx, ui, PaneSide::Left);
+                    });
+                },
+            )
+        };
+        let output = frame(&mut app, vec![]);
+        let centers = |label| {
+            output.shapes.iter().filter_map(move |shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+        };
+        let close_buttons: Vec<_> = centers("×").collect();
+        assert_eq!(close_buttons.len(), 2);
+        for (title, fill, close) in [
+            ("first", inactive_fill, close_buttons[0]),
+            ("current", active_fill, close_buttons[1]),
+        ] {
+            let label = centers(title).next().unwrap();
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Rect(rect)
+                    if rect.fill == fill && rect.rect.contains(label) && rect.rect.contains(close)
+            )));
+        }
+
+        let close = close_buttons[0];
+        let pointer_button = |pressed| egui::Event::PointerButton {
+            pos: close,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut app, vec![egui::Event::PointerMoved(close), pointer_button(true)]);
+        let _ = frame(&mut app, vec![pointer_button(false)]);
+        assert_eq!(app.left.tabs.len(), 2);
+        assert_eq!(app.left.active_tab, 0);
+        assert_eq!(app.left.tab().current_dir, fixture.path().join("current"));
+        assert!(app.left.tabs[1].locked);
+    }
 
     #[test]
     fn menu_shortcuts_open_switch_and_close_the_top_level_menus() {
