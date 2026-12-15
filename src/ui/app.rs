@@ -1693,6 +1693,7 @@ impl VeloCommandApp {
         .map(|action| {
             (
                 menu_to_toggle.map(|target| target == action),
+                action.menu_key_label(&self.config.shortcuts),
                 action.caption(ctx, &self.config.shortcuts),
             )
         });
@@ -2380,63 +2381,125 @@ impl VeloCommandApp {
             .show(ui, |ui| {
                 let content_width = ui.available_width();
 
-                // 1. Tab Bar
+                // 1. Classic Folder Tab Bar
                 let mut switch_tab: Option<usize> = None;
                 let mut close_tab_idx: Option<usize> = None;
                 let mut add_tab = false;
                 let mut activate_this_side = false;
                 let mut mark_dirty = false;
+                let mut active_tab_rect: Option<egui::Rect> = None;
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let pane = self.pane_mut(side);
-                    let tab_count = pane.tabs.len();
-                    let add_button_size = egui::vec2(24.0, 24.0);
-                    let strip_width =
-                        (ui.available_width() - add_button_size.x - ui.spacing().item_spacing.x)
-                            .max(0.0);
-                    let title_width = (strip_width - 36.0).clamp(24.0, 156.0);
-                    egui::ScrollArea::horizontal()
-                        .id_salt("directory_tabs")
-                        .max_width(strip_width)
-                        .min_scrolled_width(0.0)
-                        .show(ui, |ui| {
-                            let selection_id = ui.id().with("active_tab");
-                            let active_changed = ui.data_mut(|data| {
-                                let previous = data.get_temp::<usize>(selection_id);
-                                data.insert_temp(selection_id, pane.active_tab);
-                                previous != Some(pane.active_tab)
+                const TAB_HEIGHT: f32 = 26.0;
+                let strip_top = ui.cursor().top();
+                let strip_left = ui.cursor().left();
+                let strip_baseline_y = strip_top + TAB_HEIGHT;
+
+                // Draw the full-width bottom baseline first; the active tab will paint cleanly over it.
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(strip_left, strip_baseline_y - 0.5),
+                        egui::pos2(strip_left + content_width, strip_baseline_y - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, pal.border),
+                );
+
+                let prev_item_spacing = ui.spacing().item_spacing;
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_width, TAB_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::BOTTOM),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let pane = self.pane_mut(side);
+                        let tab_count = pane.tabs.len();
+                        let add_button_size = egui::vec2(26.0, TAB_HEIGHT);
+                        let strip_width = (content_width - add_button_size.x - 4.0).max(0.0);
+                        let max_tab_width = (strip_width / (tab_count.max(1) as f32).min(4.0))
+                            .clamp(72.0, 172.0);
+
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("directory_tabs", side))
+                            .max_width(strip_width)
+                            .max_height(TAB_HEIGHT)
+                            .min_scrolled_width(0.0)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                let selection_id = ui.id().with("active_tab");
+                                let active_changed = ui.data_mut(|data| {
+                                    let previous = data.get_temp::<usize>(selection_id);
+                                    data.insert_temp(selection_id, pane.active_tab);
+                                    previous != Some(pane.active_tab)
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (index, tab) in pane.tabs.iter().enumerate() {
+                                        let selected = index == pane.active_tab;
+                                        let close_tip = (tab_count > 1 && !tab.locked)
+                                            .then_some(close_tab_tip);
+                                        let (rect, select, close) = directory_tab_button(
+                                            ui,
+                                            &tab.title(lang),
+                                            selected,
+                                            is_active,
+                                            close_tip,
+                                            max_tab_width,
+                                            TAB_HEIGHT,
+                                            &pal,
+                                        );
+                                        if selected {
+                                            active_tab_rect = Some(rect);
+                                            if active_changed {
+                                                ui.scroll_to_rect(rect, None);
+                                            }
+                                        }
+                                        if select {
+                                            switch_tab = Some(index);
+                                            activate_this_side = true;
+                                        }
+                                        if close {
+                                            close_tab_idx = Some(index);
+                                        }
+                                    }
+                                });
                             });
-                            ui.horizontal(|ui| {
-                                for (index, tab) in pane.tabs.iter().enumerate() {
-                                    let selected = index == pane.active_tab;
-                                    let close_tip =
-                                        (tab_count > 1 && !tab.locked).then_some(close_tab_tip);
-                                    let (rect, select, close) = directory_tab_button(
-                                        ui, &tab.title(lang), selected, close_tip, title_width, &pal,
-                                    );
-                                    if selected && active_changed {
-                                        ui.scroll_to_rect(rect, None);
-                                    }
-                                    if select {
-                                        switch_tab = Some(index);
-                                        activate_this_side = true;
-                                    }
-                                    if close {
-                                        close_tab_idx = Some(index);
-                                    }
-                                }
-                            });
-                        });
-                    if ui
-                        .add_sized(add_button_size, egui::Button::new("+"))
-                        .on_hover_text(&newtab_tip)
-                        .clicked()
-                    {
-                        add_tab = true;
-                        activate_this_side = true;
-                    }
-                });
+
+                        // Crisp '+' button aligned to the exact same TAB_HEIGHT & baseline
+                        let (add_rect, add_resp) =
+                            ui.allocate_exact_size(add_button_size, Sense::click());
+                        if ui.is_rect_visible(add_rect) {
+                            let p = ui.painter();
+                            let icon_rect =
+                                egui::Rect::from_center_size(add_rect.center(), egui::vec2(20.0, 20.0));
+                            if add_resp.is_pointer_button_down_on() {
+                                p.rect_filled(
+                                    icon_rect,
+                                    4.0,
+                                    pal.inactive_header_bg.lerp_to_gamma(pal.file_fg, 0.18),
+                                );
+                            } else if add_resp.hovered() {
+                                p.rect_filled(
+                                    icon_rect,
+                                    4.0,
+                                    pal.inactive_header_bg.lerp_to_gamma(pal.file_fg, 0.10),
+                                );
+                            }
+                            let c = add_rect.center();
+                            let fg = if add_resp.hovered() {
+                                pal.file_fg
+                            } else {
+                                pal.muted_fg
+                            };
+                            let plus_stroke = Stroke::new(1.4_f32, fg);
+                            p.line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)], plus_stroke);
+                            p.line_segment([egui::pos2(c.x, c.y - 4.5), egui::pos2(c.x, c.y + 4.5)], plus_stroke);
+                        }
+                        if add_resp.on_hover_text(&newtab_tip).clicked() {
+                            add_tab = true;
+                            activate_this_side = true;
+                        }
+                    },
+                );
 
                 {
                     let pane = self.pane_mut(side);
@@ -2454,14 +2517,21 @@ impl VeloCommandApp {
                     }
                 }
 
-                // 2. Path Header Bar
+                // 2. Path Header Bar (connects seamlessly under the classic tab strip)
                 let hdr_fg = pal.inactive_header_fg;
 
                 egui::Frame::none()
                     .fill(pal.inactive_header_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(egui::Margin::symmetric(6.0, 3.0))
-                    .rounding(7.0)
+                    .rounding(egui::Rounding {
+                        nw: 0.0,
+                        ne: 0.0,
+                        sw: 6.0,
+                        se: 6.0,
+                    })
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = prev_item_spacing.y;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             let tab = self.pane_mut(side).tab_mut();
@@ -2563,6 +2633,23 @@ impl VeloCommandApp {
                             }
                         });
                     });
+
+                // Erase the 1px border seam directly under the active tab so it merges into the header bar.
+                if let Some(tr_rect) = active_tab_rect {
+                    let seam_left = (tr_rect.left() + 1.0).max(strip_left + 1.0);
+                    let seam_right = (tr_rect.right() - 1.0).min(strip_left + content_width - 1.0);
+                    if seam_right > seam_left {
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(seam_left, strip_baseline_y),
+                                egui::pos2(seam_right, strip_baseline_y),
+                            ],
+                            Stroke::new(2.5_f32, pal.inactive_header_bg),
+                        );
+                    }
+                }
+                ui.spacing_mut().item_spacing.y = prev_item_spacing.y;
+                ui.add_space(4.0);
 
                 if let Some(mode) = view_mode_target {
                     self.pane_mut(side).tab_mut().set_view_mode(mode);
@@ -5981,72 +6068,190 @@ fn directory_tab_button(
     ui: &mut egui::Ui,
     title: &str,
     selected: bool,
+    pane_active: bool,
     close_tip: Option<&str>,
-    title_width: f32,
+    max_width: f32,
+    height: f32,
     palette: &ThemePalette,
 ) -> (egui::Rect, bool, bool) {
-    let (fill, fg) = if selected {
-        (palette.active_header_bg, palette.active_header_fg)
+    let font_id = egui::FontId::proportional(12.0);
+    let left_pad = 10.0;
+    let right_pad = if close_tip.is_some() { 6.0 } else { 10.0 };
+    let close_size = 16.0;
+    let close_gap = if close_tip.is_some() { 6.0 } else { 0.0 };
+    let close_reserve = if close_tip.is_some() {
+        close_size + close_gap
     } else {
-        (palette.inactive_header_bg, palette.inactive_header_fg)
+        0.0
     };
-    let mut tab = egui::Frame::none()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .rounding(6.0)
-        .inner_margin(egui::Margin::symmetric(4.0, 2.0))
-        .begin(ui);
-    let (label, close) = tab
-        .content_ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let label = ui
-                .scope(|ui| {
-                    ui.set_max_width(title_width);
-                    let text = RichText::new(title).small().color(fg);
-                    let text = if selected { text.strong() } else { text };
-                    ui.add(
-                        egui::Button::new(text)
-                            .frame(false)
-                            .truncate()
-                            .min_size(egui::vec2(22.0, 20.0)),
-                    )
-                })
-                .inner
-                .on_hover_text(title);
-            let close = close_tip.map(|tip| {
-                let visuals = &mut ui.visuals_mut().widgets;
-                visuals.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                visuals.inactive.bg_stroke = Stroke::NONE;
-                visuals.hovered.weak_bg_fill = fill.lerp_to_gamma(fg, 0.16);
-                visuals.active.weak_bg_fill = fill.lerp_to_gamma(fg, 0.26);
-                ui.add_sized(
-                    [20.0, 20.0],
-                    egui::Button::new(RichText::new("×").size(15.0).color(fg)).rounding(4.0),
-                )
-                .on_hover_text(tip)
+
+    let text_max_w = (max_width - left_pad - right_pad - close_reserve).max(24.0);
+
+    // Measure natural text width so short tabs stay compact and long tabs truncate cleanly.
+    let measured = ui.fonts(|f| {
+        f.layout_no_wrap(title.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let tab_w = (left_pad + measured.min(text_max_w) + close_reserve + right_pad)
+        .clamp(60.0, max_width);
+    let avail_text_w = (tab_w - left_pad - right_pad - close_reserve).max(16.0);
+
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(tab_w, height), Sense::click());
+
+    let close_rect = close_tip.map(|_| {
+        egui::Rect::from_center_size(
+            egui::pos2(rect.right() - right_pad - close_size * 0.5, rect.center().y),
+            egui::vec2(close_size, close_size),
+        )
+    });
+
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let close_hovered = close_rect.is_some_and(|cr| pointer_pos.is_some_and(|p| cr.contains(p)));
+    let tab_hovered = response.hovered();
+
+    let close_clicked = if let Some(cr) = close_rect {
+        let clicked_inside = response.clicked()
+            && ui.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| cr.contains(p))
             });
-            (label, close)
-        })
-        .inner;
-    if !selected && label.hovered() {
-        tab.frame.fill = fill.lerp_to_gamma(fg, 0.08);
+        clicked_inside || response.middle_clicked()
+    } else {
+        false
+    };
+    let select_clicked = response.clicked() && !close_clicked;
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let rounding = egui::Rounding {
+            nw: 5.0,
+            ne: 5.0,
+            sw: 0.0,
+            se: 0.0,
+        };
+
+        let fill = if selected {
+            palette.inactive_header_bg
+        } else if tab_hovered {
+            palette.panel_bg.lerp_to_gamma(palette.inactive_header_bg, 0.55)
+        } else {
+            palette.panel_bg.lerp_to_gamma(palette.inactive_header_bg, 0.22)
+        };
+
+        let fg = if selected {
+            if pane_active {
+                palette.file_fg
+            } else {
+                palette.inactive_header_fg.lerp_to_gamma(palette.file_fg, 0.65)
+            }
+        } else if tab_hovered {
+            palette.inactive_header_fg.lerp_to_gamma(palette.file_fg, 0.45)
+        } else {
+            palette.muted_fg
+        };
+
+        // Tab fill
+        p.rect_filled(rect, rounding, fill);
+
+        // Classic folder-tab border (left, top, right — open at bottom for active tab)
+        let border_col = if selected {
+            palette.border
+        } else {
+            Color32::from_rgba_unmultiplied(
+                palette.border.r(),
+                palette.border.g(),
+                palette.border.b(),
+                135,
+            )
+        };
+        let border_stroke = Stroke::new(1.0_f32, border_col);
+        p.rect_stroke(rect, rounding, border_stroke);
+
+        if selected {
+            // Erase the bottom border so active tab connects seamlessly to the path bar below.
+            p.line_segment(
+                [
+                    egui::pos2(rect.left() + 1.0, rect.bottom() - 0.5),
+                    egui::pos2(rect.right() - 1.0, rect.bottom() - 0.5),
+                ],
+                Stroke::new(2.0_f32, fill),
+            );
+            // Crisp top accent bar for the active tab (stronger on active pane).
+            let accent_col = if pane_active {
+                palette.accent
+            } else {
+                palette.accent.lerp_to_gamma(palette.border, 0.55)
+            };
+            p.line_segment(
+                [
+                    egui::pos2(rect.left() + 3.0, rect.top() + 1.25),
+                    egui::pos2(rect.right() - 3.0, rect.top() + 1.25),
+                ],
+                Stroke::new(2.0_f32, accent_col),
+            );
+        }
+
+        // Vertically centered truncated title
+        let mut job = egui::text::LayoutJob::single_section(
+            title.to_owned(),
+            egui::TextFormat {
+                font_id,
+                color: fg,
+                ..Default::default()
+            },
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: avail_text_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let text_pos = egui::pos2(
+            rect.left() + left_pad,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, fg);
+
+        // Vertically centered crisp vector '×' close button
+        if let Some(cr) = close_rect {
+            if close_hovered {
+                p.circle_filled(
+                    cr.center(),
+                    7.5,
+                    fill.lerp_to_gamma(palette.file_fg, 0.16),
+                );
+            }
+            let x_col = if close_hovered {
+                palette.file_fg
+            } else {
+                fg.lerp_to_gamma(fill, 0.25)
+            };
+            p.text(
+                cr.center(),
+                egui::Align2::CENTER_CENTER,
+                "×",
+                egui::FontId::proportional(13.0),
+                x_col,
+            );
+        }
     }
-    if selected || label.has_focus() {
-        tab.frame.stroke = Stroke::new(1.0_f32, palette.accent);
+
+    if let Some(tip) = close_tip.filter(|_| close_hovered) {
+        response.on_hover_text(tip);
+    } else {
+        response.on_hover_text(title);
     }
-    let rect = tab.end(ui).rect;
-    (
-        rect,
-        label.clicked(),
-        close.is_some_and(|button| button.clicked()),
-    )
+
+    (rect, select_clicked, close_clicked)
 }
 
 fn menu_bar_button(
     ui: &mut egui::Ui,
     title: &str,
-    (keyboard_target, shortcut): (Option<bool>, String),
+    (keyboard_target, menu_key, shortcut): (Option<bool>, Option<&str>, String),
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     use egui::menu::{BarState, MenuResponse, MenuRoot};
@@ -6054,7 +6259,11 @@ fn menu_bar_button(
     let bar_id = ui.id();
     let mut state = BarState::load(ui.ctx(), bar_id);
     let was_open = state.as_ref().is_some_and(|root| root.id == ui.next_auto_id());
-    let mut button = egui::Button::new(title);
+    let display_title = match menu_key {
+        Some(key) if !key.is_empty() => format!("{title}({key})"),
+        _ => title.to_owned(),
+    };
+    let mut button = egui::Button::new(display_title);
     if keyboard_target.map_or(was_open, |target| target && !was_open) {
         let visuals = &ui.visuals().widgets.open;
         button = button.fill(visuals.weak_bg_fill).stroke(visuals.bg_stroke);
@@ -6507,8 +6716,11 @@ mod tests {
             })
             .to_vec();
         let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
-        let inactive_fill = app.palette.inactive_header_bg;
-        let active_fill = app.palette.active_header_bg;
+        let inactive_fill = app
+            .palette
+            .panel_bg
+            .lerp_to_gamma(app.palette.inactive_header_bg, 0.22);
+        let active_fill = app.palette.inactive_header_bg;
         let frame = |app: &mut VeloCommandApp, events| {
             ctx.run(
                 egui::RawInput {
@@ -6539,6 +6751,7 @@ mod tests {
             ("current", active_fill, close_buttons[1]),
         ] {
             let label = centers(title).next().unwrap();
+            assert!((label.y - close.y).abs() <= 2.0);
             assert!(output.shapes.iter().any(|shape| matches!(
                 &shape.shape, egui::Shape::Rect(rect)
                     if rect.fill == fill && rect.rect.contains(label) && rect.rect.contains(close)

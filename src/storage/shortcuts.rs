@@ -162,6 +162,12 @@ impl ShortcutAction {
             .map_or_else(String::new, |shortcut| ctx.format_shortcut(&shortcut))
     }
 
+    pub(crate) fn menu_key_label(self, mappings: &ShortcutMappings) -> Option<&'static str> {
+        self.shortcuts(mappings)
+            .find(|shortcut| custom_action(mappings, *shortcut).is_none_or(|action| action == self))
+            .map(|shortcut| shortcut.logical_key.name())
+    }
+
     pub(crate) fn caption(self, ctx: &Context, mappings: &ShortcutMappings) -> String {
         self.shortcuts(mappings)
             .filter(|shortcut| {
