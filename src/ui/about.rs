@@ -1,6 +1,6 @@
 use crate::i18n::{tr, Lang};
 use crate::storage::shortcuts::{ShortcutAction, ShortcutMappings};
-use crate::ui::dialogs::dialog_window;
+use crate::ui::dialogs::{dialog_buttons, dialog_window};
 use crate::ui::theme::ThemePalette;
 use egui::{Context, RichText, TextureHandle};
 
@@ -79,8 +79,7 @@ pub(super) fn show(
                         ui.end_row();
                     }
                 });
-            ui.separator();
-            ui.horizontal(|ui| {
+            dialog_buttons(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button(t("Close")).clicked();
                     check_for_updates = ui.button(t("Check for Updates…")).clicked();

@@ -75,6 +75,7 @@ Command	명령	コマンド	命令	命令
 Command Output	명령 출력	コマンド出力	命令输出	命令輸出
 Command exited with {0}	명령 종료: {0}	コマンドが {0} で終了しました	命令已退出：{0}	命令已退出：{0}
 Commands	명령	コマンド	命令	命令
+Commands menu	명령 메뉴	コマンドメニュー	命令菜单	命令選單
 Commands run in the active directory. Use $PWD or relative paths.	명령은 현재 폴더에서 실행됩니다. $PWD 또는 상대 경로를 사용하세요.	コマンドは現在のフォルダーで実行されます。$PWD または相対パスを使用できます。	命令在当前文件夹中运行。可使用 $PWD 或相对路径。	命令在當前資料夾中運行。可使用 $PWD 或相對路徑。
 Comment removed for {0}	{0}의 설명을 제거했습니다	{0} のコメントを削除しました	已移除 {0} 的备注	已移除 {0} 的備注
 Comment saved for {0}	{0}의 설명을 저장했습니다	{0} のコメントを保存しました	已保存 {0} 的备注	已儲存 {0} 的備注
@@ -86,6 +87,7 @@ Compare By Content...	내용 비교…	内容を比較…	按内容比较…	按
 Compare Directories (Mark Newer)	폴더 비교 (새 파일 선택)	フォルダーを比較して新しいファイルを選択	比较文件夹并选中较新的文件	比較資料夾並選取較新的檔案
 Completed	완료	完了	已完成	已完成
 Configuration	설정	設定	设置	設定
+Configuration menu	설정 메뉴	設定メニュー	设置菜单	設定選單
 Confirm before moving to Trash	휴지통으로 이동하기 전에 확인	ゴミ箱に移動する前に確認	移到废纸篓前确认	移到廢紙簍前確認
 Connect	연결	接続	连接	連接
 Connect in Finder, then refresh the volume bar.	Finder에서 연결한 뒤 볼륨 표시줄을 새로고침하세요.	Finder で接続した後、ボリュームバーを更新してください。	在访达中连接后，刷新宗卷栏。	在Finder中連接後，重新整理宗卷欄。
@@ -208,6 +210,7 @@ File name	파일 이름	ファイル名	文件名	檔案名
 File name:	파일 이름:	ファイル名:	文件名:	檔案名:
 File operations	파일 작업	ファイル操作	文件操作	檔案操作
 Files	파일	ファイル	文件	檔案
+Files menu	파일 메뉴	ファイルメニュー	文件菜单	檔案選單
 Files are identical!	파일이 서로 같습니다.	ファイルの内容は同一です。	文件内容完全相同。	檔案內容完全相同。
 Filter	필터	フィルター	筛选	篩選
 Filter matching lines	일치하는 줄 필터링	一致する行を絞り込む	筛选匹配的行	篩選匹配的行
@@ -245,6 +248,7 @@ Group {0} · {1} × {2}	그룹 {0} · {1} × {2}	グループ {0} · {1} × {2}	
 Group:	그룹:	グループ:	组:	組:
 Hash matches	해시가 일치합니다	ハッシュが一致しました	哈希值一致	哈希值一致
 Help	도움말	ヘルプ	帮助	幫助
+Help menu	도움말 메뉴	ヘルプメニュー	帮助菜单	說明選單
 Hidden	숨김 항목	隠し項目	隐藏项	隱藏項
 Hide tree	트리 숨기기	ツリーを隠す	隐藏文件夹树	隱藏資料夾樹
 History	방문 기록	履歴	历史记录	歷史記錄
@@ -273,6 +277,7 @@ Load Selection from File	선택 항목을 파일에서 불러오기	ファイル
 Load Selection from File...	선택 항목을 파일에서 불러오기…	ファイルから選択項目を読み込む…	从文件加载选中项…	從檔案載入選取項…
 Loading folder…	폴더를 불러오는 중…	フォルダーを読み込み中…	正在加载文件夹…	正在載入資料夾…
 Mark	선택	選択	选择	選擇
+Mark menu	선택 메뉴	選択メニュー	选择菜单	選擇選單
 Max KB	최대 KB	最大 KB	最大 KB	最大 KB
 Max KB:	최대 KB:	最大 KB:	最大 KB:	最大 KB:
 Min KB	최소 KB	最小 KB	最小 KB	最小 KB
@@ -450,6 +455,7 @@ Separate directory trees	패널별 디렉터리 트리	パネルごとのフォ�
 Shell command (e.g. git status, ls -la, cd /tmp)	셸 명령 (예: git status, ls -la, cd /tmp)	シェルコマンド（例：git status、ls -la、cd /tmp）	Shell 命令（例如 git status、ls -la、cd /tmp）	Shell 命令（例如 git status、ls -la、cd /tmp）
 Shell command (e.g. git status, ls -la, cd /tmp)...	셸 명령 (예: git status, ls -la, cd /tmp)…	シェルコマンド（例：git status、ls -la、cd /tmp）…	Shell 命令（例如 git status、ls -la、cd /tmp）…	Shell 命令（例如 git status、ls -la、cd /tmp）…
 Show	보기	表示	视图	視圖
+Show menu	보기 메뉴	表示メニュー	视图菜单	檢視選單
 Show F3–F8 button bar	F3–F8 기능 버튼 표시	F3–F8 ボタンを表示	显示 F3–F8 按钮栏	顯示 F3–F8 按鈕欄
 Show Hidden Files	숨김 파일 표시	隠しファイルを表示	显示隐藏文件	顯示隱藏檔案
 Show Hidden Files (⌘ .)	숨김 파일 표시 (⌘ .)	隠しファイルを表示 (⌘ .)	显示隐藏文件 (⌘ .)	顯示隱藏檔案 (⌘ .)

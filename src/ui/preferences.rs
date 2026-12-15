@@ -4,7 +4,7 @@ use crate::storage::config::{
     AppConfig, ColorOverrides, RemoteProfile, RemoteProtocol, ThemeColor, UpdateProxy,
 };
 use crate::storage::shortcuts::{ShortcutAction, ShortcutBinding};
-use crate::ui::dialogs::dialog_window;
+use crate::ui::dialogs::{dialog_buttons, dialog_window};
 use crate::ui::fonts::monospace_font_names;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::{
@@ -262,8 +262,7 @@ impl SettingsWindow {
                             .show(ui, |ui| self.show_category(ui, lang, palette));
                     });
                 });
-                ui.separator();
-                ui.horizontal(|ui| {
+                dialog_buttons(ui, |ui| {
                     if self.category != Category::Connections
                         && ui.button(label("Reset this category")).clicked()
                     {

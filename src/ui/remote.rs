@@ -6,7 +6,7 @@ use crate::core::ftps::FtpsSession;
 use crate::core::sftp::SftpSession;
 use crate::i18n::{message, tr, Lang};
 use crate::storage::config::{RemoteProfile, RemoteProtocol as Protocol};
-use crate::ui::dialogs::dialog_window;
+use crate::ui::dialogs::{dialog_buttons, dialog_window};
 use crate::ui::icons::{file_icon_kind, paint_icon};
 use egui::{Color32, Context, Ui};
 use std::path::{Component, Path, PathBuf};
@@ -353,13 +353,6 @@ impl RemoteBrowser {
                             }
                         }
                     });
-                if let Some(index) = self.saved.filter(|index| *index < profiles.len()) {
-                    if ui.small_button(label("Remove saved connection")).clicked() {
-                        profiles.remove(index);
-                        self.saved = None;
-                        *config_dirty = true;
-                    }
-                }
             });
         }
 
@@ -411,18 +404,24 @@ impl RemoteBrowser {
         if self.protocol == Protocol::Sftp {
             ui.label(label("SFTP verifies the server key using SSH known_hosts."));
         }
-        let (connect, save) = ui
-            .horizontal(|ui| {
-                let enabled = !self.host.trim().is_empty();
-                let connect = ui
-                    .add_enabled(enabled, egui::Button::new(label("Connect")))
-                    .clicked();
-                let save = ui
-                    .add_enabled(enabled, egui::Button::new(label("Save connection")))
-                    .clicked();
-                (connect, save)
-            })
-            .inner;
+        self.show_status(ui);
+        let (connect, save) = dialog_buttons(ui, |ui| {
+            let enabled = !self.host.trim().is_empty();
+            let connect = ui
+                .add_enabled(enabled, egui::Button::new(label("Connect")))
+                .clicked();
+            let save = ui
+                .add_enabled(enabled, egui::Button::new(label("Save connection")))
+                .clicked();
+            if let Some(index) = self.saved.filter(|index| *index < profiles.len()) {
+                if ui.small_button(label("Remove saved connection")).clicked() {
+                    profiles.remove(index);
+                    self.saved = None;
+                    *config_dirty = true;
+                }
+            }
+            (connect, save)
+        });
         if !connect && !save {
             return None;
         }
@@ -474,6 +473,15 @@ impl RemoteBrowser {
         }))
     }
 
+    fn show_status(&self, ui: &mut Ui) {
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if !self.status.is_empty() {
+            ui.weak(&self.status);
+        }
+    }
+
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -503,31 +511,16 @@ impl RemoteBrowser {
                         ui.spinner();
                         ui.label(label("Working…"));
                     });
+                    self.show_status(ui);
                 } else if self.session.is_none() {
                     action = self.login(ui, profiles, config_dirty, lang);
                 } else {
-                    ui.horizontal(|ui| {
-                        if ui.button(label("Disconnect")).clicked() {
-                            disconnect = true;
-                        }
-                        if ui.button(label("Refresh")).clicked() {
-                            action = Some(Action::Refresh);
-                        }
-                        if ui.button(label("Up")).clicked() {
-                            action = Some(Action::Navigate("..".into()));
-                        }
-                        let response = ui.text_edit_singleline(&mut self.path);
-                        if ui.button(label("Go")).clicked()
-                            || (response.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            action = Some(Action::Navigate(self.path.clone()));
-                        }
-                    });
+                    let path = ui.text_edit_singleline(&mut self.path);
+                    let submit_path = path.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.separator();
                     let row_height = ui.spacing().interact_size.y;
                     egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 128.0).max(150.0))
+                        .max_height((ui.available_height() - 160.0).max(150.0))
                         .auto_shrink([false, false])
                         .show_rows(ui, row_height, self.entries.len(), |ui, rows| {
                             for index in rows {
@@ -579,6 +572,21 @@ impl RemoteBrowser {
                                 });
                             }
                         });
+                    self.show_status(ui);
+                    dialog_buttons(ui, |ui| {
+                        if ui.button(label("Disconnect")).clicked() {
+                            disconnect = true;
+                        }
+                        if ui.button(label("Refresh")).clicked() {
+                            action = Some(Action::Refresh);
+                        }
+                        if ui.button(label("Up")).clicked() {
+                            action = Some(Action::Navigate("..".into()));
+                        }
+                        if ui.button(label("Go")).clicked() || submit_path {
+                            action = Some(Action::Navigate(self.path.clone()));
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.folder)
@@ -641,12 +649,6 @@ impl RemoteBrowser {
                             });
                         }
                     }
-                }
-                if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                if !self.status.is_empty() {
-                    ui.weak(&self.status);
                 }
             });
         if disconnect {

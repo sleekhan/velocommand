@@ -80,6 +80,12 @@ macro_rules! actions {
 }
 
 actions! {
+    MenuFiles: "Files menu" => [F + ALT];
+    MenuMark: "Mark menu" => [M + ALT];
+    MenuCommands: "Commands menu" => [C + ALT];
+    MenuShow: "Show menu" => [S + ALT];
+    MenuConfiguration: "Configuration menu" => [O + ALT];
+    MenuHelp: "Help menu" => [H + ALT];
     Preferences: "Preferences..." => [Comma + COMMAND];
     SwitchPane: "Switch active panel" => [Tab];
     Up: "Cursor up" => [ArrowUp];
@@ -138,6 +144,18 @@ actions! {
 }
 
 impl ShortcutAction {
+    pub(crate) fn opens_menu(self) -> bool {
+        matches!(
+            self,
+            Self::MenuFiles
+                | Self::MenuMark
+                | Self::MenuCommands
+                | Self::MenuShow
+                | Self::MenuConfiguration
+                | Self::MenuHelp
+        )
+    }
+
     pub(crate) fn primary_caption(self, ctx: &Context, mappings: &ShortcutMappings) -> String {
         self.shortcuts(mappings)
             .find(|shortcut| custom_action(mappings, *shortcut).is_none_or(|action| action == self))

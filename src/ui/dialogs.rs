@@ -26,6 +26,14 @@ pub(super) fn dialog_window<'open>(
         .default_pos(ctx.screen_rect().center())
 }
 
+pub(super) fn dialog_buttons<R>(
+    ui: &mut egui::Ui,
+    add_buttons: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.separator();
+    ui.horizontal(add_buttons).inner
+}
+
 pub(super) fn confirm_button(
     ui: &mut egui::Ui,
     enabled: bool,
