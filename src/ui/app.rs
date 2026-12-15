@@ -2393,30 +2393,21 @@ impl VeloCommandApp {
                 let strip_top = ui.cursor().top();
                 let strip_left = ui.cursor().left();
                 let strip_baseline_y = strip_top + TAB_HEIGHT;
-
-                // Draw the full-width bottom baseline first; the active tab will paint cleanly over it.
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(strip_left, strip_baseline_y - 0.5),
-                        egui::pos2(strip_left + content_width, strip_baseline_y - 0.5),
-                    ],
-                    Stroke::new(1.0_f32, pal.border),
-                );
+                let add_button_size = egui::vec2(26.0, TAB_HEIGHT);
+                let strip_width = (content_width - add_button_size.x - 2.0).max(0.0);
 
                 let prev_item_spacing = ui.spacing().item_spacing;
                 ui.spacing_mut().item_spacing.y = 0.0;
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(content_width, TAB_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::BOTTOM),
+                    egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let pane = self.pane_mut(side);
                         let tab_count = pane.tabs.len();
-                        let add_button_size = egui::vec2(26.0, TAB_HEIGHT);
-                        let strip_width = (content_width - add_button_size.x - 4.0).max(0.0);
                         let max_tab_width = (strip_width / (tab_count.max(1) as f32).min(4.0))
-                            .clamp(72.0, 172.0);
+                            .clamp(76.0, 176.0);
 
                         egui::ScrollArea::horizontal()
                             .id_salt(("directory_tabs", side))
@@ -2432,9 +2423,13 @@ impl VeloCommandApp {
                                     previous != Some(pane.active_tab)
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.spacing_mut().item_spacing.x = 0.0;
                                     for (index, tab) in pane.tabs.iter().enumerate() {
                                         let selected = index == pane.active_tab;
+                                        let next_selected = index + 1 == pane.active_tab;
+                                        let show_divider = !selected
+                                            && !next_selected
+                                            && index + 1 < tab_count;
                                         let close_tip = (tab_count > 1 && !tab.locked)
                                             .then_some(close_tab_tip);
                                         let (rect, select, close) = directory_tab_button(
@@ -2442,6 +2437,7 @@ impl VeloCommandApp {
                                             &tab.title(lang),
                                             selected,
                                             is_active,
+                                            show_divider,
                                             close_tip,
                                             max_tab_width,
                                             TAB_HEIGHT,
@@ -2517,13 +2513,15 @@ impl VeloCommandApp {
                     }
                 }
 
-                // 2. Path Header Bar (connects seamlessly under the classic tab strip)
+                // 2. Path Header Bar (full-width, connects seamlessly under the active tab)
                 let hdr_fg = pal.inactive_header_fg;
+                let hdr_pad_x = 6.0;
+                let hdr_inner_w = (content_width - hdr_pad_x * 2.0 - 2.0).max(0.0);
 
-                egui::Frame::none()
+                let hdr_resp = egui::Frame::none()
                     .fill(pal.inactive_header_bg)
                     .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                    .inner_margin(egui::Margin::symmetric(hdr_pad_x, 3.0))
                     .rounding(egui::Rounding {
                         nw: 0.0,
                         ne: 0.0,
@@ -2531,6 +2529,7 @@ impl VeloCommandApp {
                         se: 6.0,
                     })
                     .show(ui, |ui| {
+                        ui.set_width(hdr_inner_w);
                         ui.spacing_mut().item_spacing.y = prev_item_spacing.y;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
@@ -2634,20 +2633,22 @@ impl VeloCommandApp {
                         });
                     });
 
-                // Erase the 1px border seam directly under the active tab so it merges into the header bar.
+                // Erase the 1px top border seam of the header bar right underneath the active tab.
+                let seam_y = hdr_resp.response.rect.top();
                 if let Some(tr_rect) = active_tab_rect {
                     let seam_left = (tr_rect.left() + 1.0).max(strip_left + 1.0);
-                    let seam_right = (tr_rect.right() - 1.0).min(strip_left + content_width - 1.0);
+                    let seam_right = (tr_rect.right() - 1.0).min(strip_left + strip_width - 1.0);
                     if seam_right > seam_left {
                         ui.painter().line_segment(
                             [
-                                egui::pos2(seam_left, strip_baseline_y),
-                                egui::pos2(seam_right, strip_baseline_y),
+                                egui::pos2(seam_left, seam_y),
+                                egui::pos2(seam_right, seam_y),
                             ],
                             Stroke::new(2.5_f32, pal.inactive_header_bg),
                         );
                     }
                 }
+                let _ = strip_baseline_y;
                 ui.spacing_mut().item_spacing.y = prev_item_spacing.y;
                 ui.add_space(4.0);
 
@@ -6069,6 +6070,7 @@ fn directory_tab_button(
     title: &str,
     selected: bool,
     pane_active: bool,
+    show_divider: bool,
     close_tip: Option<&str>,
     max_width: f32,
     height: f32,
@@ -6087,7 +6089,6 @@ fn directory_tab_button(
 
     let text_max_w = (max_width - left_pad - right_pad - close_reserve).max(24.0);
 
-    // Measure natural text width so short tabs stay compact and long tabs truncate cleanly.
     let measured = ui.fonts(|f| {
         f.layout_no_wrap(title.to_owned(), font_id.clone(), Color32::WHITE)
             .size()
@@ -6137,7 +6138,7 @@ fn directory_tab_button(
         } else if tab_hovered {
             palette.panel_bg.lerp_to_gamma(palette.inactive_header_bg, 0.55)
         } else {
-            palette.panel_bg.lerp_to_gamma(palette.inactive_header_bg, 0.22)
+            palette.panel_bg
         };
 
         let fg = if selected {
@@ -6152,33 +6153,26 @@ fn directory_tab_button(
             palette.muted_fg
         };
 
-        // Tab fill
-        p.rect_filled(rect, rounding, fill);
+        let draw_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 0.5, rect.top() + 0.5),
+            egui::pos2(rect.right() - 0.5, rect.bottom()),
+        );
 
-        // Classic folder-tab border (left, top, right — open at bottom for active tab)
-        let border_col = if selected {
-            palette.border
-        } else {
-            Color32::from_rgba_unmultiplied(
-                palette.border.r(),
-                palette.border.g(),
-                palette.border.b(),
-                135,
-            )
-        };
-        let border_stroke = Stroke::new(1.0_f32, border_col);
-        p.rect_stroke(rect, rounding, border_stroke);
+        // Background fill
+        p.rect_filled(draw_rect, rounding, fill);
 
         if selected {
-            // Erase the bottom border so active tab connects seamlessly to the path bar below.
+            // Crisp raised classic tab border (left, top, right)
+            p.rect_stroke(draw_rect, rounding, Stroke::new(1.0_f32, palette.border));
+            // Open bottom edge so active tab merges into the full-width path bar below
             p.line_segment(
                 [
-                    egui::pos2(rect.left() + 1.0, rect.bottom() - 0.5),
-                    egui::pos2(rect.right() - 1.0, rect.bottom() - 0.5),
+                    egui::pos2(draw_rect.left() + 1.0, draw_rect.bottom()),
+                    egui::pos2(draw_rect.right() - 1.0, draw_rect.bottom()),
                 ],
                 Stroke::new(2.0_f32, fill),
             );
-            // Crisp top accent bar for the active tab (stronger on active pane).
+            // Clean 2px top accent indicator
             let accent_col = if pane_active {
                 palette.accent
             } else {
@@ -6186,10 +6180,25 @@ fn directory_tab_button(
             };
             p.line_segment(
                 [
-                    egui::pos2(rect.left() + 3.0, rect.top() + 1.25),
-                    egui::pos2(rect.right() - 3.0, rect.top() + 1.25),
+                    egui::pos2(draw_rect.left() + 3.0, draw_rect.top() + 1.0),
+                    egui::pos2(draw_rect.right() - 3.0, draw_rect.top() + 1.0),
                 ],
                 Stroke::new(2.0_f32, accent_col),
+            );
+        } else if show_divider {
+            // Subtle vertical divider between inactive tabs (Chrome/Safari/VS Code style)
+            let div_col = Color32::from_rgba_unmultiplied(
+                palette.border.r(),
+                palette.border.g(),
+                palette.border.b(),
+                120,
+            );
+            p.line_segment(
+                [
+                    egui::pos2(rect.right() - 0.5, rect.top() + 6.0),
+                    egui::pos2(rect.right() - 0.5, rect.bottom() - 6.0),
+                ],
+                Stroke::new(1.0_f32, div_col),
             );
         }
 
@@ -6716,10 +6725,7 @@ mod tests {
             })
             .to_vec();
         let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
-        let inactive_fill = app
-            .palette
-            .panel_bg
-            .lerp_to_gamma(app.palette.inactive_header_bg, 0.22);
+        let inactive_fill = app.palette.panel_bg;
         let active_fill = app.palette.inactive_header_bg;
         let frame = |app: &mut VeloCommandApp, events| {
             ctx.run(
