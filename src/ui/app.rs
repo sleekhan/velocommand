@@ -291,13 +291,19 @@ impl VeloCommandApp {
             return;
         };
         let screen = ctx.screen_rect();
+        let progress = work
+            .latest
+            .as_ref()
+            .filter(|progress| progress.total_bytes > 0 || progress.total_items > 0);
+        let can_cancel = work.cancel.is_enabled();
         egui::Area::new(egui::Id::new("operation_progress"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 ui.allocate_rect(screen, Sense::click_and_drag());
                 ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(110));
-                let content = egui::Rect::from_center_size(screen.center(), egui::vec2(430.0, 112.0));
+                let height = if can_cancel && progress.is_some() { 156.0 } else { 112.0 };
+                let content = egui::Rect::from_center_size(screen.center(), egui::vec2(430.0, height));
                 let mut card = ui.new_child(egui::UiBuilder::new().max_rect(content));
                 egui::Frame::popup(card.style()).inner_margin(16.0).show(&mut card, |ui| {
                     ui.set_width(398.0);
@@ -306,20 +312,11 @@ impl VeloCommandApp {
                         ui.heading(self.t(work.label));
                     });
                     ui.add_space(6.0);
-                    if work.cancel.is_enabled() {
-                        let cancelling = work.cancel.is_requested();
-                        let label = if cancelling { self.t("Cancelling…") } else { self.t("Cancel") };
-                        if ui.add_enabled(!cancelling, egui::Button::new(label)).clicked() {
-                            work.cancel.request();
-                        }
-                    }
-                    if let Some(progress) = &work.latest {
+                    if let Some(progress) = progress {
                         let ratio = if progress.total_bytes > 0 {
                             progress.processed_bytes as f64 / progress.total_bytes as f64
-                        } else if progress.total_items > 0 {
-                            progress.processed_items as f64 / progress.total_items as f64
                         } else {
-                            return;
+                            progress.processed_items as f64 / progress.total_items as f64
                         };
                         // Completion is confirmed by the worker, after the final file is committed.
                         ui.add(egui::ProgressBar::new(ratio.min(0.99) as f32).show_percentage());
@@ -335,6 +332,19 @@ impl VeloCommandApp {
                         } else {
                             ui.small(format!("{} / {}", progress.processed_items.min(progress.total_items), progress.total_items));
                         }
+                    }
+                    if can_cancel {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cancelling = work.cancel.is_requested();
+                            let label = if cancelling { self.t("Cancelling…") } else { self.t("Cancel") };
+                            let button = egui::Button::new(label).min_size(egui::vec2(88.0, 28.0));
+                            if ui.add_enabled(!cancelling, button).clicked() {
+                                work.cancel.request();
+                            }
+                        });
                     }
                 });
             });
@@ -6563,6 +6573,13 @@ mod tests {
                     app.status_message = app.t(CANCELLED).into();
                 },
             );
+            if use_button {
+                app.foreground_work.as_mut().unwrap().latest = Some(operations::CopyProgress {
+                    total_items: 2,
+                    processed_items: 1,
+                    ..Default::default()
+                });
+            }
             let mut frame = |events| {
                 ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                     app.handle_shortcuts(ctx);
@@ -6572,12 +6589,17 @@ mod tests {
             if use_button {
                 frame(vec![]);
                 let output = frame(vec![]);
-                let button = output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == "Cancel" => {
-                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
-                    }
-                    _ => None,
-                }).expect("progress window should show Cancel");
+                let text_center = |label| {
+                    output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => {
+                            Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                        }
+                        _ => None,
+                    })
+                };
+                let button = text_center("Cancel").expect("progress window should show Cancel");
+                let progress = text_center("1 / 2").expect("progress window should show the item count");
+                assert!(button.y > progress.y && button.x > ctx.screen_rect().center().x);
                 let mouse = |pressed| egui::Event::PointerButton {
                     pos: button,
                     button: egui::PointerButton::Primary,
