@@ -1,6 +1,7 @@
+use crate::core::cancel::{Cancellation, CANCELLED};
 use crate::core::fs_entry::{split_stem_ext, FileEntry};
 use crate::core::operations::{
-    self, CopyMeter, CopyProgress, OpSummary, OverwritePolicy,
+    self, CopyMeter, OpSummary, OverwritePolicy,
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -128,6 +129,13 @@ pub fn list_archive_entries(
 }
 
 fn read_all_archive_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String> {
+    read_all_archive_entries_with_cancel(archive_path, &Cancellation::default())
+}
+
+fn read_all_archive_entries_with_cancel(
+    archive_path: &Path,
+    cancel: &Cancellation,
+) -> Result<Vec<ArchiveEntry>, String> {
     let lower = archive_path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -135,9 +143,10 @@ fn read_all_archive_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, St
 
     if lower.ends_with(".zip") || lower.ends_with(".jar") || lower.ends_with(".epub") {
         let file = File::open(archive_path).map_err(|e| format!("Open zip: {}", e))?;
-        let mut archive = ZipArchive::new(file).map_err(|e| format!("Read zip: {}", e))?;
+        let mut archive = ZipArchive::new(cancel.wrap(file)).map_err(|e| format!("Read zip: {}", e))?;
         let mut out = Vec::with_capacity(archive.len());
         for i in 0..archive.len() {
+            cancel.check().map_err(|e| e.to_string())?;
             if let Ok(f) = archive.by_index(i) {
                 let name = f.name().to_string();
                 let is_dir = f.is_dir() || name.ends_with('/');
@@ -153,9 +162,10 @@ fn read_all_archive_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, St
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path).map_err(|e| format!("Open tar.gz: {}", e))?;
         let gz = GzDecoder::new(file);
-        let mut tar = tar::Archive::new(gz);
+        let mut tar = tar::Archive::new(cancel.wrap(gz));
         let mut out = Vec::new();
         for entry in tar.entries().map_err(|e| format!("Read tar.gz: {}", e))? {
+            cancel.check().map_err(|e| e.to_string())?;
             if let Ok(e) = entry {
                 if let Ok(p) = e.path() {
                     let s = p.to_string_lossy().into_owned();
@@ -173,9 +183,10 @@ fn read_all_archive_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, St
         Ok(out)
     } else if lower.ends_with(".tar") {
         let file = File::open(archive_path).map_err(|e| format!("Open tar: {}", e))?;
-        let mut tar = tar::Archive::new(file);
+        let mut tar = tar::Archive::new(cancel.wrap(file));
         let mut out = Vec::new();
         for entry in tar.entries().map_err(|e| format!("Read tar: {}", e))? {
+            cancel.check().map_err(|e| e.to_string())?;
             if let Ok(e) = entry {
                 if let Ok(p) = e.path() {
                     let s = p.to_string_lossy().into_owned();
@@ -339,6 +350,7 @@ pub fn read_archive_entry(
 /// Visits regular files in one pass. The callback may read the current member and stop early.
 pub(crate) fn scan_archive_files(
     path: &Path,
+    cancel: &Cancellation,
     mut visit: impl FnMut(&str, u64, &mut dyn Read) -> bool,
 ) -> io::Result<()> {
     let name = path
@@ -350,8 +362,9 @@ pub(crate) fn scan_archive_files(
         .iter()
         .any(|ext| name.ends_with(ext))
     {
-        let mut zip = ZipArchive::new(File::open(path)?)?;
+        let mut zip = ZipArchive::new(cancel.wrap(File::open(path)?))?;
         for index in 0..zip.len() {
+            cancel.check()?;
             let Ok(mut file) = zip.by_index(index) else {
                 continue;
             };
@@ -371,7 +384,7 @@ pub(crate) fn scan_archive_files(
         } else {
             return Ok(());
         };
-        let mut tar = tar::Archive::new(reader);
+        let mut tar = tar::Archive::new(cancel.wrap(reader));
         for file in tar.entries()? {
             let mut file = file?;
             if !file.header().entry_type().is_file() {
@@ -422,15 +435,17 @@ pub fn pack_files(
     output_archive: &Path,
     format: ArchiveFormat,
 ) -> Result<usize, String> {
-    pack_files_with_progress(sources, output_archive, format, None)
+    pack_files_with_progress(sources, output_archive, format, CopyMeter::default())
 }
 
 pub(crate) fn pack_files_with_progress(
     sources: &[PathBuf],
     output_archive: &Path,
     format: ArchiveFormat,
-    report: Option<&mut dyn FnMut(CopyProgress)>,
+    mut meter: CopyMeter<'_>,
 ) -> Result<usize, String> {
+    let cancel = meter.cancel.clone();
+    cancel.check().map_err(|e| e.to_string())?;
     let parent = output_archive
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -444,6 +459,7 @@ pub(crate) fn pack_files_with_progress(
         .ok_or("Choose an archive file name.")?;
     let destination = parent.join(name);
     for source in sources {
+        cancel.check().map_err(|e| e.to_string())?;
         let resolved = source
             .canonicalize()
             .map_err(|e| format!("Resolve {}: {e}", source.display()))?;
@@ -460,16 +476,18 @@ pub(crate) fn pack_files_with_progress(
         .path()
         .join(format!("archive{}", format.extension()));
     let count = match format {
-        ArchiveFormat::Zip => pack_zip(sources, &temporary, CopyMeter::new(report)),
-        ArchiveFormat::Tar => pack_tar(sources, &temporary),
-        ArchiveFormat::TarGz => pack_tar_gz(sources, &temporary),
-        ArchiveFormat::SevenZip => pack_seven_zip(sources, &temporary),
-    }?;
+        ArchiveFormat::Zip => pack_zip(sources, &temporary, &mut meter),
+        ArchiveFormat::Tar => pack_tar(sources, &temporary, &cancel),
+        ArchiveFormat::TarGz => pack_tar_gz(sources, &temporary, &cancel),
+        ArchiveFormat::SevenZip => pack_seven_zip(sources, &temporary, &cancel),
+    };
+    cancel.check().map_err(|e| e.to_string())?;
+    let count = count?;
     fs::rename(temporary, destination).map_err(|e| format!("Publish archive: {e}"))?;
     Ok(count)
 }
 
-fn pack_seven_zip(sources: &[PathBuf], output: &Path) -> Result<usize, String> {
+fn pack_seven_zip(sources: &[PathBuf], output: &Path, cancel: &Cancellation) -> Result<usize, String> {
     let mut tar = Command::new("/usr/bin/tar");
     tar.arg("--format=7zip").arg("-cf").arg(output);
     for source in sources {
@@ -484,8 +502,7 @@ fn pack_seven_zip(sources: &[PathBuf], output: &Path) -> Result<usize, String> {
             .map_err(|e| e.to_string())?;
         tar.arg("-C").arg(parent).arg(Path::new(".").join(name));
     }
-    let output = tar
-        .output()
+    let output = cancel.command_output(&mut tar)
         .map_err(|e| format!("Run archive encoder: {e}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
@@ -493,45 +510,56 @@ fn pack_seven_zip(sources: &[PathBuf], output: &Path) -> Result<usize, String> {
     Ok(sources.len())
 }
 
-fn pack_tar(sources: &[PathBuf], output_archive: &Path) -> Result<usize, String> {
-    let file = File::create(output_archive).map_err(|e| format!("Create tar: {}", e))?;
-    let mut tar = tar::Builder::new(file);
+fn pack_tar(sources: &[PathBuf], output: &Path, cancel: &Cancellation) -> Result<usize, String> {
+    let file = File::create(output).map_err(|e| format!("Create tar: {e}"))?;
+    let mut tar = tar::Builder::new(cancel.wrap(file));
     tar.follow_symlinks(false);
-    let mut count = 0usize;
+    append_tar_sources(sources, tar, cancel).map(|(_, count)| count)
+}
+
+fn append_tar_sources<W: Write>(
+    sources: &[PathBuf],
+    mut tar: tar::Builder<W>,
+    cancel: &Cancellation,
+) -> Result<(W, usize), String> {
+    let mut count = 0;
     for src in sources {
-        let name = src
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".to_string());
+        cancel.check().map_err(|e| e.to_string())?;
+        let name = src.file_name().unwrap_or_else(|| std::ffi::OsStr::new("item"));
         if src.is_dir() {
-            tar.append_dir_all(&name, src)
-                .map_err(|e| format!("tar dir {}: {}", src.display(), e))?;
-            count += WalkDir::new(src).into_iter().flatten().count();
+            tar.append_dir_all(name, src).map_err(|e| format!("tar dir {}: {e}", src.display()))?;
+            for _ in WalkDir::new(src).into_iter().flatten() {
+                cancel.check().map_err(|e| e.to_string())?;
+                count += 1;
+            }
         } else {
-            tar.append_path_with_name(src, &name)
-                .map_err(|e| format!("tar file {}: {}", src.display(), e))?;
+            tar.append_path_with_name(src, name)
+                .map_err(|e| format!("tar file {}: {e}", src.display()))?;
             count += 1;
         }
     }
-    tar.into_inner().map_err(|e| format!("Finish tar: {}", e))?;
-    Ok(count)
+    let writer = tar.into_inner().map_err(|e| format!("Finish tar: {e}"))?;
+    Ok((writer, count))
 }
 
 fn pack_zip(
     sources: &[PathBuf],
     output_archive: &Path,
-    mut meter: CopyMeter<'_>,
+    meter: &mut CopyMeter<'_>,
 ) -> Result<usize, String> {
-    meter.prepare(sources);
+    meter.prepare(sources).map_err(|e| e.to_string())?;
+    meter.cancel.check().map_err(|e| e.to_string())?;
     let file = File::create(output_archive).map_err(|e| format!("Create zip: {}", e))?;
-    let mut zip = ZipWriter::new(file);
+    let mut zip = ZipWriter::new(meter.cancel.wrap(file));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut count = 0usize;
 
     for src in sources {
+        meter.cancel.check().map_err(|e| e.to_string())?;
         let base_parent = src.parent().unwrap_or_else(|| Path::new("/"));
         if src.is_dir() {
             for entry in WalkDir::new(src).into_iter().flatten() {
+                meter.cancel.check().map_err(|e| e.to_string())?;
                 let path = entry.path();
                 let rel = path
                     .strip_prefix(base_parent)
@@ -579,113 +607,118 @@ fn pack_zip(
     Ok(count)
 }
 
-fn pack_tar_gz(sources: &[PathBuf], output_archive: &Path) -> Result<usize, String> {
-    let file = File::create(output_archive).map_err(|e| format!("Create tar.gz: {}", e))?;
-    let gz = GzEncoder::new(file, Compression::default());
-    let mut tar = tar::Builder::new(gz);
-    let mut count = 0usize;
-
-    for src in sources {
-        let name = src
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".to_string());
-        if src.is_dir() {
-            tar.append_dir_all(&name, src)
-                .map_err(|e| format!("tar dir {}: {}", src.display(), e))?;
-            count += WalkDir::new(src).into_iter().flatten().count();
-        } else {
-            tar.append_path_with_name(src, &name)
-                .map_err(|e| format!("tar file {}: {}", src.display(), e))?;
-            count += 1;
-        }
-    }
-
-    let gz = tar.into_inner().map_err(|e| format!("Finish tar: {}", e))?;
-    gz.finish().map_err(|e| format!("Finish gz: {}", e))?;
+fn pack_tar_gz(sources: &[PathBuf], output: &Path, cancel: &Cancellation) -> Result<usize, String> {
+    let file = File::create(output).map_err(|e| format!("Create tar.gz: {e}"))?;
+    let gz = GzEncoder::new(cancel.wrap(file), Compression::default());
+    let (gz, count) = append_tar_sources(sources, tar::Builder::new(gz), cancel)?;
+    gz.finish().map_err(|e| format!("Finish gz: {e}"))?;
     Ok(count)
 }
 
 /// Extract an entire archive (.zip, .tar.gz, .tgz, .tar) to `dest_dir` (Alt+F9).
 pub fn unpack_archive(archive_path: &Path, dest_dir: &Path) -> Result<usize, String> {
-    unpack_archive_with_progress(archive_path, dest_dir, None)
+    unpack_archive_with_progress(archive_path, dest_dir, CopyMeter::default())
 }
 
 pub(crate) fn unpack_archive_with_progress(
     archive_path: &Path,
     dest_dir: &Path,
-    report: Option<&mut dyn FnMut(CopyProgress)>,
+    mut meter: CopyMeter<'_>,
 ) -> Result<usize, String> {
-    fs::create_dir_all(dest_dir).map_err(|e| format!("Create dest dir: {}", e))?;
-    let lower = archive_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    let cancel = meter.cancel.clone();
+    cancel.check().map_err(|e| e.to_string())?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Create dest dir: {e}"))?;
+    let result = match detect_archive_kind(archive_path) {
+        Some(ArchiveKind::Zip) => unpack_zip(archive_path, dest_dir, &mut meter),
+        Some(kind) => unpack_tar(archive_path, dest_dir, kind, &cancel),
+        None => Err("Unsupported archive format".to_string()),
+    };
+    if result.is_err() && cancel.is_requested() {
+        return Err(CANCELLED.to_string());
+    }
+    result
+}
 
-    if lower.ends_with(".zip") || lower.ends_with(".jar") || lower.ends_with(".epub") {
-        let file = File::open(archive_path).map_err(|e| format!("Open zip: {}", e))?;
-        let mut archive = ZipArchive::new(file).map_err(|e| format!("Read zip: {}", e))?;
-        let mut meter = CopyMeter::new(report);
-        let bytes = archive
-            .decompressed_size()
-            .and_then(|size| u64::try_from(size).ok())
-            .unwrap_or(0);
-        meter.set_totals(bytes, archive.len());
-        let mut count = 0usize;
-        for i in 0..archive.len() {
-            let mut f = archive
-                .by_index(i)
-                .map_err(|e| format!("Zip entry: {}", e))?;
-            let Some(enclosed) = f.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            let out_path = dest_dir.join(enclosed);
-            if f.is_dir() {
-                fs::create_dir_all(&out_path).map_err(|e| format!("mkdir: {}", e))?;
-                meter.finish_item(&out_path, 0);
+fn unpack_zip(archive_path: &Path, dest_dir: &Path, meter: &mut CopyMeter<'_>) -> Result<usize, String> {
+    let file = File::open(archive_path).map_err(|e| format!("Open zip: {e}"))?;
+    let mut archive = ZipArchive::new(meter.cancel.wrap(file)).map_err(|e| format!("Read zip: {e}"))?;
+    let bytes = archive.decompressed_size().and_then(|size| u64::try_from(size).ok()).unwrap_or(0);
+    meter.set_totals(bytes, archive.len());
+    let mut count = 0;
+    for i in 0..archive.len() {
+        meter.cancel.check().map_err(|e| e.to_string())?;
+        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry: {e}"))?;
+        let Some(enclosed) = entry.enclosed_name() else { continue };
+        let out_path = dest_dir.join(enclosed);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| format!("mkdir: {e}"))?;
+            meter.finish_item(&out_path, 0);
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+            }
+            meter.copy_to_path(&out_path, &mut entry, OverwritePolicy::Overwrite)
+                .map_err(|e| format!("Extract {}: {e}", out_path.display()))?;
+            count += 1;
+        }
+    }
+    meter.finish();
+    Ok(count)
+}
+
+fn unpack_tar(
+    archive_path: &Path,
+    dest_dir: &Path,
+    kind: ArchiveKind,
+    cancel: &Cancellation,
+) -> Result<usize, String> {
+    let staging = if cancel.is_enabled() {
+        Some(tempfile::tempdir_in(dest_dir).map_err(|e| format!("Stage extraction: {e}"))?)
+    } else {
+        None
+    };
+    let output = staging.as_ref().map_or(dest_dir, |dir| dir.path());
+    match kind {
+        ArchiveKind::Tar | ArchiveKind::TarGz => {
+            let file = File::open(archive_path).map_err(|e| format!("Open tar: {e}"))?;
+            let reader: Box<dyn Read> = if kind == ArchiveKind::Tar {
+                Box::new(file)
             } else {
-                if let Some(p) = out_path.parent() {
-                    fs::create_dir_all(p).map_err(|e| format!("mkdir: {}", e))?;
-                }
-                let mut out_file = File::create(&out_path)
-                    .map_err(|e| format!("create {}: {}", out_path.display(), e))?;
-                meter
-                    .copy_stream(&out_path, &mut f, &mut out_file)
-                    .map_err(|e| format!("extract: {}", e))?;
-                count += 1;
+                Box::new(GzDecoder::new(file))
+            };
+            tar::Archive::new(cancel.wrap(reader)).unpack(output)
+                .map_err(|e| format!("Unpack tar: {e}"))?;
+        }
+        ArchiveKind::ExternalTar => {
+            let result = cancel.command_output(Command::new("tar")
+                .arg("-xf").arg(archive_path).arg("-C").arg(output))
+                .map_err(|e| format!("Run tar: {e}"))?;
+            if !result.status.success() {
+                return Err(format!("tar extraction failed: {}", String::from_utf8_lossy(&result.stderr).trim()));
             }
         }
-        meter.finish();
-        Ok(count)
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(archive_path).map_err(|e| format!("Open tar.gz: {}", e))?;
-        let gz = GzDecoder::new(file);
-        let mut tar = tar::Archive::new(gz);
-        tar.unpack(dest_dir)
-            .map_err(|e| format!("Unpack tar.gz: {}", e))?;
-        Ok(1)
-    } else if lower.ends_with(".tar") {
-        let file = File::open(archive_path).map_err(|e| format!("Open tar: {}", e))?;
-        let mut tar = tar::Archive::new(file);
-        tar.unpack(dest_dir)
-            .map_err(|e| format!("Unpack tar: {}", e))?;
-        Ok(1)
-    } else if is_external_tar_name(&lower) {
-        let status = Command::new("tar")
-            .arg("-xf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(dest_dir)
-            .status()
-            .map_err(|e| format!("Run tar: {}", e))?;
-        if status.success() {
-            Ok(1)
-        } else {
-            Err(format!("tar extraction failed with {}", status))
-        }
-    } else {
-        Err("Unsupported archive format".to_string())
+        ArchiveKind::Zip => unreachable!(),
     }
+    if let Some(staging) = staging {
+        publish_extracted_files(staging.path(), dest_dir, cancel)
+            .map_err(|e| format!("Publish extracted files: {e}"))?;
+    }
+    Ok(1)
+}
+
+fn publish_extracted_files(staging: &Path, dest: &Path, cancel: &Cancellation) -> io::Result<()> {
+    cancel.check()?;
+    for entry in fs::read_dir(staging)? {
+        cancel.check()?;
+        let entry = entry?;
+        let target = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() && target.symlink_metadata().is_ok_and(|info| info.is_dir()) {
+            publish_extracted_files(&entry.path(), &target, cancel)?;
+        } else {
+            fs::rename(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -794,7 +827,7 @@ pub fn extract_archive_entries(
         selected_internal_paths,
         dest_dir,
         policy,
-        None,
+        CopyMeter::default(),
     )
 }
 
@@ -805,9 +838,13 @@ pub(crate) fn extract_archive_entries_with_progress(
     selected_internal_paths: &[String],
     dest_dir: &Path,
     policy: OverwritePolicy,
-    report: Option<&mut dyn FnMut(CopyProgress)>,
+    mut meter: CopyMeter<'_>,
 ) -> OpSummary {
     let mut summary = OpSummary::default();
+    if meter.cancel.is_requested() {
+        summary.cancelled = true;
+        return summary;
+    }
     let Some(kind) = detect_archive_kind(archive_path) else {
         summary.errors.push("Unsupported archive format".to_string());
         return summary;
@@ -827,7 +864,7 @@ pub(crate) fn extract_archive_entries_with_progress(
         return summary;
     }
 
-    let mut meter = CopyMeter::new(report);
+    let cancel = meter.cancel.clone();
     match kind {
         ArchiveKind::Zip => {
             let file = match File::open(archive_path) {
@@ -837,8 +874,12 @@ pub(crate) fn extract_archive_entries_with_progress(
                     return summary;
                 }
             };
-            let mut archive = match ZipArchive::new(file) {
+            let mut archive = match ZipArchive::new(cancel.wrap(file)) {
                 Ok(a) => a,
+                Err(_) if cancel.is_requested() => {
+                    summary.cancelled = true;
+                    return summary;
+                }
                 Err(e) => {
                     summary.errors.push(format!("Read zip: {}", e));
                     return summary;
@@ -847,6 +888,10 @@ pub(crate) fn extract_archive_entries_with_progress(
             let mut total_bytes = 0u64;
             let mut total_items = 0usize;
             for i in 0..archive.len() {
+                if cancel.is_requested() {
+                    summary.cancelled = true;
+                    return summary;
+                }
                 if let Ok(f) = archive.by_index(i) {
                     let norm = normalize_internal(f.name());
                     if matches_any_selection(norm, &selected)
@@ -861,6 +906,10 @@ pub(crate) fn extract_archive_entries_with_progress(
             }
             meter.set_totals(total_bytes, total_items);
             for i in 0..archive.len() {
+                if cancel.is_requested() {
+                    summary.cancelled = true;
+                    return summary;
+                }
                 let mut f = match archive.by_index(i) {
                     Ok(f) => f,
                     Err(e) => {
@@ -896,14 +945,7 @@ pub(crate) fn extract_archive_entries_with_progress(
                             continue;
                         }
                     }
-                    let mut out_file = match File::create(&target) {
-                        Ok(of) => of,
-                        Err(e) => {
-                            summary.errors.push(format!("create {}: {}", target.display(), e));
-                            continue;
-                        }
-                    };
-                    match meter.copy_stream(&target, &mut f, &mut out_file) {
+                    match meter.copy_to_path(&target, &mut f, policy) {
                         Ok(bytes) => {
                             summary.files_processed += 1;
                             summary.bytes_processed = summary.bytes_processed.saturating_add(bytes);
@@ -916,7 +958,7 @@ pub(crate) fn extract_archive_entries_with_progress(
         }
         ArchiveKind::Tar => match File::open(archive_path) {
             Ok(file) => {
-                let mut tar = tar::Archive::new(file);
+                let mut tar = tar::Archive::new(cancel.wrap(file));
                 extract_tar_entries(&mut tar, inner_prefix, &selected, dest_dir, policy, &mut meter, &mut summary);
             }
             Err(e) => summary.errors.push(format!("Open tar: {}", e)),
@@ -924,16 +966,17 @@ pub(crate) fn extract_archive_entries_with_progress(
         ArchiveKind::TarGz => match File::open(archive_path) {
             Ok(file) => {
                 let gz = GzDecoder::new(file);
-                let mut tar = tar::Archive::new(gz);
+                let mut tar = tar::Archive::new(cancel.wrap(gz));
                 extract_tar_entries(&mut tar, inner_prefix, &selected, dest_dir, policy, &mut meter, &mut summary);
             }
             Err(e) => summary.errors.push(format!("Open tar.gz: {}", e)),
         },
         ArchiveKind::ExternalTar => {
-            extract_external_tar_entries(archive_path, inner_prefix, &selected, dest_dir, policy, &mut summary);
+            return extract_external_tar_entries(archive_path, inner_prefix, &selected, dest_dir, policy, meter);
         }
     }
 
+    summary.cancelled |= cancel.is_requested() && !summary.errors.is_empty();
     summary
 }
 
@@ -954,6 +997,10 @@ fn extract_tar_entries<R: Read>(
         }
     };
     for entry in entries {
+        if meter.cancel.is_requested() {
+            summary.cancelled = true;
+            return;
+        }
         let mut entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -994,14 +1041,7 @@ fn extract_tar_entries<R: Read>(
                     continue;
                 }
             }
-            let mut out_file = match File::create(&target) {
-                Ok(of) => of,
-                Err(e) => {
-                    summary.errors.push(format!("create {}: {}", target.display(), e));
-                    continue;
-                }
-            };
-            match meter.copy_stream(&target, &mut entry, &mut out_file) {
+            match meter.copy_to_path(&target, &mut entry, policy) {
                 Ok(bytes) => {
                     summary.files_processed += 1;
                     summary.bytes_processed = summary.bytes_processed.saturating_add(bytes);
@@ -1019,31 +1059,36 @@ fn extract_external_tar_entries(
     selected: &[String],
     dest_dir: &Path,
     policy: OverwritePolicy,
-    summary: &mut OpSummary,
-) {
-    let staging = match tempfile::Builder::new().prefix("velocommand-ext-").tempdir() {
-        Ok(d) => d,
-        Err(e) => {
-            summary.errors.push(format!("Create temp dir: {}", e));
-            return;
-        }
-    };
-    let list_out = match Command::new("tar").arg("-tf").arg(archive_path).output() {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => {
-            summary.errors.push(format!(
-                "tar listing failed: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ));
-            return;
-        }
-        Err(e) => {
-            summary.errors.push(format!("Run tar: {}", e));
-            return;
-        }
-    };
+    meter: CopyMeter<'_>,
+) -> OpSummary {
+    let cancel = meter.cancel.clone();
+    let result = stage_external_tar_entries(archive_path, inner_prefix, selected, dest_dir, policy, meter);
+    match result {
+        Ok(summary) => summary,
+        Err(_) if cancel.is_requested() => OpSummary { cancelled: true, ..OpSummary::default() },
+        Err(error) => OpSummary { errors: vec![error], ..OpSummary::default() },
+    }
+}
+
+fn stage_external_tar_entries(
+    archive_path: &Path,
+    inner_prefix: &str,
+    selected: &[String],
+    dest_dir: &Path,
+    policy: OverwritePolicy,
+    meter: CopyMeter<'_>,
+) -> Result<OpSummary, String> {
+    let cancel = meter.cancel.clone();
+    let staging = tempfile::Builder::new().prefix("velocommand-ext-").tempdir()
+        .map_err(|e| format!("Create temp dir: {e}"))?;
+    let list_out = cancel.command_output(Command::new("tar").arg("-tf").arg(archive_path))
+        .map_err(|e| format!("Run tar: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!("tar listing failed: {}", String::from_utf8_lossy(&list_out.stderr).trim()));
+    }
     let mut matched_raw = Vec::new();
     for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        cancel.check().map_err(|e| e.to_string())?;
         let raw = line.trim_end_matches('\r');
         let norm = normalize_internal(raw);
         if !norm.is_empty() && matches_any_selection(norm, selected) {
@@ -1055,19 +1100,9 @@ fn extract_external_tar_entries(
     if !matched_raw.is_empty() && matched_raw.len() <= 200 {
         cmd.arg("--").args(&matched_raw);
     }
-    match cmd.output() {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            summary.errors.push(format!(
-                "tar extraction failed: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ));
-            return;
-        }
-        Err(e) => {
-            summary.errors.push(format!("Run tar: {}", e));
-            return;
-        }
+    let output = cancel.command_output(&mut cmd).map_err(|e| format!("Run tar: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("tar extraction failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
     let base = if inner_prefix.is_empty() {
         staging.path().to_path_buf()
@@ -1084,15 +1119,9 @@ fn extract_external_tar_entries(
         }
     }
     if staged_sources.is_empty() {
-        summary.errors.push("No matching entries extracted from archive.".to_string());
-        return;
+        return Err("No matching entries extracted from archive.".to_string());
     }
-    let copied = operations::copy_paths(&staged_sources, dest_dir, policy);
-    summary.files_processed += copied.files_processed;
-    summary.dirs_processed += copied.dirs_processed;
-    summary.bytes_processed = summary.bytes_processed.saturating_add(copied.bytes_processed);
-    summary.skipped += copied.skipped;
-    summary.errors.extend(copied.errors);
+    Ok(operations::copy_paths_with_progress(&staged_sources, dest_dir, policy, meter))
 }
 
 /// Extract a single archive member in full to a temporary directory, preserving its file name.
@@ -1169,6 +1198,16 @@ pub fn update_archive_entry(
     internal_path: &str,
     source_file: &Path,
 ) -> Result<(), String> {
+    update_archive_entry_with_cancel(archive_path, internal_path, source_file, &Cancellation::default())
+}
+
+pub(crate) fn update_archive_entry_with_cancel(
+    archive_path: &Path,
+    internal_path: &str,
+    source_file: &Path,
+    cancel: &Cancellation,
+) -> Result<(), String> {
+    cancel.check().map_err(|e| e.to_string())?;
     let kind = detect_archive_kind(archive_path)
         .ok_or_else(|| "Unsupported archive format".to_string())?;
     let wanted = normalize_internal(internal_path).trim_matches('/');
@@ -1182,10 +1221,10 @@ pub fn update_archive_entry(
             let src_archive_file =
                 File::open(archive_path).map_err(|e| format!("Open zip: {}", e))?;
             let mut archive =
-                ZipArchive::new(src_archive_file).map_err(|e| format!("Read zip: {}", e))?;
+                ZipArchive::new(cancel.wrap(src_archive_file)).map_err(|e| format!("Read zip: {}", e))?;
             let out_file =
                 File::create(&temporary).map_err(|e| format!("Create temp zip: {}", e))?;
-            let mut writer = ZipWriter::new(out_file);
+            let mut writer = ZipWriter::new(cancel.wrap(out_file));
             let mut target_name = wanted.to_string();
 
             for i in 0..archive.len() {
@@ -1218,15 +1257,15 @@ pub fn update_archive_entry(
             let src_file = File::open(archive_path).map_err(|e| format!("Open tar: {}", e))?;
             let out_file =
                 File::create(&temporary).map_err(|e| format!("Create temp tar: {}", e))?;
-            rewrite_tar_update(src_file, out_file, wanted, source_file)?;
+            rewrite_tar_update(cancel.wrap(src_file), cancel.wrap(out_file), wanted, source_file)?;
         }
         ArchiveKind::TarGz => {
             let src_file = File::open(archive_path).map_err(|e| format!("Open tar.gz: {}", e))?;
             let out_file =
                 File::create(&temporary).map_err(|e| format!("Create temp tar.gz: {}", e))?;
             let gz_in = GzDecoder::new(src_file);
-            let gz_out = GzEncoder::new(out_file, Compression::default());
-            let gz_out = rewrite_tar_update(gz_in, gz_out, wanted, source_file)?;
+            let gz_out = GzEncoder::new(cancel.wrap(out_file), Compression::default());
+            let gz_out = rewrite_tar_update(cancel.wrap(gz_in), gz_out, wanted, source_file)?;
             gz_out.finish().map_err(|e| format!("Finish gz: {}", e))?;
         }
         ArchiveKind::ExternalTar => {
@@ -1234,6 +1273,7 @@ pub fn update_archive_entry(
         }
     }
 
+    cancel.check().map_err(|e| e.to_string())?;
     fs::rename(&temporary, archive_path).map_err(|e| format!("Update archive: {}", e))?;
     Ok(())
 }
@@ -1274,6 +1314,15 @@ pub fn delete_archive_entries(
     archive_path: &Path,
     internal_paths: &[String],
 ) -> Result<usize, String> {
+    delete_archive_entries_with_cancel(archive_path, internal_paths, &Cancellation::default())
+}
+
+pub(crate) fn delete_archive_entries_with_cancel(
+    archive_path: &Path,
+    internal_paths: &[String],
+    cancel: &Cancellation,
+) -> Result<usize, String> {
+    cancel.check().map_err(|e| e.to_string())?;
     let kind = detect_archive_kind(archive_path)
         .ok_or_else(|| "Unsupported archive format".to_string())?;
     let selected: Vec<String> = internal_paths
@@ -1291,10 +1340,10 @@ pub fn delete_archive_entries(
         ArchiveKind::Zip => {
             let src_file = File::open(archive_path).map_err(|e| format!("Open zip: {}", e))?;
             let mut archive =
-                ZipArchive::new(src_file).map_err(|e| format!("Read zip: {}", e))?;
+                ZipArchive::new(cancel.wrap(src_file)).map_err(|e| format!("Read zip: {}", e))?;
             let out_file =
                 File::create(&temporary).map_err(|e| format!("Create temp zip: {}", e))?;
-            let mut writer = ZipWriter::new(out_file);
+            let mut writer = ZipWriter::new(cancel.wrap(out_file));
             for i in 0..archive.len() {
                 let entry = archive
                     .by_index(i)
@@ -1314,7 +1363,7 @@ pub fn delete_archive_entries(
             let src_file = File::open(archive_path).map_err(|e| format!("Open tar: {}", e))?;
             let out_file =
                 File::create(&temporary).map_err(|e| format!("Create temp tar: {}", e))?;
-            let (_, count) = rewrite_tar_delete(src_file, out_file, &selected)?;
+            let (_, count) = rewrite_tar_delete(cancel.wrap(src_file), cancel.wrap(out_file), &selected)?;
             removed = count;
         }
         ArchiveKind::TarGz => {
@@ -1322,8 +1371,8 @@ pub fn delete_archive_entries(
             let out_file =
                 File::create(&temporary).map_err(|e| format!("Create temp tar.gz: {}", e))?;
             let gz_in = GzDecoder::new(src_file);
-            let gz_out = GzEncoder::new(out_file, Compression::default());
-            let (gz_out, count) = rewrite_tar_delete(gz_in, gz_out, &selected)?;
+            let gz_out = GzEncoder::new(cancel.wrap(out_file), Compression::default());
+            let (gz_out, count) = rewrite_tar_delete(cancel.wrap(gz_in), gz_out, &selected)?;
             gz_out.finish().map_err(|e| format!("Finish gz: {}", e))?;
             removed = count;
         }
@@ -1332,6 +1381,7 @@ pub fn delete_archive_entries(
         }
     }
 
+    cancel.check().map_err(|e| e.to_string())?;
     fs::rename(&temporary, archive_path).map_err(|e| format!("Update archive: {}", e))?;
     Ok(removed)
 }
@@ -1525,7 +1575,7 @@ pub fn add_paths_to_archive(
     sources: &[PathBuf],
     policy: OverwritePolicy,
 ) -> OpSummary {
-    add_paths_to_archive_with_progress(archive_path, inner_dir, sources, policy, None)
+    add_paths_to_archive_with_progress(archive_path, inner_dir, sources, policy, CopyMeter::default())
 }
 
 pub(crate) fn add_paths_to_archive_with_progress(
@@ -1533,9 +1583,14 @@ pub(crate) fn add_paths_to_archive_with_progress(
     inner_dir: &str,
     sources: &[PathBuf],
     policy: OverwritePolicy,
-    report: Option<&mut dyn FnMut(CopyProgress)>,
+    mut meter: CopyMeter<'_>,
 ) -> OpSummary {
+    let cancel = meter.cancel.clone();
     let mut summary = OpSummary::default();
+    if cancel.is_requested() {
+        summary.cancelled = true;
+        return summary;
+    }
     let Some(kind) = detect_archive_kind(archive_path) else {
         summary.errors.push("Unsupported archive format".to_string());
         return summary;
@@ -1549,6 +1604,10 @@ pub(crate) fn add_paths_to_archive_with_progress(
 
     let resolved_archive = archive_path.canonicalize().ok();
     for src in sources {
+        if cancel.is_requested() {
+            summary.cancelled = true;
+            return summary;
+        }
         if let (Some(arc), Ok(res)) = (&resolved_archive, src.canonicalize()) {
             if &res == arc || (src.is_dir() && arc.starts_with(&res)) {
                 summary.errors.push(format!(
@@ -1560,10 +1619,11 @@ pub(crate) fn add_paths_to_archive_with_progress(
         }
     }
 
-    let existing_entries = match read_all_archive_entries(archive_path) {
+    let existing_entries = match read_all_archive_entries_with_cancel(archive_path, &cancel) {
         Ok(list) => list,
         Err(e) => {
-            summary.errors.push(e);
+            summary.cancelled = cancel.is_requested();
+            if !summary.cancelled { summary.errors.push(e); }
             return summary;
         }
     };
@@ -1578,6 +1638,10 @@ pub(crate) fn add_paths_to_archive_with_progress(
     let mut replace_set: HashSet<String> = HashSet::new();
 
     for src in sources {
+        if cancel.is_requested() {
+            summary.cancelled = true;
+            return summary;
+        }
         let Some(base_name) = src.file_name().map(|s| s.to_string_lossy().into_owned()) else {
             continue;
         };
@@ -1588,6 +1652,10 @@ pub(crate) fn add_paths_to_archive_with_progress(
                 format!("{}/{}", prefix, base_name)
             };
             for entry in WalkDir::new(src).into_iter().flatten() {
+                if cancel.is_requested() {
+                    summary.cancelled = true;
+                    return summary;
+                }
                 let p = entry.path();
                 let rel = p
                     .strip_prefix(src)
@@ -1660,7 +1728,6 @@ pub(crate) fn add_paths_to_archive_with_progress(
         }
     };
 
-    let mut meter = CopyMeter::new(report);
     let total_bytes: u64 = planned
         .iter()
         .filter(|(_, _, is_dir)| !*is_dir)
@@ -1681,7 +1748,7 @@ pub(crate) fn add_paths_to_archive_with_progress(
             let src_file = File::open(archive_path).map_err(|e| format!("Open tar: {}", e));
             let out_file = File::create(&temporary).map_err(|e| format!("Create temp tar: {}", e));
             match (src_file, out_file) {
-                (Ok(sf), Ok(of)) => rewrite_tar_add(sf, of, &replace_set, &planned, &mut meter, &mut summary).map(|_| ()),
+                (Ok(sf), Ok(of)) => rewrite_tar_add(cancel.wrap(sf), cancel.wrap(of), &replace_set, &planned, &mut meter, &mut summary).map(|_| ()),
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
@@ -1692,8 +1759,8 @@ pub(crate) fn add_paths_to_archive_with_progress(
             match (src_file, out_file) {
                 (Ok(sf), Ok(of)) => {
                     let gz_in = GzDecoder::new(sf);
-                    let gz_out = GzEncoder::new(of, Compression::default());
-                    rewrite_tar_add(gz_in, gz_out, &replace_set, &planned, &mut meter, &mut summary)
+                    let gz_out = GzEncoder::new(cancel.wrap(of), Compression::default());
+                    rewrite_tar_add(cancel.wrap(gz_in), gz_out, &replace_set, &planned, &mut meter, &mut summary)
                         .and_then(|gz| gz.finish().map_err(|e| format!("Finish gz: {}", e)).map(|_| ()))
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
@@ -1703,6 +1770,13 @@ pub(crate) fn add_paths_to_archive_with_progress(
     };
     meter.finish();
 
+    if cancel.is_requested() {
+        summary.cancelled = true;
+        summary.files_processed = 0;
+        summary.dirs_processed = 0;
+        summary.bytes_processed = 0;
+        return summary;
+    }
     if let Err(e) = result {
         summary.errors.push(e);
         return summary;
@@ -1722,9 +1796,9 @@ fn add_to_zip(
     summary: &mut OpSummary,
 ) -> Result<(), String> {
     let src_file = File::open(archive_path).map_err(|e| format!("Open zip: {}", e))?;
-    let mut archive = ZipArchive::new(src_file).map_err(|e| format!("Read zip: {}", e))?;
+    let mut archive = ZipArchive::new(meter.cancel.wrap(src_file)).map_err(|e| format!("Read zip: {}", e))?;
     let out_file = File::create(temporary).map_err(|e| format!("Create temp zip: {}", e))?;
-    let mut writer = ZipWriter::new(out_file);
+    let mut writer = ZipWriter::new(meter.cancel.wrap(out_file));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     for i in 0..archive.len() {
@@ -1741,6 +1815,7 @@ fn add_to_zip(
     }
 
     for (src_path, internal, is_dir) in planned {
+        meter.cancel.check().map_err(|e| e.to_string())?;
         if *is_dir {
             let dir_name = if internal.ends_with('/') {
                 internal.clone()
@@ -1797,6 +1872,7 @@ fn rewrite_tar_add<R: Read, W: Write>(
     }
 
     for (src_path, internal, is_dir) in planned {
+        meter.cancel.check().map_err(|e| e.to_string())?;
         if *is_dir {
             builder
                 .append_dir(internal, src_path)
@@ -1821,6 +1897,27 @@ fn rewrite_tar_add<R: Read, W: Write>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancelling_zip_pack_preserves_the_previous_archive_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("file.txt");
+        let output = dir.path().join("archive.zip");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&output, b"original").unwrap();
+        let cancel = Cancellation::new();
+        let mut report = |_| cancel.request();
+        let result = pack_files_with_progress(
+            &[source],
+            &output,
+            ArchiveFormat::Zip,
+            CopyMeter::new(Some(&mut report), cancel.clone()),
+        );
+
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(fs::read(output).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn seven_zip_browses_previews_and_extracts() {
@@ -1839,7 +1936,8 @@ mod tests {
             b"7-Zip contents"
         );
         let output = dir.path().join("output");
-        unpack_archive(&archive, &output).unwrap();
+        unpack_archive_with_progress(&archive, &output, CopyMeter::new(None, Cancellation::new()))
+            .unwrap();
         assert_eq!(
             fs::read(output.join("메모 [1].txt")).unwrap(),
             b"7-Zip contents"
@@ -1861,7 +1959,7 @@ mod tests {
             &[src],
             &zip_path,
             ArchiveFormat::Zip,
-            Some(&mut |progress| packed_progress.push(progress)),
+            CopyMeter::new(Some(&mut |progress| packed_progress.push(progress)), Cancellation::default()),
         )
         .unwrap();
         assert_eq!(count, 1);
@@ -1880,7 +1978,7 @@ mod tests {
         let ucount = unpack_archive_with_progress(
             &zip_path,
             &unpacked,
-            Some(&mut |progress| unpacked_progress.push(progress)),
+            CopyMeter::new(Some(&mut |progress| unpacked_progress.push(progress)), Cancellation::default()),
         )
         .unwrap();
         assert_eq!(ucount, 1);
@@ -1915,6 +2013,15 @@ mod tests {
         assert_eq!(bytes, b"archived bytes");
         let listing = list_archive_entries(&tar_path, "").unwrap();
         assert!(listing.iter().any(|e| e.name == "data" && e.is_dir));
+
+        let destination = base.join("extracted");
+        let existing = destination.join("data");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("keep.txt"), b"existing file").unwrap();
+        unpack_archive_with_progress(&tar_path, &destination, CopyMeter::new(None, Cancellation::new()))
+            .unwrap();
+        assert_eq!(fs::read(existing.join("hello.txt")).unwrap(), b"archived bytes");
+        assert_eq!(fs::read(existing.join("keep.txt")).unwrap(), b"existing file");
 
         let _ = fs::remove_dir_all(&base);
     }

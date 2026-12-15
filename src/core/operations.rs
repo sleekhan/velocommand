@@ -1,3 +1,4 @@
+use crate::core::cancel::Cancellation;
 use crate::platform::macos_bridge;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ pub struct OpSummary {
     pub bytes_processed: u64,
     pub skipped: usize,
     pub errors: Vec<String>,
+    pub cancelled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -35,19 +37,25 @@ pub(crate) struct CopyMeter<'a> {
     report: Option<&'a mut dyn FnMut(CopyProgress)>,
     progress: CopyProgress,
     emitted_at: Option<Instant>,
+    pub(crate) cancel: Cancellation,
 }
 
 impl CopyMeter<'_> {
-    pub(crate) fn new(report: Option<&mut dyn FnMut(CopyProgress)>) -> CopyMeter<'_> {
+    pub(crate) fn new(
+        report: Option<&mut dyn FnMut(CopyProgress)>,
+        cancel: Cancellation,
+    ) -> CopyMeter<'_> {
         CopyMeter {
             report,
+            cancel,
             ..CopyMeter::default()
         }
     }
 
-    pub(crate) fn prepare(&mut self, sources: &[PathBuf]) {
+    pub(crate) fn prepare(&mut self, sources: &[PathBuf]) -> io::Result<()> {
+        self.cancel.check()?;
         if self.report.is_none() {
-            return;
+            return Ok(());
         }
         for source in sources {
             for entry in WalkDir::new(source)
@@ -55,6 +63,7 @@ impl CopyMeter<'_> {
                 .into_iter()
                 .flatten()
             {
+                self.cancel.check()?;
                 self.progress.total_items += 1;
                 if entry.file_type().is_file() {
                     if let Ok(info) = entry.metadata() {
@@ -65,6 +74,7 @@ impl CopyMeter<'_> {
             }
         }
         self.emit(None, 0, true);
+        Ok(())
     }
 
     pub(crate) fn set_totals(&mut self, bytes: u64, items: usize) {
@@ -91,6 +101,7 @@ impl CopyMeter<'_> {
         }
         impl io::Write for MeteredWriter<'_, '_> {
             fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.meter.cancel.check()?;
                 let count = self.writer.write(buffer)?;
                 self.bytes = self.bytes.saturating_add(count as u64);
                 self.meter.emit(Some(self.path), self.bytes, false);
@@ -102,9 +113,10 @@ impl CopyMeter<'_> {
             }
         }
 
-        if self.report.is_none() {
+        if self.report.is_none() && !self.cancel.is_enabled() {
             return io::copy(reader, writer);
         }
+        self.cancel.check()?;
         let mut output = MeteredWriter {
             writer,
             meter: self,
@@ -138,6 +150,30 @@ impl CopyMeter<'_> {
         self.progress.processed_items += 1;
         self.progress.processed_bytes = self.progress.processed_bytes.saturating_add(bytes);
         self.emit(Some(path), 0, false);
+    }
+
+    pub(crate) fn copy_to_path(
+        &mut self,
+        path: &Path,
+        reader: &mut dyn io::Read,
+        policy: OverwritePolicy,
+    ) -> io::Result<u64> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let staging = tempfile::tempdir_in(parent)?;
+        let temporary = staging.path().join("data");
+        let mut staged = fs::File::create(&temporary)?;
+        if policy == OverwritePolicy::Overwrite {
+            if let Ok(metadata) = path.symlink_metadata() {
+                if metadata.is_file() {
+                    staged.set_permissions(metadata.permissions())?;
+                }
+            }
+        }
+        let bytes = self.copy_stream(path, reader, &mut staged)?;
+        self.cancel.check()?;
+        drop(staged);
+        publish_file(tempfile::TempPath::try_from_path(temporary)?, path, policy)?;
+        Ok(bytes)
     }
 }
 
@@ -185,26 +221,20 @@ pub(crate) fn unique_dest_path(dest: &Path) -> PathBuf {
 
 /// Copy a list of source paths into `dest_dir` (F5).
 pub fn copy_paths(sources: &[PathBuf], dest_dir: &Path, policy: OverwritePolicy) -> OpSummary {
-    copy_paths_inner(sources, dest_dir, policy, CopyMeter::default())
+    copy_paths_with_progress(sources, dest_dir, policy, CopyMeter::default())
 }
 
 pub(crate) fn copy_paths_with_progress(
     sources: &[PathBuf],
     dest_dir: &Path,
     policy: OverwritePolicy,
-    report: &mut dyn FnMut(CopyProgress),
-) -> OpSummary {
-    copy_paths_inner(sources, dest_dir, policy, CopyMeter::new(Some(report)))
-}
-
-fn copy_paths_inner(
-    sources: &[PathBuf],
-    dest_dir: &Path,
-    policy: OverwritePolicy,
     mut meter: CopyMeter<'_>,
 ) -> OpSummary {
-    meter.prepare(sources);
     let mut summary = OpSummary::default();
+    if meter.prepare(sources).is_err() {
+        summary.cancelled = true;
+        return summary;
+    }
     if !dest_dir.is_dir() {
         if let Err(e) = fs::create_dir_all(dest_dir) {
             summary
@@ -216,6 +246,10 @@ fn copy_paths_inner(
 
     let real_dest = dest_dir.canonicalize().ok();
     for src in sources {
+        if meter.cancel.is_requested() {
+            summary.cancelled = true;
+            break;
+        }
         let Some(name) = src.file_name() else {
             continue;
         };
@@ -246,6 +280,9 @@ fn copy_paths_inner(
         }
 
         copy_single(src, &target, policy, &mut summary, &mut meter);
+        if summary.cancelled {
+            break;
+        }
     }
 
     meter.finish();
@@ -259,6 +296,10 @@ fn copy_single(
     summary: &mut OpSummary,
     meter: &mut CopyMeter<'_>,
 ) {
+    if meter.cancel.is_requested() {
+        summary.cancelled = true;
+        return;
+    }
     let metadata = match fs::symlink_metadata(src) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -306,6 +347,9 @@ fn copy_single(
                                 .push(format!("Read {}: {}", src.display(), error))
                         }
                     }
+                    if summary.cancelled {
+                        return;
+                    }
                 }
             }
             Err(e) => summary
@@ -333,10 +377,14 @@ fn copy_single(
             target.to_path_buf()
         };
 
-        let track_progress = meter.report.is_some();
-        let mut report = |count| meter.emit(Some(src), count, false);
-        let report = track_progress.then_some(&mut report as &mut dyn FnMut(u64));
-        match copy_leaf(src, &final_target, &metadata, policy, report) {
+        let cancel = meter.cancel.clone();
+        let track_progress = meter.report.is_some() || cancel.is_enabled();
+        let mut report = |count| {
+            meter.emit(Some(src), count, false);
+            !cancel.is_requested()
+        };
+        let report = track_progress.then_some(&mut report as &mut dyn FnMut(u64) -> bool);
+        match copy_leaf(src, &final_target, &metadata, policy, report, &cancel) {
             Ok(bytes) => {
                 summary.files_processed += 1;
                 summary.bytes_processed = summary.bytes_processed.saturating_add(bytes);
@@ -345,6 +393,10 @@ fn copy_single(
                 if e.kind() == io::ErrorKind::AlreadyExists && policy == OverwritePolicy::Skip =>
             {
                 summary.skipped += 1
+            }
+            Err(_) if cancel.is_requested() => {
+                summary.cancelled = true;
+                return;
             }
             Err(e) => summary.errors.push(format!(
                 "copy {} -> {}: {}",
@@ -357,12 +409,21 @@ fn copy_single(
     }
 }
 
+pub(crate) fn copy_file_cancellable(src: &Path, dest: &Path, cancel: &Cancellation) -> io::Result<u64> {
+    cancel.check()?;
+    let metadata = fs::metadata(src)?;
+    let mut check = |_| !cancel.is_requested();
+    let report = cancel.is_enabled().then_some(&mut check as &mut dyn FnMut(u64) -> bool);
+    copy_leaf(src, dest, &metadata, OverwritePolicy::Overwrite, report, cancel)
+}
+
 fn copy_leaf(
     src: &Path,
     dest: &Path,
     metadata: &fs::Metadata,
     policy: OverwritePolicy,
-    report: Option<&mut dyn FnMut(u64)>,
+    report: Option<&mut dyn FnMut(u64) -> bool>,
+    cancel: &Cancellation,
 ) -> io::Result<u64> {
     let parent = dest
         .parent()
@@ -383,7 +444,12 @@ fn copy_leaf(
             "Source is not a regular file or symbolic link",
         ));
     };
-    let staged = tempfile::TempPath::try_from_path(path)?;
+    cancel.check()?;
+    publish_file(tempfile::TempPath::try_from_path(path)?, dest, policy)?;
+    Ok(bytes)
+}
+
+fn publish_file(staged: tempfile::TempPath, dest: &Path, policy: OverwritePolicy) -> io::Result<()> {
     if policy == OverwritePolicy::Overwrite {
         staged.persist(dest).map_err(|failure| failure.error)?;
     } else {
@@ -391,7 +457,7 @@ fn copy_leaf(
             .persist_noclobber(dest)
             .map_err(|failure| failure.error)?;
     }
-    Ok(bytes)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -405,15 +471,36 @@ fn copy_link(src: &Path, dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn copy_file_data(src: &Path, dest: &Path, _: Option<&mut dyn FnMut(u64)>) -> io::Result<()> {
-    fs::copy(src, dest).map(|_| ())
+fn copy_file_data(
+    src: &Path,
+    dest: &Path,
+    report: Option<&mut dyn FnMut(u64) -> bool>,
+) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let Some(report) = report else { return fs::copy(src, dest).map(|_| ()) };
+    let mut source = fs::File::open(src)?;
+    let mut target = fs::File::create(dest)?;
+    let mut buffer = vec![0; 128 * 1024];
+    let mut copied = 0;
+    loop {
+        if !report(copied) {
+            return Err(io::Error::other(crate::core::cancel::CANCELLED));
+        }
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        target.write_all(&buffer[..count])?;
+        copied += count as u64;
+    }
+    target.set_permissions(source.metadata()?.permissions())
 }
 
 #[cfg(target_os = "macos")]
 fn copy_file_data(
     src: &Path,
     dest: &Path,
-    mut report: Option<&mut dyn FnMut(u64)>,
+    mut report: Option<&mut dyn FnMut(u64) -> bool>,
 ) -> io::Result<()> {
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -436,7 +523,9 @@ fn copy_file_data(
                     (&mut bytes as *mut libc::off_t).cast(),
                 ) == 0
                 {
-                    (*context.cast::<&mut dyn FnMut(u64)>())(bytes.max(0) as u64);
+                    if !(*context.cast::<&mut dyn FnMut(u64) -> bool>())(bytes.max(0) as u64) {
+                        return libc::COPYFILE_QUIT;
+                    }
                 }
             }
         }
@@ -462,7 +551,7 @@ fn copy_file_data(
                 || libc::copyfile_state_set(
                     state,
                     libc::COPYFILE_STATE_STATUS_CTX as u32,
-                    (callback as *mut &mut dyn FnMut(u64)).cast(),
+                    (callback as *mut &mut dyn FnMut(u64) -> bool).cast(),
                 ) != 0
         } else {
             false
@@ -494,7 +583,20 @@ fn copy_file_data(
 /// Move a list of source paths into `dest_dir` (F6).
 /// Uses atomic `fs::rename` when on the same filesystem, falling back to copy + remove.
 pub fn move_paths(sources: &[PathBuf], dest_dir: &Path, policy: OverwritePolicy) -> OpSummary {
+    move_paths_with_progress(sources, dest_dir, policy, CopyMeter::default())
+}
+
+pub(crate) fn move_paths_with_progress(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy: OverwritePolicy,
+    mut meter: CopyMeter<'_>,
+) -> OpSummary {
     let mut summary = OpSummary::default();
+    if meter.cancel.is_requested() {
+        summary.cancelled = true;
+        return summary;
+    }
     if !dest_dir.is_dir() {
         if let Err(e) = fs::create_dir_all(dest_dir) {
             summary
@@ -504,40 +606,42 @@ pub fn move_paths(sources: &[PathBuf], dest_dir: &Path, policy: OverwritePolicy)
         }
     }
 
+    let real_dest = dest_dir.canonicalize().ok();
     for src in sources {
+        if meter.cancel.is_requested() {
+            summary.cancelled = true;
+            break;
+        }
         let Some(name) = src.file_name() else {
             continue;
         };
         let mut target = dest_dir.join(name);
-        if target == *src {
+        let same_parent = src.parent().and_then(|parent| parent.canonicalize().ok());
+        if target == *src || same_parent.as_ref().zip(real_dest.as_ref()).is_some_and(|(src, dest)| src == dest) {
             summary.skipped += 1;
             continue;
         }
-        if src.is_dir() && target.starts_with(src) {
+        if src.symlink_metadata().is_ok_and(|info| info.is_dir())
+            && src.canonicalize().ok().zip(real_dest.as_ref()).is_some_and(|(src, dest)| dest.starts_with(src))
+        {
             summary.errors.push(format!(
                 "Cannot move directory into itself: {}",
                 src.display()
             ));
             continue;
         }
-        if target.exists() {
+        if target.symlink_metadata().is_ok() {
             match policy {
                 OverwritePolicy::Skip => {
                     summary.skipped += 1;
                     continue;
                 }
                 OverwritePolicy::AutoRename => target = unique_dest_path(&target),
-                OverwritePolicy::Overwrite => {
-                    if target.is_dir() {
-                        let _ = fs::remove_dir_all(&target);
-                    } else {
-                        let _ = fs::remove_file(&target);
-                    }
-                }
+                OverwritePolicy::Overwrite => {}
             }
         }
 
-        match fs::rename(src, &target) {
+        match publish_move(src, &target, policy) {
             Ok(()) => {
                 if target.is_dir() {
                     summary.dirs_processed += 1;
@@ -548,11 +652,26 @@ pub fn move_paths(sources: &[PathBuf], dest_dir: &Path, policy: OverwritePolicy)
                     }
                 }
             }
-            Err(_) => {
-                // Cross-device move fallback: copy then remove
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                let staging = match tempfile::tempdir_in(dest_dir) {
+                    Ok(staging) => staging,
+                    Err(error) => {
+                        summary.errors.push(format!("Stage {}: {error}", target.display()));
+                        continue;
+                    }
+                };
+                let staged = staging.path().join("data");
                 let mut sub = OpSummary::default();
-                copy_single(src, &target, policy, &mut sub, &mut CopyMeter::default());
+                copy_single(src, &staged, policy, &mut sub, &mut meter);
+                if sub.cancelled || meter.cancel.is_requested() {
+                    summary.cancelled = true;
+                    break;
+                }
                 if sub.errors.is_empty() && sub.skipped == 0 {
+                    if let Err(error) = publish_move(&staged, &target, policy) {
+                        summary.errors.push(format!("Move to {}: {error}", target.display()));
+                        continue;
+                    }
                     let rm_res = if src
                         .symlink_metadata()
                         .is_ok_and(|metadata| metadata.is_dir())
@@ -566,18 +685,44 @@ pub fn move_paths(sources: &[PathBuf], dest_dir: &Path, policy: OverwritePolicy)
                             .errors
                             .push(format!("remove source {}: {}", src.display(), e));
                     }
+                    summary.files_processed += sub.files_processed;
+                    summary.dirs_processed += sub.dirs_processed;
+                    summary.bytes_processed =
+                        summary.bytes_processed.saturating_add(sub.bytes_processed);
                 }
-                summary.files_processed += sub.files_processed;
-                summary.dirs_processed += sub.dirs_processed;
-                summary.bytes_processed =
-                    summary.bytes_processed.saturating_add(sub.bytes_processed);
                 summary.skipped += sub.skipped;
                 summary.errors.extend(sub.errors);
             }
+            Err(error) => summary.errors.push(format!("Move {}: {error}", src.display())),
         }
     }
 
     summary
+}
+
+fn publish_move(src: &Path, dest: &Path, policy: OverwritePolicy) -> io::Result<()> {
+    let Ok(existing) = dest.symlink_metadata() else { return fs::rename(src, dest) };
+    if policy != OverwritePolicy::Overwrite {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Move destination exists"));
+    }
+    if !existing.is_dir() && !src.symlink_metadata()?.is_dir() {
+        return fs::rename(src, dest);
+    }
+
+    let backup = tempfile::tempdir_in(dest.parent().unwrap_or(Path::new(".")))?;
+    let saved = backup.path().join("previous");
+    fs::rename(dest, &saved)?;
+    if let Err(error) = fs::rename(src, dest) {
+        if let Err(restore) = fs::rename(&saved, dest) {
+            let preserved = backup.keep();
+            return Err(io::Error::other(format!(
+                "Move failed: {error}; restore failed: {restore}. Previous destination is in {}",
+                preserved.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Rename a single file/folder in place (Shift+F6).
@@ -680,6 +825,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelling_a_staged_write_preserves_the_previous_file() {
+        struct CancelDuringRead {
+            cancel: Cancellation,
+            reads: usize,
+        }
+
+        impl io::Read for CancelDuringRead {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 2 {
+                    self.cancel.request();
+                } else if self.reads > 2 {
+                    return Ok(0);
+                }
+                buffer[..3].copy_from_slice(b"new");
+                Ok(3)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file.txt");
+        fs::write(&target, b"original").unwrap();
+        let cancel = Cancellation::new();
+        let mut reader = CancelDuringRead { cancel: cancel.clone(), reads: 0 };
+        let mut meter = CopyMeter::new(None, cancel);
+
+        assert!(meter.copy_to_path(&target, &mut reader, OverwritePolicy::Overwrite).is_err());
+        assert_eq!(reader.reads, 2);
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn copy_progress_counts_nested_items_and_skipped_files() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("source");
@@ -695,7 +873,7 @@ mod tests {
             &[source],
             &destination,
             OverwritePolicy::Skip,
-            &mut |update| progress.push(update),
+            CopyMeter::new(Some(&mut |update| progress.push(update)), Cancellation::default()),
         );
         assert!(summary.errors.is_empty(), "{:?}", summary.errors);
         assert_eq!(summary.files_processed, 1);
@@ -735,7 +913,7 @@ mod tests {
             .collect();
         fs::write(&source, &data).unwrap();
         let mut reports = Vec::new();
-        copy_file_data(&source, &target, Some(&mut |bytes| reports.push(bytes))).unwrap();
+        copy_file_data(&source, &target, Some(&mut |bytes| { reports.push(bytes); true })).unwrap();
         assert_eq!(fs::read(&target).unwrap(), data);
         if fs::metadata(source_dir.path()).unwrap().dev()
             != fs::metadata(target_dir.path()).unwrap().dev()

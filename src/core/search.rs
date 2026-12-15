@@ -1,3 +1,4 @@
+use crate::core::cancel::Cancellation;
 use crate::core::{archive, fs_entry, tools};
 use chrono::{DateTime, Local, NaiveDate};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -114,6 +115,14 @@ pub fn matches_tc_pattern(filename: &str, pattern: &str) -> bool {
 }
 
 pub fn find_files(query: &SearchQuery) -> Result<Vec<SearchHit>, String> {
+    find_files_cancellable(query, &Cancellation::default())
+}
+
+pub(crate) fn find_files_cancellable(
+    query: &SearchQuery,
+    cancel: &Cancellation,
+) -> Result<Vec<SearchHit>, String> {
+    cancel.check().map_err(|e| e.to_string())?;
     let name_re = if query.use_regex_name && !query.name_pattern.trim().is_empty() {
         Some(
             RegexBuilder::new(query.name_pattern.trim())
@@ -153,14 +162,13 @@ pub fn find_files(query: &SearchQuery) -> Result<Vec<SearchHit>, String> {
         query.min_size_bytes.is_none_or(|min| size >= min)
             && query.max_size_bytes.is_none_or(|max| size <= max)
     };
-    let preview = |mut source: Option<&mut dyn Read>| -> Option<Option<String>> {
+    let preview = |source: Option<&mut dyn Read>| -> Option<Option<String>> {
         const MAX_SEARCH_BYTES: usize = 16 * 1024 * 1024;
         if query.content_query.is_empty() {
             return Some(None);
         }
         let mut bytes = Vec::new();
-        source
-            .take()?
+        cancel.wrap(source?)
             .take(MAX_SEARCH_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
@@ -191,6 +199,7 @@ pub fn find_files(query: &SearchQuery) -> Result<Vec<SearchHit>, String> {
         });
 
     for entry in walker.flatten() {
+        cancel.check().map_err(|e| e.to_string())?;
         if hits.len() >= query.max_results {
             break;
         }
@@ -236,7 +245,7 @@ pub fn find_files(query: &SearchQuery) -> Result<Vec<SearchHit>, String> {
             && fs_entry::is_supported_archive_path(path)
             && hits.len() < query.max_results
         {
-            let _ = archive::scan_archive_files(path, |name, size, source| {
+            let _ = archive::scan_archive_files(path, cancel, |name, size, source| {
                 let path_name = Path::new(name);
                 let visible =
                     query.include_hidden || !name.split('/').any(|part| part.starts_with('.'));
@@ -259,6 +268,7 @@ pub fn find_files(query: &SearchQuery) -> Result<Vec<SearchHit>, String> {
         }
     }
 
+    cancel.check().map_err(|e| e.to_string())?;
     Ok(hits)
 }
 

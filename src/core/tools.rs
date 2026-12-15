@@ -1,9 +1,11 @@
+use crate::core::cancel::{Cancellation, CANCELLED};
+use crate::core::operations::{CopyMeter, OverwritePolicy};
 use chardetng::EncodingDetector;
 use crc32fast::Hasher as Crc32Hasher;
 use md5::{Digest as Md5Digest, Md5};
 use sha2::Sha256;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -17,6 +19,11 @@ pub struct FileChecksums {
 
 /// Compute CRC32, MD5, and SHA-256 checksums for a file in a single streaming pass.
 pub fn compute_checksums(path: &Path) -> Result<FileChecksums, String> {
+    compute_checksums_cancellable(path, &Cancellation::default())
+}
+
+pub(crate) fn compute_checksums_cancellable(path: &Path, cancel: &Cancellation) -> Result<FileChecksums, String> {
+    cancel.check().map_err(|e| e.to_string())?;
     let mut file = File::open(path).map_err(|e| format!("Open {}: {}", path.display(), e))?;
     let mut crc = Crc32Hasher::new();
     let mut md5 = Md5::new();
@@ -25,6 +32,7 @@ pub fn compute_checksums(path: &Path) -> Result<FileChecksums, String> {
     let mut total = 0u64;
 
     loop {
+        cancel.check().map_err(|e| e.to_string())?;
         let n = file.read(&mut buf).map_err(|e| format!("Read error: {}", e))?;
         if n == 0 {
             break;
@@ -47,6 +55,16 @@ pub fn compute_checksums(path: &Path) -> Result<FileChecksums, String> {
 
 /// Split a large file into `.001`, `.002`, ... chunks (Total Commander Files -> Split File).
 pub fn split_file(src: &Path, dest_dir: &Path, chunk_bytes: u64) -> Result<Vec<PathBuf>, String> {
+    split_file_cancellable(src, dest_dir, chunk_bytes, &Cancellation::default())
+}
+
+pub(crate) fn split_file_cancellable(
+    src: &Path,
+    dest_dir: &Path,
+    chunk_bytes: u64,
+    cancel: &Cancellation,
+) -> Result<Vec<PathBuf>, String> {
+    cancel.check().map_err(|e| e.to_string())?;
     if chunk_bytes < 1024 {
         return Err("Chunk size must be at least 1024 bytes".to_string());
     }
@@ -56,43 +74,17 @@ pub fn split_file(src: &Path, dest_dir: &Path, chunk_bytes: u64) -> Result<Vec<P
         .map(|s| s.to_string_lossy().into_owned())
         .ok_or_else(|| "Invalid source file".to_string())?;
 
-    let mut input = File::open(src).map_err(|e| format!("Open {}: {}", src.display(), e))?;
+    let input = File::open(src).map_err(|e| format!("Open {}: {e}", src.display()))?;
+    let mut reader = BufReader::new(cancel.wrap(input));
+    let mut meter = CopyMeter::new(None, cancel.clone());
     let mut parts = Vec::new();
-    let mut part_idx = 1usize;
-    let mut buf = vec![0u8; 65536];
 
-    loop {
-        let part_path = dest_dir.join(format!("{}.{:03}", base_name, part_idx));
-        let mut remaining = chunk_bytes;
-        let mut wrote_any = false;
-        let mut out_opt: Option<File> = None;
-
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
-            let n = input.read(&mut buf[..to_read]).map_err(|e| format!("Read: {}", e))?;
-            if n == 0 {
-                break;
-            }
-            if out_opt.is_none() {
-                out_opt = Some(
-                    File::create(&part_path)
-                        .map_err(|e| format!("Create {}: {}", part_path.display(), e))?,
-                );
-            }
-            out_opt
-                .as_mut()
-                .unwrap()
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Write: {}", e))?;
-            remaining -= n as u64;
-            wrote_any = true;
-        }
-
-        if !wrote_any {
-            break;
-        }
-        parts.push(part_path);
-        part_idx += 1;
+    while !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+        let part = dest_dir.join(format!("{base_name}.{:03}", parts.len() + 1));
+        let mut chunk = reader.by_ref().take(chunk_bytes);
+        meter.copy_to_path(&part, &mut chunk, OverwritePolicy::Overwrite)
+            .map_err(|e| if cancel.is_requested() { CANCELLED.to_string() } else { format!("Write {}: {e}", part.display()) })?;
+        parts.push(part);
     }
 
     Ok(parts)
@@ -100,6 +92,15 @@ pub fn split_file(src: &Path, dest_dir: &Path, chunk_bytes: u64) -> Result<Vec<P
 
 /// Combine `.001`, `.002`, ... parts back into a single file (Total Commander Files -> Combine Files).
 pub fn combine_files(first_part: &Path, dest_file: &Path) -> Result<u64, String> {
+    combine_files_cancellable(first_part, dest_file, &Cancellation::default())
+}
+
+pub(crate) fn combine_files_cancellable(
+    first_part: &Path,
+    dest_file: &Path,
+    cancel: &Cancellation,
+) -> Result<u64, String> {
+    cancel.check().map_err(|e| e.to_string())?;
     let fname = first_part
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -107,34 +108,29 @@ pub fn combine_files(first_part: &Path, dest_file: &Path) -> Result<u64, String>
     let parent = first_part.parent().unwrap_or_else(|| Path::new("."));
     let prefix = fname.strip_suffix(".001").unwrap_or(&fname);
 
-    if let Some(p) = dest_file.parent() {
-        fs::create_dir_all(p).map_err(|e| format!("mkdir: {}", e))?;
-    }
-    let mut out = File::create(dest_file).map_err(|e| format!("Create {}: {}", dest_file.display(), e))?;
+    let dest_dir = dest_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir: {e}"))?;
+    let staging = tempfile::tempdir_in(dest_dir).map_err(|e| format!("Stage output: {e}"))?;
+    let temporary = staging.path().join("combined");
+    let mut out = File::create(&temporary).map_err(|e| format!("Create {}: {e}", dest_file.display()))?;
     let mut total = 0u64;
-    let mut idx = 1usize;
-    let mut buf = vec![0u8; 65536];
 
-    loop {
-        let part = parent.join(format!("{}.{:03}", prefix, idx));
+    for index in 1.. {
+        cancel.check().map_err(|e| e.to_string())?;
+        let part = parent.join(format!("{prefix}.{index:03}"));
         if !part.exists() {
+            if index == 1 {
+                return Err("No .001/.002 split parts found".to_string());
+            }
             break;
         }
-        let mut f = File::open(&part).map_err(|e| format!("Open {}: {}", part.display(), e))?;
-        loop {
-            let n = f.read(&mut buf).map_err(|e| format!("Read: {}", e))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).map_err(|e| format!("Write: {}", e))?;
-            total += n as u64;
-        }
-        idx += 1;
+        let file = File::open(&part).map_err(|e| format!("Open {}: {e}", part.display()))?;
+        total += io::copy(&mut cancel.wrap(file), &mut out).map_err(|e| e.to_string())?;
     }
 
-    if idx == 1 {
-        return Err("No .001/.002 split parts found".to_string());
-    }
+    cancel.check().map_err(|e| e.to_string())?;
+    drop(out);
+    fs::rename(temporary, dest_file).map_err(|e| format!("Publish {}: {e}", dest_file.display()))?;
     Ok(total)
 }
 

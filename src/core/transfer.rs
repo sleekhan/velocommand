@@ -1,5 +1,6 @@
 use crate::core::archive;
-use crate::core::operations::{self, OpSummary, OverwritePolicy};
+use crate::core::cancel::Cancellation;
+use crate::core::operations::{self, CopyMeter, OpSummary, OverwritePolicy};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -23,8 +24,20 @@ impl TransferKind {
 pub enum TransferState {
     Queued,
     Running,
+    Cancelling,
+    Cancelled,
     Completed,
     Failed,
+}
+
+impl TransferState {
+    pub(crate) fn can_cancel(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    fn is_busy(self) -> bool {
+        self.can_cancel() || self == Self::Cancelling
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +58,7 @@ pub struct TransferItem {
     pub state: TransferState,
     pub summary: Option<OpSummary>,
     pub error: Option<String>,
+    cancel: Cancellation,
 }
 
 impl TransferItem {
@@ -147,6 +161,7 @@ impl TransferQueue {
             state: TransferState::Queued,
             summary: None,
             error: None,
+            cancel: Cancellation::new(),
         };
         self.items.push(item.clone());
         let _ = self.job_tx.send(item);
@@ -159,18 +174,22 @@ impl TransferQueue {
             match ev {
                 TransferEvent::Started(id) => {
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-                        item.state = TransferState::Running;
+                        if item.state == TransferState::Queued {
+                            item.state = TransferState::Running;
+                        }
                     }
                 }
                 TransferEvent::Finished { id, summary, error } => {
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-                        item.summary = Some(summary);
                         item.error = error;
-                        item.state = if item.error.is_some() {
+                        item.state = if summary.cancelled {
+                            TransferState::Cancelled
+                        } else if item.error.is_some() {
                             TransferState::Failed
                         } else {
                             TransferState::Completed
                         };
+                        item.summary = Some(summary);
                     }
                 }
             }
@@ -181,16 +200,23 @@ impl TransferQueue {
     pub fn is_busy(&self) -> bool {
         self.items
             .iter()
-            .any(|i| matches!(i.state, TransferState::Queued | TransferState::Running))
+            .any(|i| i.state.is_busy())
     }
 
     pub fn items(&self) -> &[TransferItem] {
         &self.items
     }
 
+    pub fn cancel(&mut self, id: u64) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id && item.state.can_cancel()) {
+            item.cancel.request();
+            item.state = TransferState::Cancelling;
+        }
+    }
+
     pub fn clear_finished(&mut self) {
         self.items
-            .retain(|i| matches!(i.state, TransferState::Queued | TransferState::Running));
+            .retain(|i| i.state.is_busy());
     }
 }
 
@@ -201,15 +227,16 @@ pub(crate) fn run_transfer_with_progress(
     dest: &std::path::Path,
     dest_archive: Option<&ArchiveLocation>,
     policy: OverwritePolicy,
-    report: Option<&mut dyn FnMut(operations::CopyProgress)>,
+    meter: CopyMeter<'_>,
 ) -> OpSummary {
+    let cancel = meter.cancel.clone();
+    if cancel.is_requested() {
+        return OpSummary { cancelled: true, ..OpSummary::default() };
+    }
     match (source_archive, dest_archive) {
         (None, None) => match kind {
-            TransferKind::Move => operations::move_paths(sources, dest, policy),
-            TransferKind::Copy => match report {
-                Some(cb) => operations::copy_paths_with_progress(sources, dest, policy, cb),
-                None => operations::copy_paths(sources, dest, policy),
-            },
+            TransferKind::Move => operations::move_paths_with_progress(sources, dest, policy, meter),
+            TransferKind::Copy => operations::copy_paths_with_progress(sources, dest, policy, meter),
         },
         (Some(src_arc), None) => {
             let internal_paths: Vec<String> = sources
@@ -222,13 +249,17 @@ pub(crate) fn run_transfer_with_progress(
                 &internal_paths,
                 dest,
                 policy,
-                report,
+                meter,
             );
-            if kind == TransferKind::Move && summary.errors.is_empty() && summary.skipped == 0 {
+            if kind == TransferKind::Move && !summary.cancelled && summary.errors.is_empty() && summary.skipped == 0 {
                 if let Err(e) =
-                    archive::delete_archive_entries(&src_arc.archive_path, &internal_paths)
+                    archive::delete_archive_entries_with_cancel(&src_arc.archive_path, &internal_paths, &cancel)
                 {
-                    summary.errors.push(e);
+                    if cancel.is_requested() {
+                        summary.cancelled = true;
+                    } else {
+                        summary.errors.push(e);
+                    }
                 }
             }
             summary
@@ -239,11 +270,17 @@ pub(crate) fn run_transfer_with_progress(
                 &dst_arc.inner_dir,
                 sources,
                 policy,
-                report,
+                meter,
             );
-            if kind == TransferKind::Move && summary.errors.is_empty() && summary.skipped == 0 {
-                let del = operations::delete_paths(sources, true);
-                summary.errors.extend(del.errors);
+            if kind == TransferKind::Move && !summary.cancelled && summary.errors.is_empty() && summary.skipped == 0 {
+                for source in sources {
+                    if cancel.is_requested() {
+                        summary.cancelled = true;
+                        break;
+                    }
+                    let deleted = operations::delete_paths(std::slice::from_ref(source), true);
+                    summary.errors.extend(deleted.errors);
+                }
             }
             summary
         }
@@ -260,14 +297,15 @@ pub(crate) fn run_transfer_with_progress(
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
-            let extract_sum = archive::extract_archive_entries(
+            let extract_sum = archive::extract_archive_entries_with_progress(
                 &src_arc.archive_path,
                 &src_arc.inner_dir,
                 &internal_paths,
                 staging.path(),
                 OverwritePolicy::Overwrite,
+                CopyMeter::new(None, cancel.clone()),
             );
-            if !extract_sum.errors.is_empty() {
+            if extract_sum.cancelled || !extract_sum.errors.is_empty() {
                 return extract_sum;
             }
             let staged: Vec<PathBuf> = std::fs::read_dir(staging.path())
@@ -281,13 +319,17 @@ pub(crate) fn run_transfer_with_progress(
                 &dst_arc.inner_dir,
                 &staged,
                 policy,
-                report,
+                meter,
             );
-            if kind == TransferKind::Move && summary.errors.is_empty() && summary.skipped == 0 {
+            if kind == TransferKind::Move && !summary.cancelled && summary.errors.is_empty() && summary.skipped == 0 {
                 if let Err(e) =
-                    archive::delete_archive_entries(&src_arc.archive_path, &internal_paths)
+                    archive::delete_archive_entries_with_cancel(&src_arc.archive_path, &internal_paths, &cancel)
                 {
-                    summary.errors.push(e);
+                    if cancel.is_requested() {
+                        summary.cancelled = true;
+                    } else {
+                        summary.errors.push(e);
+                    }
                 }
             }
             summary
@@ -303,7 +345,7 @@ fn run_transfer_job(job: &TransferItem) -> OpSummary {
         &job.dest,
         job.dest_archive.as_ref(),
         job.policy,
-        None,
+        CopyMeter::new(None, job.cancel.clone()),
     )
 }
 
@@ -311,6 +353,28 @@ fn run_transfer_job(job: &TransferItem) -> OpSummary {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cancelled_queued_move_leaves_source_and_destination_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("destination");
+        fs::write(&source, b"keep me").unwrap();
+        let (job_tx, jobs) = mpsc::channel();
+        let (events, event_rx) = mpsc::channel();
+        let mut queue = TransferQueue { items: Vec::new(), job_tx, event_rx, next_id: 1 };
+        let id = queue.enqueue(TransferKind::Move, vec![source.clone()], destination.clone(), OverwritePolicy::Overwrite);
+        queue.cancel(id);
+        assert_eq!(queue.items()[0].state, TransferState::Cancelling);
+
+        let job = jobs.try_recv().unwrap();
+        let summary = run_transfer_job(&job);
+        events.send(TransferEvent::Finished { id, summary, error: None }).unwrap();
+        assert!(!queue.poll());
+        assert_eq!(queue.items()[0].state, TransferState::Cancelled);
+        assert_eq!(fs::read(source).unwrap(), b"keep me");
+        assert!(!destination.exists());
+    }
 
     #[test]
     fn queued_copy_runs_and_completes() {

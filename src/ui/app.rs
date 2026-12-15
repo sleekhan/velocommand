@@ -1,4 +1,5 @@
 use crate::core::archive::{self, ArchiveFormat};
+use crate::core::cancel::{Cancellation, CANCELLED};
 use crate::core::comments;
 use crate::core::diff::{self, DiffTag, SyncAction, SyncStatus};
 use crate::core::duplicates::{self, DuplicateQuery};
@@ -10,10 +11,10 @@ use crate::core::fs_entry::{
 };
 use crate::core::fs_meta;
 use crate::core::multi_rename::{self, MultiRenameConfig, RenameCase};
-use crate::core::operations::{self, OverwritePolicy};
+use crate::core::operations::{self, CopyMeter, OverwritePolicy};
 use crate::core::search::{self, SearchQuery};
 use crate::core::tools;
-use crate::core::transfer::{run_transfer_with_progress, ArchiveLocation, TransferKind, TransferQueue};
+use crate::core::transfer::{run_transfer_with_progress, ArchiveLocation, TransferKind, TransferQueue, TransferState};
 use crate::i18n::{tr, Lang};
 use crate::platform::macos_bridge;
 use crate::storage::config::{
@@ -45,6 +46,7 @@ struct ForegroundWork {
     result: Receiver<WorkResult>,
     progress: Receiver<operations::CopyProgress>,
     latest: Option<operations::CopyProgress>,
+    cancel: Cancellation,
 }
 
 struct ThumbnailMarquee {
@@ -201,12 +203,34 @@ impl VeloCommandApp {
         job: impl FnOnce(Sender<operations::CopyProgress>) -> T + Send + 'static,
         apply: impl FnOnce(&mut Self, T) + Send + 'static,
     ) {
+        self.start_work(ctx, label, Cancellation::default(), move |progress, _| job(progress), apply);
+    }
+
+    fn run_cancellable_work<T: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        label: &'static str,
+        job: impl FnOnce(Sender<operations::CopyProgress>, Cancellation) -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        self.start_work(ctx, label, Cancellation::new(), job, apply);
+    }
+
+    fn start_work<T: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        label: &'static str,
+        cancel: Cancellation,
+        job: impl FnOnce(Sender<operations::CopyProgress>, Cancellation) -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
         if self.foreground_work.is_some() {
             return;
         }
         let (sender, progress) = mpsc::channel();
+        let worker_cancel = cancel.clone();
         let result = startup::background(ctx, label, move || {
-            let value = job(sender);
+            let value = job(sender, worker_cancel);
             Box::new(move |app: &mut Self| apply(app, value)) as WorkResult
         });
         ctx.memory_mut(|memory| {
@@ -219,6 +243,7 @@ impl VeloCommandApp {
             result,
             progress,
             latest: None,
+            cancel,
         });
     }
 
@@ -246,14 +271,15 @@ impl VeloCommandApp {
         &mut self,
         ctx: &egui::Context,
         label: &'static str,
-        job: impl FnOnce(Sender<operations::CopyProgress>) -> Result<String, String> + Send + 'static,
+        job: impl FnOnce(Sender<operations::CopyProgress>, Cancellation) -> Result<String, String> + Send + 'static,
     ) {
-        self.run_work(ctx, label, job, |app, result| {
+        self.run_cancellable_work(ctx, label, job, |app, result| {
             match result {
                 Ok(message) => {
                     app.status_message = message;
                     app.log_op(app.status_message.clone());
                 }
+                Err(error) if error == CANCELLED => app.status_message = app.t(CANCELLED).into(),
                 Err(error) => app.status_message = error,
             }
             app.refresh_both();
@@ -280,6 +306,13 @@ impl VeloCommandApp {
                         ui.heading(self.t(work.label));
                     });
                     ui.add_space(6.0);
+                    if work.cancel.is_enabled() {
+                        let cancelling = work.cancel.is_requested();
+                        let label = if cancelling { self.t("Cancelling…") } else { self.t("Cancel") };
+                        if ui.add_enabled(!cancelling, egui::Button::new(label)).clicked() {
+                            work.cancel.request();
+                        }
+                    }
                     if let Some(progress) = &work.latest {
                         let ratio = if progress.total_bytes > 0 {
                             progress.processed_bytes as f64 / progress.total_bytes as f64
@@ -787,7 +820,6 @@ impl VeloCommandApp {
             min_date: String::new(),
             max_date: String::new(),
             hits: Vec::new(),
-            worker: None,
             results_root: PathBuf::new(),
             searched: false,
             error: None,
@@ -1171,19 +1203,25 @@ impl VeloCommandApp {
             self.status_message = self.t("Select at least one file for checksums.").to_string();
             return;
         }
-        self.run_work(ctx, "Calculating checksums…", move |_| {
+        self.run_cancellable_work(ctx, "Calculating checksums…", move |_, cancel| {
             let mut results = Vec::new();
             let mut error = None;
             for path in paths {
-                match tools::compute_checksums(&path) {
+                if cancel.is_requested() {
+                    return (Vec::new(), Some(CANCELLED.into()));
+                }
+                match tools::compute_checksums_cancellable(&path, &cancel) {
                     Ok(result) => results.push(result),
                     Err(reason) => error = Some(reason),
                 }
             }
+            if cancel.is_requested() {
+                return (Vec::new(), Some(CANCELLED.into()));
+            }
             (results, error)
         }, |app, (results, error)| {
             if let Some(reason) = error {
-                app.status_message = reason;
+                app.status_message = if reason == CANCELLED { app.t(CANCELLED).into() } else { reason };
             }
             if !results.is_empty() {
                 app.dialog = Some(ActiveDialog::Checksums { results, verify_input: String::new() });
@@ -1345,7 +1383,12 @@ impl VeloCommandApp {
         }) {
             self.arrow_selection = None;
         }
-        if self.foreground_work.is_some() {
+        if let Some(work) = &self.foreground_work {
+            if work.cancel.is_enabled()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                work.cancel.request();
+            }
             return;
         }
         if let Some(ActiveDialog::Preferences(window)) = &mut self.dialog {
@@ -1404,13 +1447,13 @@ impl VeloCommandApp {
                         return None;
                     };
                     let mut action = ShortcutAction::matching(mappings, key, modifiers);
-                    // macOS Backspace shares the default parent gesture with Delete.
+                    // Keep the macOS delete fallback for modified Backspace when no shortcut matches.
                     if cfg!(target_os = "macos")
                         && key == Key::Backspace
                         && !modifiers.alt
                         && !self.lister_open
                         && !mappings.contains_key(&Parent)
-                        && (action.is_none() || action == Some(Parent))
+                        && action.is_none()
                         && (modifiers.command
                             || !tab.selected.is_empty()
                             || tab.current_entry().is_some_and(|entry| !entry.is_parent))
@@ -3146,6 +3189,7 @@ impl VeloCommandApp {
         let pal = self.palette.clone();
         let mut open = true;
         let mut clear_finished = false;
+        let mut cancel_job = None;
         let busy = self.transfers.is_busy();
 
         dialog_window(ctx, t("Background Transfers"))
@@ -3181,17 +3225,19 @@ impl VeloCommandApp {
                     }
                     for item in self.transfers.items() {
                         let (state_label, color) = match item.state {
-                            crate::core::transfer::TransferState::Queued => {
+                            TransferState::Queued => {
                                 (t("Queued"), pal.muted_fg)
                             }
-                            crate::core::transfer::TransferState::Running => {
+                            TransferState::Running => {
                                 (t("Running"), pal.accent)
                             }
-                            crate::core::transfer::TransferState::Completed => (
+                            TransferState::Cancelling => (t("Cancelling…"), pal.muted_fg),
+                            TransferState::Cancelled => (t("Cancelled"), pal.muted_fg),
+                            TransferState::Completed => (
                                 t("Completed"),
                                 self.palette.success_fg(),
                             ),
-                            crate::core::transfer::TransferState::Failed => (
+                            TransferState::Failed => (
                                 t("Failed"),
                                 ui.visuals().error_fg_color,
                             ),
@@ -3207,12 +3253,15 @@ impl VeloCommandApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if item.state.can_cancel() && ui.small_button(t("Cancel")).clicked() {
+                                        cancel_job = Some(item.id);
+                                    }
                                     ui.colored_label(color, state_label);
                                 },
                             );
                         });
                         match item.state {
-                            crate::core::transfer::TransferState::Completed => {
+                            TransferState::Completed => {
                                 if let Some(sum) = &item.summary {
                                     ui.label(
                                         RichText::new(crate::i18n::message(lang, "{0} files, {1} folders, {2} ({3} skipped)", &[&(sum.files_processed).to_string(), &(sum.dirs_processed).to_string(), &(format_size(sum.bytes_processed)).to_string(), &(sum.skipped).to_string()]))
@@ -3221,7 +3270,7 @@ impl VeloCommandApp {
                                     );
                                 }
                             }
-                            crate::core::transfer::TransferState::Failed => {
+                            TransferState::Failed => {
                                 if let Some(err) = &item.error {
                                     ui.colored_label(
                                         ui.visuals().error_fg_color,
@@ -3236,6 +3285,9 @@ impl VeloCommandApp {
                 });
             });
 
+        if let Some(id) = cancel_job {
+            self.transfers.cancel(id);
+        }
         if clear_finished {
             self.transfers.clear_finished();
         }
@@ -3856,7 +3908,7 @@ impl VeloCommandApp {
                                     } else {
                                         "Copying files…"
                                     };
-                                    self.run_work(ctx, label, move |progress| {
+                                    self.run_cancellable_work(ctx, label, move |progress, cancel| {
                                         let mut cb = |update| {
                                             let _ = progress.send(update);
                                         };
@@ -3867,10 +3919,12 @@ impl VeloCommandApp {
                                             &dst,
                                             effective_dest_archive.as_ref(),
                                             policy,
-                                            Some(&mut cb),
+                                            CopyMeter::new(Some(&mut cb), cancel),
                                         )
                                     }, move |app, sum| {
-                                        app.status_message = if let Some(error) = sum.errors.first() {
+                                        app.status_message = if sum.cancelled {
+                                            app.t(CANCELLED).into()
+                                        } else if let Some(error) = sum.errors.first() {
                                             format!("Completed with errors: {error}")
                                         } else {
                                             format!(
@@ -4098,13 +4152,17 @@ impl VeloCommandApp {
                                 let src = temp_file.clone();
                                 let name = display_name.clone();
                                 let arc_label = arc_name.clone();
-                                self.run_work(
+                                self.run_cancellable_work(
                                     ctx,
                                     "Updating archive…",
-                                    move |_| archive::update_archive_entry(&arc_path, &internal, &src),
+                                    move |_, cancel| {
+                                        let result = archive::update_archive_entry_with_cancel(&arc_path, &internal, &src, &cancel);
+                                        result.map_err(|error| if cancel.is_requested() { CANCELLED.into() } else { error })
+                                    },
                                     move |app, result| {
                                         match result {
                                             Ok(()) => {
+                                                app.dialog = None;
                                                 app.status_message = crate::i18n::message(
                                                     app.lang,
                                                     "Repacked {0} into {1}",
@@ -4113,13 +4171,16 @@ impl VeloCommandApp {
                                                 app.log_op(app.status_message.clone());
                                                 app.refresh_both();
                                             }
+                                            Err(error) if error == CANCELLED => {
+                                                app.status_message = app.t(CANCELLED).into();
+                                            }
                                             Err(error) => {
+                                                app.dialog = None;
                                                 app.status_message = error;
                                             }
                                         }
                                     },
                                 );
-                                keep_open = false;
                             }
                             if ui.button(t("Ignore")).clicked() {
                                 self.sync_archive_edit_metadata(*edit_id);
@@ -4384,7 +4445,6 @@ impl VeloCommandApp {
                 min_date,
                 max_date,
                 hits,
-                worker,
                 results_root,
                 searched,
                 error,
@@ -4393,27 +4453,6 @@ impl VeloCommandApp {
                 let mut jump_to = None;
                 let mut view_path = None;
                 let mut feed_to_panel = false;
-                if let Some(receiver) = worker {
-                    match receiver.try_recv() {
-                        Ok((root, result)) => {
-                            *worker = None;
-                            match result {
-                                Ok(found) => {
-                                    *hits = found;
-                                    *results_root = root;
-                                    *searched = true;
-                                }
-                                Err(message) => *error = Some(message),
-                            }
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            *worker = None;
-                            *error = Some("Search stopped unexpectedly.".to_string());
-                        }
-                    }
-                }
-
                 dialog_window(ctx, t("Find Files..."))
                     .open(&mut open)
                     .default_size([780.0, 540.0])
@@ -4458,26 +4497,38 @@ impl VeloCommandApp {
                         });
 
                         ui.horizontal(|ui| {
-                            if confirm_button(ui, worker.is_none(), self.t("Start Search")) {
+                            if confirm_button(ui, true, t("Start Search")) {
                                 query.min_size_bytes = min_kb.trim().parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
                                 query.max_size_bytes = max_kb.trim().parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
                                 query.modified_after = search::parse_date(min_date);
                                 query.modified_before = search::parse_date(max_date);
-                                let (send, receive) = std::sync::mpsc::channel();
                                 let job = query.clone();
-                                let ctx = ctx.clone();
-                                std::thread::spawn(move || {
-                                    let result = search::find_files(&job);
-                                    let _ = send.send((job.root_dir, result));
-                                    ctx.request_repaint();
-                                });
-                                *worker = Some(receive);
+                                self.run_cancellable_work(
+                                    ctx,
+                                    "Searching files…",
+                                    move |_, cancel| {
+                                        let result = search::find_files_cancellable(&job, &cancel);
+                                        (job.root_dir, result)
+                                    },
+                                    |app, (root, result)| {
+                                        if let Some(ActiveDialog::FindFiles { hits, results_root, searched, error, .. }) = &mut app.dialog {
+                                            match result {
+                                                Ok(found) => {
+                                                    *hits = found;
+                                                    *results_root = root;
+                                                    *searched = true;
+                                                }
+                                                Err(reason) if reason == CANCELLED => {
+                                                    app.status_message = app.t(CANCELLED).into();
+                                                }
+                                                Err(reason) => *error = Some(reason),
+                                            }
+                                        }
+                                    },
+                                );
                                 *searched = false;
                                 *error = None;
                                 hits.clear();
-                            }
-                            if worker.is_some() {
-                                ui.spinner();
                             }
                             if *searched {
                                 ui.label(format!("{} {}", self.t("Search results"), hits.len()));
@@ -4760,12 +4811,15 @@ impl VeloCommandApp {
                             }
                             if *compared && confirm_button(ui, true, t("Synchronize Now")) {
                                 let (left, right, plan) = (left_dir.clone(), right_dir.clone(), entries.clone());
-                                self.run_work(ctx, "Synchronizing folders…", move |_| diff::execute_sync(&left, &right, &plan),
+                                self.run_cancellable_work(ctx, "Synchronizing folders…", move |_, cancel| diff::execute_sync_cancellable(&left, &right, &plan, &cancel),
                                     move |app, result| {
                                         match result {
                                             Ok(count) => {
                                                 app.dialog = None;
                                                 app.status_message = crate::i18n::message(lang, "Synchronized {0} files", &[&count.to_string()]);
+                                            }
+                                            Err(reason) if reason == CANCELLED => {
+                                                app.status_message = app.t(CANCELLED).into();
                                             }
                                             Err(reason) => {
                                                 if let Some(ActiveDialog::SyncDirs { error, .. }) = &mut app.dialog {
@@ -4851,8 +4905,9 @@ impl VeloCommandApp {
                                 let sources = sources.clone();
                                 let output = PathBuf::from(output_path.trim());
                                 let format = *format;
-                                self.run_file_work(ctx, "Creating archive…", move |progress| {
-                                    archive::pack_files_with_progress(&sources, &output, format, Some(&mut |update| { let _ = progress.send(update); })).map(|count| {
+                                self.run_file_work(ctx, "Creating archive…", move |progress, cancel| {
+                                    let mut report = |update| { let _ = progress.send(update); };
+                                    archive::pack_files_with_progress(&sources, &output, format, CopyMeter::new(Some(&mut report), cancel)).map(|count| {
                                         crate::i18n::message(lang, "Packed {0} files → {1}", &[&count.to_string(), &output.display().to_string()])
                                     })
                                 });
@@ -4880,8 +4935,9 @@ impl VeloCommandApp {
                             if confirm_button(ui, true, t("Extract")) {
                                 let archive_path = archive_path.clone();
                                 let destination = PathBuf::from(dest_dir.trim());
-                                self.run_file_work(ctx, "Extracting archive…", move |progress| {
-                                    archive::unpack_archive_with_progress(&archive_path, &destination, Some(&mut |update| { let _ = progress.send(update); })).map(|count| {
+                                self.run_file_work(ctx, "Extracting archive…", move |progress, cancel| {
+                                    let mut report = |update| { let _ = progress.send(update); };
+                                    archive::unpack_archive_with_progress(&archive_path, &destination, CopyMeter::new(Some(&mut report), cancel)).map(|count| {
                                         crate::i18n::message(lang, "Extracted {0} items to {1}", &[&count.to_string(), &destination.display().to_string()])
                                     })
                                 });
@@ -4957,8 +5013,8 @@ impl VeloCommandApp {
                                 let bytes = (mb * 1024.0 * 1024.0) as u64;
                                 let source = source.clone();
                                 let destination = PathBuf::from(dest_dir.trim());
-                                self.run_file_work(ctx, "Splitting file…", move |_| {
-                                    tools::split_file(&source, &destination, bytes).map(|parts| {
+                                self.run_file_work(ctx, "Splitting file…", move |_, cancel| {
+                                    tools::split_file_cancellable(&source, &destination, bytes, &cancel).map(|parts| {
                                         crate::i18n::message(lang, "Split into {0} parts", &[&parts.len().to_string()])
                                     })
                                 });
@@ -4986,8 +5042,8 @@ impl VeloCommandApp {
                             if confirm_button(ui, true, t("Combine")) {
                                 let first_part = first_part.clone();
                                 let destination = PathBuf::from(dest_file.trim());
-                                self.run_file_work(ctx, "Combining files…", move |_| {
-                                    tools::combine_files(&first_part, &destination).map(|bytes| {
+                                self.run_file_work(ctx, "Combining files…", move |_, cancel| {
+                                    tools::combine_files_cancellable(&first_part, &destination, &cancel).map(|bytes| {
                                         crate::i18n::message(lang, "Combined {0} into {1}", &[&format_size(bytes), &destination.display().to_string()])
                                     })
                                 });
@@ -5052,8 +5108,8 @@ impl VeloCommandApp {
                                     .unwrap_or(1)
                                     .max(1);
                                 let query = query.clone();
-                                self.run_work(ctx, "Finding duplicate files…",
-                                    move |_| duplicates::find_duplicates(&query),
+                                self.run_cancellable_work(ctx, "Finding duplicate files…",
+                                    move |_, cancel| duplicates::find_duplicates_cancellable(&query, &cancel),
                                     |app, result| {
                                         if let Some(ActiveDialog::DuplicateFiles { groups, searched, error, .. }) = &mut app.dialog {
                                             match result {
@@ -5061,6 +5117,9 @@ impl VeloCommandApp {
                                                     *groups = result;
                                                     *searched = true;
                                                     *error = None;
+                                                }
+                                                Err(reason) if reason == CANCELLED => {
+                                                    app.status_message = app.t(CANCELLED).into();
                                                 }
                                                 Err(reason) => *error = Some(reason),
                                             }
@@ -6480,6 +6539,107 @@ mod tests {
             HashSet::from(["first.txt".into(), "second.txt".into(), "third.txt".into()])
         );
         assert!(app.file_drag.is_none());
+    }
+
+    #[test]
+    fn progress_window_cancel_button_and_escape_signal_the_worker() {
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        config.language = "en".into();
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+
+        for use_button in [true, false] {
+            let (release, ready) = mpsc::channel();
+            app.run_cancellable_work(
+                &ctx,
+                "Copying files…",
+                move |_, cancel| {
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                    cancel.is_requested()
+                },
+                |app, cancelled| {
+                    assert!(cancelled);
+                    app.status_message = app.t(CANCELLED).into();
+                },
+            );
+            let mut frame = |events| {
+                ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                    app.handle_shortcuts(ctx);
+                    app.render_work(ctx);
+                })
+            };
+            if use_button {
+                frame(vec![]);
+                let output = frame(vec![]);
+                let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "Cancel" => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                }).expect("progress window should show Cancel");
+                let mouse = |pressed| egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(vec![egui::Event::PointerMoved(button), mouse(true)]);
+                frame(vec![mouse(false)]);
+            } else {
+                frame(vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+
+            release.send(()).unwrap();
+            let work = app.foreground_work.take().unwrap();
+            work.result.recv_timeout(Duration::from_secs(5)).unwrap()(&mut app);
+            assert_eq!(app.status_message, CANCELLED);
+        }
+    }
+
+    #[test]
+    fn backspace_navigates_to_parent_with_a_file_focused_or_selected() {
+        let fixture = tempfile::tempdir().unwrap();
+        let child = fixture.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let file = child.join("file.txt");
+        fs::write(&file, b"sample").unwrap();
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+
+        for selected in [false, true] {
+            let tab = app.left.tab_mut();
+            tab.navigate_to(child.clone(), false, true);
+            tab.focus_by_name("file.txt");
+            if selected {
+                tab.select_names(&["file.txt".into()]);
+            }
+            let input = egui::RawInput {
+                events: [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key: Key::Backspace,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.handle_shortcuts(ctx));
+
+            assert_eq!(app.left.tab().current_dir, fixture.path());
+            assert!(app.dialog.is_none());
+            assert!(file.is_file());
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use crate::core::cancel::{Cancellation, CANCELLED};
+use crate::core::operations;
 use similar::{ChangeTag, TextDiff};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -453,42 +455,39 @@ pub fn execute_sync(
     right_dir: &Path,
     entries: &[SyncEntry],
 ) -> Result<usize, String> {
-    let mut copied = 0usize;
-    for e in entries {
-        match e.action {
-            SyncAction::None => {}
-            SyncAction::CopyLeftToRight => {
-                if e.is_dir {
-                    let dst = right_dir.join(&e.rel_path);
-                    fs::create_dir_all(&dst).map_err(|err| format!("mkdir: {}", err))?;
-                    copied += 1;
-                    continue;
-                }
-                if let Some(ref lp) = e.left_path {
-                    let dst = right_dir.join(&e.rel_path);
-                    if let Some(p) = dst.parent() {
-                        fs::create_dir_all(p).map_err(|err| format!("mkdir: {}", err))?;
-                    }
-                    fs::copy(lp, &dst).map_err(|err| format!("copy {}: {}", e.rel_path, err))?;
-                    copied += 1;
-                }
+    execute_sync_cancellable(left_dir, right_dir, entries, &Cancellation::default())
+}
+
+pub(crate) fn execute_sync_cancellable(
+    left_dir: &Path,
+    right_dir: &Path,
+    entries: &[SyncEntry],
+    cancel: &Cancellation,
+) -> Result<usize, String> {
+    let mut copied = 0;
+    for entry in entries {
+        cancel.check().map_err(|e| e.to_string())?;
+        let (source, destination) = match entry.action {
+            SyncAction::None => continue,
+            SyncAction::CopyLeftToRight => (&entry.left_path, right_dir),
+            SyncAction::CopyRightToLeft => (&entry.right_path, left_dir),
+        };
+        let target = destination.join(&entry.rel_path);
+        if entry.is_dir {
+            fs::create_dir_all(&target).map_err(|e| format!("mkdir: {e}"))?;
+            copied += 1;
+        } else if let Some(source) = source {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
             }
-            SyncAction::CopyRightToLeft => {
-                if e.is_dir {
-                    let dst = left_dir.join(&e.rel_path);
-                    fs::create_dir_all(&dst).map_err(|err| format!("mkdir: {}", err))?;
-                    copied += 1;
-                    continue;
+            operations::copy_file_cancellable(source, &target, cancel).map_err(|e| {
+                if cancel.is_requested() {
+                    CANCELLED.to_string()
+                } else {
+                    format!("copy {}: {e}", entry.rel_path)
                 }
-                if let Some(ref rp) = e.right_path {
-                    let dst = left_dir.join(&e.rel_path);
-                    if let Some(p) = dst.parent() {
-                        fs::create_dir_all(p).map_err(|err| format!("mkdir: {}", err))?;
-                    }
-                    fs::copy(rp, &dst).map_err(|err| format!("copy {}: {}", e.rel_path, err))?;
-                    copied += 1;
-                }
-            }
+            })?;
+            copied += 1;
         }
     }
     Ok(copied)

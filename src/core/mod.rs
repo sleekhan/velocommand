@@ -1,4 +1,5 @@
 pub mod archive;
+pub(crate) mod cancel;
 pub mod comments;
 pub mod diff;
 pub mod duplicates;

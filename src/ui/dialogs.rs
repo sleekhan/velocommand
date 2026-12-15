@@ -15,7 +15,6 @@ use crate::ui::remote::RemoteBrowser;
 use crate::ui::theme::ThemePalette;
 use std::path::PathBuf;
 
-type SearchReply = (PathBuf, Result<Vec<SearchHit>, String>);
 type RenamePreviewReply = Result<Vec<RenamePreviewItem>, String>;
 
 pub(super) fn dialog_window<'open>(
@@ -223,7 +222,6 @@ pub enum ActiveDialog {
         min_date: String,
         max_date: String,
         hits: Vec<SearchHit>,
-        worker: Option<std::sync::mpsc::Receiver<SearchReply>>,
         results_root: PathBuf,
         searched: bool,
         error: Option<String>,

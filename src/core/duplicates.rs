@@ -1,3 +1,4 @@
+use crate::core::cancel::Cancellation;
 use crate::core::search::matches_tc_pattern;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -44,10 +45,15 @@ pub struct DuplicateGroup {
 
 /// Compute the SHA-256 of a file using a streaming 128 KiB buffer.
 pub fn hash_file(path: &Path) -> Result<String, String> {
+    hash_file_cancellable(path, &Cancellation::default())
+}
+
+fn hash_file_cancellable(path: &Path, cancel: &Cancellation) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| format!("Open {}: {}", path.display(), e))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 128 * 1024];
     loop {
+        cancel.check().map_err(|e| e.to_string())?;
         let n = file
             .read(&mut buf)
             .map_err(|e| format!("Read {}: {}", path.display(), e))?;
@@ -61,6 +67,14 @@ pub fn hash_file(path: &Path) -> Result<String, String> {
 
 /// Find duplicate files: first bucket by size (cheap), then confirm by SHA-256.
 pub fn find_duplicates(query: &DuplicateQuery) -> Result<Vec<DuplicateGroup>, String> {
+    find_duplicates_cancellable(query, &Cancellation::default())
+}
+
+pub(crate) fn find_duplicates_cancellable(
+    query: &DuplicateQuery,
+    cancel: &Cancellation,
+) -> Result<Vec<DuplicateGroup>, String> {
+    cancel.check().map_err(|e| e.to_string())?;
     if !query.root_dir.is_dir() {
         return Err(format!("Directory not found: {}", query.root_dir.display()));
     }
@@ -84,6 +98,7 @@ pub fn find_duplicates(query: &DuplicateQuery) -> Result<Vec<DuplicateGroup>, St
         });
 
     for entry in walker.flatten() {
+        cancel.check().map_err(|e| e.to_string())?;
         if considered >= query.max_files {
             break;
         }
@@ -118,7 +133,8 @@ pub fn find_duplicates(query: &DuplicateQuery) -> Result<Vec<DuplicateGroup>, St
         }
         let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for path in paths {
-            if let Ok(hash) = hash_file(&path) {
+            cancel.check().map_err(|e| e.to_string())?;
+            if let Ok(hash) = hash_file_cancellable(&path, cancel) {
                 by_hash.entry(hash).or_default().push(path);
             }
         }
@@ -140,6 +156,7 @@ pub fn find_duplicates(query: &DuplicateQuery) -> Result<Vec<DuplicateGroup>, St
             .then_with(|| b.files.len().cmp(&a.files.len()))
             .then_with(|| a.files[0].cmp(&b.files[0]))
     });
+    cancel.check().map_err(|e| e.to_string())?;
     Ok(groups)
 }
 
