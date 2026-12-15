@@ -1,16 +1,17 @@
-use crate::core::fs_entry::{
-    display_filename, format_size, is_supported_archive_path, split_stem_ext,
-};
 use crate::core::ftp::{FtpEntry, FtpSession};
 use crate::core::ftps::FtpsSession;
 use crate::core::sftp::SftpSession;
-use crate::i18n::{message, tr, Lang};
+use crate::i18n::{tr, Lang};
 use crate::storage::config::{RemoteProfile, RemoteProtocol as Protocol};
 use crate::ui::dialogs::{dialog_buttons, dialog_window};
-use crate::ui::icons::{file_icon_kind, paint_icon};
-use egui::{Color32, Context, Ui};
-use std::path::{Component, Path, PathBuf};
+use egui::{Context, Ui};
+use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+static NEXT_REMOTE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Protocol {
     pub(crate) fn name(self) -> &'static str {
@@ -18,6 +19,14 @@ impl Protocol {
             Self::Ftp => "FTP",
             Self::Ftps => "FTPS (Explicit)",
             Self::FtpsImplicit => "FTPS (Implicit)",
+            Self::Sftp => "SFTP",
+        }
+    }
+
+    pub(crate) fn short_tag(self) -> &'static str {
+        match self {
+            Self::Ftp => "FTP",
+            Self::Ftps | Self::FtpsImplicit => "FTPS",
             Self::Sftp => "SFTP",
         }
     }
@@ -31,196 +40,148 @@ impl Protocol {
     }
 }
 
-enum Session {
+pub enum RemoteSession {
     Ftp(FtpSession),
     Ftps(FtpsSession),
     Sftp(SftpSession),
 }
 
-macro_rules! both {
-    ($session:expr, $binding:ident => $operation:expr) => {
-        match $session {
-            Session::Ftp($binding) => $operation,
-            Session::Ftps($binding) => $operation,
-            Session::Sftp($binding) => $operation,
+impl RemoteSession {
+    pub fn cwd(&self) -> String {
+        match self {
+            Self::Ftp(s) => s.cwd.clone(),
+            Self::Ftps(s) => s.cwd.clone(),
+            Self::Sftp(s) => s.cwd.clone(),
         }
-    };
+    }
+
+    pub fn list_current(&mut self) -> Result<Vec<FtpEntry>, String> {
+        match self {
+            Self::Ftp(s) => s.list_current(),
+            Self::Ftps(s) => s.list_current(),
+            Self::Sftp(s) => s.list_current(),
+        }
+    }
+
+    pub fn change_dir(&mut self, path: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(s) => s.change_dir(path),
+            Self::Ftps(s) => s.change_dir(path),
+            Self::Sftp(s) => s.change_dir(path),
+        }
+    }
+
+    pub fn make_dir(&mut self, name: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(s) => s.make_dir(name),
+            Self::Ftps(s) => s.make_dir(name),
+            Self::Sftp(s) => s.make_dir(name),
+        }
+    }
+
+    pub fn remove_dir(&mut self, name: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(s) => s.remove_dir(name),
+            Self::Ftps(s) => s.remove_dir(name),
+            Self::Sftp(s) => s.remove_dir(name),
+        }
+    }
+
+    pub fn delete_file(&mut self, name: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(s) => s.delete_file(name),
+            Self::Ftps(s) => s.delete_file(name),
+            Self::Sftp(s) => s.delete_file(name),
+        }
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(s) => s.rename(from, to),
+            Self::Ftps(s) => s.rename(from, to),
+            Self::Sftp(s) => s.rename(from, to),
+        }
+    }
+
+    pub fn download_to(&mut self, name: &str, out: &mut File) -> Result<u64, String> {
+        match self {
+            Self::Ftp(s) => s.download_to(name, out),
+            Self::Ftps(s) => s.download_to(name, out),
+            Self::Sftp(s) => s.download(name, out),
+        }
+    }
+
+    pub fn upload(&mut self, local_path: &Path, remote_name: &str) -> Result<u64, String> {
+        match self {
+            Self::Ftp(s) => s.upload(local_path, remote_name),
+            Self::Ftps(s) => s.upload(local_path, remote_name),
+            Self::Sftp(s) => s.upload(local_path, remote_name),
+        }
+    }
 }
 
-struct Connection {
+#[derive(Clone)]
+pub struct ActiveRemote {
+    pub id: u64,
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub label: String,
+    pub session: Arc<Mutex<RemoteSession>>,
+}
+
+pub struct ConnectedRemote {
+    pub remote: ActiveRemote,
+    pub cwd: String,
+    pub entries: Vec<FtpEntry>,
+}
+
+struct ConnectRequest {
     protocol: Protocol,
     host: String,
     port: u16,
     user: String,
-    auth: String,
+    password: String,
+    identity: String,
 }
 
-enum Action {
-    Connect(Connection),
-    Refresh,
-    Navigate(String),
-    Create(String),
-    Delete(FtpEntry),
-    Rename(String, String),
-    Download(String, PathBuf),
-    Upload(Vec<PathBuf>),
-}
-
-#[derive(Default)]
-struct Reply {
-    session: Option<Session>,
-    cwd: Option<String>,
-    entries: Option<Vec<FtpEntry>>,
-    status: String,
-    error: Option<String>,
-    refresh_local: bool,
-}
-
-fn file_name(name: &str) -> Result<&str, String> {
-    let mut parts = Path::new(name).components();
-    if matches!(parts.next(), Some(Component::Normal(part)) if part == name)
-        && parts.next().is_none()
-        && !name.contains(['\r', '\n', '\0'])
-    {
-        Ok(name)
-    } else {
-        Err(format!("Invalid file name: {name:?}"))
-    }
-}
-
-fn refresh(session: &mut Session, reply: &mut Reply) {
-    reply.cwd = Some(both!(&*session, s => s.cwd.clone()));
-    match both!(session, s => s.list_current()) {
-        Ok(entries) => reply.entries = Some(entries),
-        Err(error) => {
-            reply.entries = Some(Vec::new());
-            if let Some(existing) = &mut reply.error {
-                existing.push_str(&format!("\nRefresh failed: {error}"));
-            } else {
-                reply.error = Some(error);
-            }
+fn connect_remote(req: ConnectRequest) -> Result<ConnectedRemote, String> {
+    let mut session = match req.protocol {
+        Protocol::Ftp => {
+            FtpSession::connect(&req.host, req.port, &req.user, &req.password)
+                .map(RemoteSession::Ftp)?
         }
-    }
-}
-
-fn run(session: Option<Session>, action: Action, lang: Lang) -> Reply {
-    let mut reply = Reply::default();
-    if let Action::Connect(connection) = action {
-        let Connection {
-            protocol,
-            host,
-            port,
-            user,
-            auth,
-        } = connection;
-        let result = match protocol {
-            Protocol::Ftp => FtpSession::connect(&host, port, &user, &auth).map(Session::Ftp),
-            Protocol::Ftps | Protocol::FtpsImplicit => FtpsSession::connect(
-                &host,
-                port,
-                &user,
-                &auth,
-                protocol == Protocol::FtpsImplicit,
-            )
-            .map(Session::Ftps),
-            Protocol::Sftp => SftpSession::connect(&host, port, &user, &auth).map(Session::Sftp),
-        };
-        match result {
-            Ok(mut session) => {
-                reply.status = message(lang, "Connected to {0}:{1}", &[&host, &port.to_string()]);
-                refresh(&mut session, &mut reply);
-                reply.session = Some(session);
-            }
-            Err(error) => reply.error = Some(error),
+        Protocol::Ftps | Protocol::FtpsImplicit => FtpsSession::connect(
+            &req.host,
+            req.port,
+            &req.user,
+            &req.password,
+            req.protocol == Protocol::FtpsImplicit,
+        )
+        .map(RemoteSession::Ftps)?,
+        Protocol::Sftp => {
+            SftpSession::connect(&req.host, req.port, &req.user, &req.password, &req.identity)
+                .map(RemoteSession::Sftp)?
         }
-        return reply;
-    }
-
-    let Some(mut session) = session else {
-        reply.error = Some(tr(lang, "Connect to a server first.").into());
-        return reply;
     };
-    let result = (|| {
-        match action {
-            Action::Connect(_) => unreachable!(),
-            Action::Refresh => refresh(&mut session, &mut reply),
-            Action::Navigate(path) => {
-                both!(&mut session, s => s.change_dir(&path))?;
-                refresh(&mut session, &mut reply);
-            }
-            Action::Create(name) => {
-                both!(&mut session, s => s.make_dir(file_name(&name)?))?;
-                refresh(&mut session, &mut reply);
-            }
-            Action::Delete(entry) => {
-                let name = file_name(&entry.name)?;
-                if entry.is_dir {
-                    both!(&mut session, s => s.remove_dir(name))?;
-                } else {
-                    both!(&mut session, s => s.delete_file(name))?;
-                }
-                reply.status = message(lang, "Deleted {0}", &[name]);
-                refresh(&mut session, &mut reply);
-            }
-            Action::Rename(from, to) => {
-                both!(&mut session, s => s.rename(file_name(&from)?, file_name(&to)?))?;
-                reply.status = message(lang, "Renamed {0} to {1}", &[&from, &to]);
-                refresh(&mut session, &mut reply);
-            }
-            Action::Download(name, dir) => {
-                let dest = dir.join(file_name(&name)?);
-                if dest.symlink_metadata().is_ok() {
-                    return Err(format!("Already exists: {}", dest.display()));
-                }
-                let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-                let size = match &mut session {
-                    Session::Ftp(s) => s.download_to(&name, temp.as_file_mut()),
-                    Session::Ftps(s) => s.download_to(&name, temp.as_file_mut()),
-                    Session::Sftp(s) => s.download(&name, temp.as_file_mut()),
-                }?;
-                temp.persist_noclobber(dest).map_err(|e| e.to_string())?;
-                reply.refresh_local = true;
-                reply.status = message(lang, "Downloaded {0} ({1})", &[&name, &format_size(size)]);
-            }
-            Action::Upload(paths) => {
-                let mut names: std::collections::HashSet<_> =
-                    both!(&mut session, s => s.list_current())?
-                        .into_iter()
-                        .map(|entry| entry.name)
-                        .collect();
-                let mut errors = Vec::new();
-                let mut count = 0;
-                for source in paths {
-                    let result = (|| {
-                        let name = source
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .ok_or_else(|| "The local file name is not valid UTF-8.".to_string())?;
-                        let name = file_name(name)?;
-                        if !names.insert(name.to_string()) {
-                            return Err("A remote entry with this name already exists.".into());
-                        }
-                        both!(&mut session, s => s.upload(&source, name))
-                    })();
-                    match result {
-                        Ok(_) => count += 1,
-                        Err(error) => errors.push(format!("{}: {error}", source.display())),
-                    }
-                }
-                if !errors.is_empty() {
-                    reply.error = Some(errors.join("\n"));
-                }
-                reply.status = message(lang, "Uploaded {0} file(s)", &[&count.to_string()]);
-                refresh(&mut session, &mut reply);
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        reply.error = Some(error);
-    }
-    reply.session = Some(session);
-    reply
+    let cwd = session.cwd();
+    let entries = session.list_current()?;
+    let id = NEXT_REMOTE_ID.fetch_add(1, Ordering::Relaxed);
+    let label = format!("{}: {}", req.protocol.short_tag(), req.host);
+    Ok(ConnectedRemote {
+        remote: ActiveRemote {
+            id,
+            protocol: req.protocol,
+            host: req.host,
+            port: req.port,
+            user: req.user,
+            label,
+            session: Arc::new(Mutex::new(session)),
+        },
+        cwd,
+        entries,
+    })
 }
 
 pub struct RemoteBrowser {
@@ -231,14 +192,7 @@ pub struct RemoteBrowser {
     password: String,
     identity: String,
     saved: Option<usize>,
-    session: Option<Session>,
-    pending: Option<Receiver<Reply>>,
-    entries: Vec<FtpEntry>,
-    selected: Option<usize>,
-    confirm_delete: bool,
-    path: String,
-    folder: String,
-    rename: String,
+    pending: Option<Receiver<Result<ConnectedRemote, String>>>,
     status: String,
     error: Option<String>,
 }
@@ -246,21 +200,14 @@ pub struct RemoteBrowser {
 impl Default for RemoteBrowser {
     fn default() -> Self {
         Self {
-            protocol: Protocol::Ftp,
+            protocol: Protocol::Sftp,
             host: String::new(),
-            port: Protocol::Ftp.port().into(),
-            user: "anonymous".into(),
+            port: Protocol::Sftp.port().into(),
+            user: String::new(),
             password: String::new(),
             identity: String::new(),
             saved: None,
-            session: None,
             pending: None,
-            entries: Vec::new(),
-            selected: None,
-            confirm_delete: false,
-            path: String::new(),
-            folder: String::new(),
-            rename: String::new(),
             status: String::new(),
             error: None,
         }
@@ -271,51 +218,50 @@ pub struct RemoteView<'a> {
     pub profiles: &'a mut Vec<RemoteProfile>,
     pub config_dirty: &'a mut bool,
     pub lang: Lang,
-    pub icons: bool,
-    pub accent: Color32,
 }
 
 impl RemoteBrowser {
-    fn poll(&mut self, lang: Lang) -> bool {
-        let Some(receiver) = &self.pending else {
-            return false;
-        };
+    fn poll(&mut self, lang: Lang) -> Option<ConnectedRemote> {
+        let receiver = self.pending.as_ref()?;
         match receiver.try_recv() {
-            Ok(reply) => {
+            Ok(Ok(connected)) => {
                 self.pending = None;
-                self.session = reply.session;
-                if let Some(cwd) = reply.cwd {
-                    self.path = cwd;
-                }
-                if let Some(entries) = reply.entries {
-                    self.entries = entries;
-                    self.selected = None;
-                    self.confirm_delete = false;
-                }
-                self.status = reply.status;
-                self.error = reply.error;
-                reply.refresh_local
+                self.error = None;
+                Some(connected)
             }
-            Err(TryRecvError::Empty) => false,
+            Ok(Err(error)) => {
+                self.pending = None;
+                self.error = Some(error);
+                None
+            }
+            Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 self.pending = None;
                 self.error = Some(tr(lang, "The remote operation stopped unexpectedly.").into());
-                false
+                None
             }
         }
     }
 
-    fn start(&mut self, ctx: &Context, action: Action, lang: Lang) {
-        let session = self.session.take();
+    fn start_connect(&mut self, ctx: &Context, req: ConnectRequest) {
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
         self.status.clear();
         self.error = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(run(session, action, lang));
+            let _ = sender.send(connect_remote(req));
             ctx.request_repaint();
         });
+    }
+
+    fn show_status(&self, ui: &mut Ui) {
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if !self.status.is_empty() {
+            ui.weak(&self.status);
+        }
     }
 
     fn login(
@@ -324,7 +270,7 @@ impl RemoteBrowser {
         profiles: &mut Vec<RemoteProfile>,
         config_dirty: &mut bool,
         lang: Lang,
-    ) -> Option<Action> {
+    ) -> Option<ConnectRequest> {
         let label = |key| tr(lang, key);
         if !profiles.is_empty() {
             ui.horizontal(|ui| {
@@ -354,62 +300,138 @@ impl RemoteBrowser {
                         }
                     });
             });
+            ui.add_space(4.0);
         }
 
         let previous = self.protocol;
-        ui.horizontal(|ui| {
-            for protocol in [
-                Protocol::Ftp,
-                Protocol::Ftps,
-                Protocol::FtpsImplicit,
-                Protocol::Sftp,
-            ] {
-                ui.selectable_value(&mut self.protocol, protocol, tr(lang, protocol.name()));
-            }
-        });
-        if previous != self.protocol {
-            self.port = self.protocol.port().into();
-            if self.user.is_empty() || self.user == "anonymous" {
-                self.user = if self.protocol != Protocol::Sftp {
-                    "anonymous".into()
-                } else {
-                    String::new()
-                };
-            }
-        }
+        let mut is_sftp = self.protocol == Protocol::Sftp;
+        let mut submit_connect = false;
+
         egui::Grid::new("remote_login")
             .num_columns(2)
+            .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                for (label, value) in [
-                    ("Host", &mut self.host),
-                    ("Port", &mut self.port),
-                    ("User", &mut self.user),
-                ] {
-                    ui.label(tr(lang, label));
-                    ui.text_edit_singleline(value);
-                    ui.end_row();
+                ui.label(label("Protocol"));
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!is_sftp, "FTP").clicked() && is_sftp {
+                        is_sftp = false;
+                        self.protocol = Protocol::Ftp;
+                    }
+                    if ui.selectable_label(is_sftp, "SFTP").clicked() && !is_sftp {
+                        is_sftp = true;
+                        self.protocol = Protocol::Sftp;
+                    }
+                    if !is_sftp {
+                        ui.add_space(8.0);
+                        ui.label(label("Encryption"));
+                        let enc_text = match self.protocol {
+                            Protocol::Ftp => label("None (Plain)"),
+                            Protocol::Ftps => label("TLS (Explicit)"),
+                            Protocol::FtpsImplicit => label("TLS (Implicit)"),
+                            Protocol::Sftp => "",
+                        };
+                        egui::ComboBox::from_id_salt("ftp_encryption")
+                            .selected_text(enc_text)
+                            .width(132.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.protocol,
+                                    Protocol::Ftp,
+                                    label("None (Plain)"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.protocol,
+                                    Protocol::Ftps,
+                                    label("TLS (Explicit)"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.protocol,
+                                    Protocol::FtpsImplicit,
+                                    label("TLS (Implicit)"),
+                                );
+                            });
+                    }
+                });
+                ui.end_row();
+
+                if previous != self.protocol {
+                    if self.port.trim().is_empty() || self.port.trim() == previous.port() {
+                        self.port = self.protocol.port().into();
+                    }
+                    if self.user.is_empty() || self.user == "anonymous" {
+                        self.user = if self.protocol != Protocol::Sftp {
+                            "anonymous".into()
+                        } else {
+                            String::new()
+                        };
+                    }
                 }
-                if self.protocol != Protocol::Sftp {
-                    ui.label(label("Password"));
-                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true));
-                } else {
-                    ui.label(label("SSH key file"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.identity)
-                            .hint_text(label("Optional · default keys or ssh-agent")),
+
+                ui.label(label("Host"));
+                ui.horizontal(|ui| {
+                    let h = ui.add(
+                        egui::TextEdit::singleline(&mut self.host)
+                            .desired_width(205.0)
+                            .hint_text("example.com"),
                     );
+                    if h.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_connect = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(label("Port"));
+                    let p = ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(54.0));
+                    if p.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_connect = true;
+                    }
+                });
+                ui.end_row();
+
+                ui.label(label("User"));
+                let u = ui.add(egui::TextEdit::singleline(&mut self.user).desired_width(305.0));
+                if u.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_connect = true;
                 }
                 ui.end_row();
+
+                ui.label(label("Password"));
+                let pw_hint = if self.protocol == Protocol::Sftp {
+                    label("Password or key passphrase (optional)")
+                } else {
+                    ""
+                };
+                let pw = ui.add(
+                    egui::TextEdit::singleline(&mut self.password)
+                        .password(true)
+                        .desired_width(305.0)
+                        .hint_text(pw_hint),
+                );
+                if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_connect = true;
+                }
+                ui.end_row();
+
+                if self.protocol == Protocol::Sftp {
+                    ui.label(label("SSH key file"));
+                    let k = ui.add(
+                        egui::TextEdit::singleline(&mut self.identity)
+                            .desired_width(305.0)
+                            .hint_text(label("Optional · ~/.ssh/id_ed25519")),
+                    );
+                    if k.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_connect = true;
+                    }
+                    ui.end_row();
+                }
             });
-        if self.protocol == Protocol::Sftp {
-            ui.label(label("SFTP verifies the server key using SSH known_hosts."));
-        }
+
         self.show_status(ui);
+
         let (connect, save) = dialog_buttons(ui, |ui| {
             let enabled = !self.host.trim().is_empty();
-            let connect = ui
-                .add_enabled(enabled, egui::Button::new(label("Connect")))
-                .clicked();
+            let connect = (enabled && submit_connect)
+                || ui
+                    .add_enabled(enabled, egui::Button::new(label("Connect")))
+                    .clicked();
             let save = ui
                 .add_enabled(enabled, egui::Button::new(label("Save connection")))
                 .clicked();
@@ -459,208 +481,61 @@ impl RemoteBrowser {
             *config_dirty = true;
             return None;
         }
-        let auth = if self.protocol != Protocol::Sftp {
-            std::mem::take(&mut self.password)
-        } else {
+        let password = std::mem::take(&mut self.password);
+        let identity = if self.protocol == Protocol::Sftp {
             self.identity.clone()
+        } else {
+            String::new()
         };
-        Some(Action::Connect(Connection {
+        Some(ConnectRequest {
             protocol: self.protocol,
             host: self.host.trim().into(),
             port,
             user: self.user.clone(),
-            auth,
-        }))
-    }
-
-    fn show_status(&self, ui: &mut Ui) {
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        if !self.status.is_empty() {
-            ui.weak(&self.status);
-        }
+            password,
+            identity,
+        })
     }
 
     pub fn show(
         &mut self,
         ctx: &Context,
         title: &str,
-        local_dir: &Path,
-        upload_sources: impl FnOnce() -> Vec<PathBuf>,
         options: RemoteView<'_>,
-    ) -> (bool, bool) {
+    ) -> (bool, Option<ConnectedRemote>) {
         let RemoteView {
             profiles,
             config_dirty,
             lang,
-            icons,
-            accent,
         } = options;
         let label = |key| tr(lang, key);
-        let refresh_local = self.poll(lang);
+        if let Some(connected) = self.poll(lang) {
+            return (false, Some(connected));
+        }
         let mut open = true;
-        let mut action = None;
-        let mut disconnect = false;
+        let mut req = None;
         dialog_window(ctx, title)
+            .id(egui::Id::new("remote_connect_dialog"))
             .open(&mut open)
-            .default_size([760.0, 510.0])
+            .collapsible(false)
+            .resizable(false)
+            .default_width(450.0)
+            .max_width(460.0)
             .show(ctx, |ui| {
+                ui.set_max_width(440.0);
                 if self.pending.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(label("Working…"));
                     });
                     self.show_status(ui);
-                } else if self.session.is_none() {
-                    action = self.login(ui, profiles, config_dirty, lang);
                 } else {
-                    let path = ui.text_edit_singleline(&mut self.path);
-                    let submit_path = path.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.separator();
-                    let row_height = ui.spacing().interact_size.y;
-                    egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 160.0).max(150.0))
-                        .auto_shrink([false, false])
-                        .show_rows(ui, row_height, self.entries.len(), |ui, rows| {
-                            for index in rows {
-                                let entry = &self.entries[index];
-                                ui.horizontal(|ui| {
-                                    if icons {
-                                        let (_, ext) = split_stem_ext(&entry.name);
-                                        let kind = file_icon_kind(
-                                            false,
-                                            entry.is_dir,
-                                            false,
-                                            is_supported_archive_path(Path::new(&entry.name)),
-                                            &ext,
-                                        );
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(16.0, 16.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        paint_icon(
-                                            ui.painter(),
-                                            rect,
-                                            kind,
-                                            ui.visuals().text_color(),
-                                            accent,
-                                        );
-                                    }
-                                    let response = ui.selectable_label(
-                                        self.selected == Some(index),
-                                        display_filename(&entry.name).into_owned(),
-                                    );
-                                    if response.clicked() {
-                                        self.selected = Some(index);
-                                        self.rename.clone_from(&entry.name);
-                                        self.confirm_delete = false;
-                                    }
-                                    if response.double_clicked() {
-                                        action = Some(if entry.is_dir {
-                                            Action::Navigate(entry.name.clone())
-                                        } else {
-                                            Action::Download(
-                                                entry.name.clone(),
-                                                local_dir.to_path_buf(),
-                                            )
-                                        });
-                                    }
-                                    if !entry.is_dir {
-                                        ui.weak(format_size(entry.size));
-                                    }
-                                });
-                            }
-                        });
-                    self.show_status(ui);
-                    dialog_buttons(ui, |ui| {
-                        if ui.button(label("Disconnect")).clicked() {
-                            disconnect = true;
-                        }
-                        if ui.button(label("Refresh")).clicked() {
-                            action = Some(Action::Refresh);
-                        }
-                        if ui.button(label("Up")).clicked() {
-                            action = Some(Action::Navigate("..".into()));
-                        }
-                        if ui.button(label("Go")).clicked() || submit_path {
-                            action = Some(Action::Navigate(self.path.clone()));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.folder)
-                                .hint_text(label("Folder name")),
-                        );
-                        if ui
-                            .add_enabled(
-                                !self.folder.is_empty(),
-                                egui::Button::new(label("Create folder")),
-                            )
-                            .clicked()
-                        {
-                            action = Some(Action::Create(self.folder.clone()));
-                        }
-                        if ui.button(label("Upload local selection")).clicked() {
-                            let files: Vec<_> = upload_sources()
-                                .into_iter()
-                                .filter(|p| p.is_file())
-                                .collect();
-                            if files.is_empty() {
-                                self.error = Some(label("Select local files to upload.").into());
-                            } else {
-                                action = Some(Action::Upload(files));
-                            }
-                        }
-                    });
-                    if let Some(entry) = self.selected.and_then(|index| self.entries.get(index)) {
-                        ui.horizontal(|ui| {
-                            if !entry.is_dir && ui.button(label("Download")).clicked() {
-                                action = Some(Action::Download(
-                                    entry.name.clone(),
-                                    local_dir.to_path_buf(),
-                                ));
-                            }
-                            ui.text_edit_singleline(&mut self.rename);
-                            if ui
-                                .add_enabled(
-                                    !self.rename.is_empty() && self.rename != entry.name,
-                                    egui::Button::new(label("Rename")),
-                                )
-                                .clicked()
-                            {
-                                action =
-                                    Some(Action::Rename(entry.name.clone(), self.rename.clone()));
-                            }
-                            if ui.button(label("Delete…")).clicked() {
-                                self.confirm_delete = true;
-                            }
-                        });
-                        if self.confirm_delete {
-                            ui.horizontal(|ui| {
-                                ui.label(message(lang, "Permanently delete {0}?", &[&entry.name]));
-                                if ui.button(label("Delete")).clicked() {
-                                    action = Some(Action::Delete(entry.clone()));
-                                    self.confirm_delete = false;
-                                }
-                                if ui.button(label("Cancel")).clicked() {
-                                    self.confirm_delete = false;
-                                }
-                            });
-                        }
-                    }
+                    req = self.login(ui, profiles, config_dirty, lang);
                 }
             });
-        if disconnect {
-            self.session = None;
-            self.entries.clear();
-            self.selected = None;
-            self.confirm_delete = false;
-            self.error = None;
-            self.status.clear();
-        } else if let Some(action) = action {
-            self.start(ctx, action, lang);
+        if let Some(request) = req {
+            self.start_connect(ctx, request);
         }
-        (open, refresh_local)
+        (open, None)
     }
 }

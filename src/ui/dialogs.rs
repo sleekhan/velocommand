@@ -1,3 +1,4 @@
+use crate::core::fs_entry::display_filename;
 use crate::core::archive::ArchiveFormat;
 use crate::core::diff::{ComparisonEditor, FileDiffResult, SyncEntry};
 use crate::core::duplicates::{DuplicateGroup, DuplicateQuery};
@@ -19,9 +20,9 @@ type RenamePreviewReply = Result<Vec<RenamePreviewItem>, String>;
 
 pub(super) fn dialog_window<'open>(
     ctx: &egui::Context,
-    title: impl Into<egui::WidgetText>,
+    title: impl Into<String>,
 ) -> egui::Window<'open> {
-    egui::Window::new(title)
+    egui::Window::new(egui::RichText::new(title.into()).strong())
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.screen_rect().center())
 }
@@ -141,23 +142,24 @@ pub(super) fn target_list(
                                         palette.accent,
                                     );
                                     ui.vertical(|ui| {
-                                        let name = target
+                                        let raw_name = target
                                             .path
                                             .file_name()
-                                            .unwrap_or(target.path.as_os_str());
+                                            .unwrap_or(target.path.as_os_str())
+                                            .to_string_lossy();
+                                        let name = display_filename(&raw_name);
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(name.to_string_lossy())
-                                                    .strong(),
+                                                egui::RichText::new(name.as_ref()).strong(),
                                             )
                                             .truncate(),
                                         );
                                         if let Some(parent) = target.path.parent() {
+                                            let parent_str = parent.to_string_lossy();
+                                            let parent_disp = display_filename(&parent_str);
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(
-                                                        parent.display().to_string(),
-                                                    )
+                                                    egui::RichText::new(parent_disp.as_ref())
                                                     .small()
                                                     .color(palette.muted_fg),
                                                 )

@@ -678,3 +678,9 @@ The file "{0}" was modified. Repack it into "{1}"?	"{0}" 파일이 수정되었�
 Repack	다시 압축	再圧縮	重新打包	重新封裝
 Ignore	무시	無視	忽略	忽略
 Repacked {0} into {1}	{0}을(를) {1}에 다시 압축했습니다	{0} を {1} に再圧縮しました	已将 {0} 重新打包到 {1}	已將 {0} 重新封裝到 {1}
+Encryption	암호화	暗号化	加密	加密
+None (Plain)	없음 (일반)	なし（平文）	无（明文）	無（明文）
+TLS (Explicit)	TLS (명시적)	TLS（明示的）	TLS（显式）	TLS（明確）
+TLS (Implicit)	TLS (암시적)	TLS（暗黙的）	TLS（隐式）	TLS（隱含）
+Password or key passphrase (optional)	비밀번호 또는 키 암호문 (선택)	パスワードまたは鍵パスフレーズ（任意）	密码或密钥密码短语（可选）	密碼或密鑰密語（可選）
+Optional · ~/.ssh/id_ed25519	선택 사항 · ~/.ssh/id_ed25519	任意 · ~/.ssh/id_ed25519	可选 · ~/.ssh/id_ed25519	可選 · ~/.ssh/id_ed25519

@@ -1,8 +1,9 @@
 use crate::core::archive;
 use crate::core::fs_entry::{
     disk_space, is_supported_archive_path, list_directory, list_directory_branch, sort_entries,
-    DiskSpace, FileEntry, PaneViewMode, SortField, SortOrder,
+    split_stem_ext, DiskSpace, FileEntry, PaneViewMode, SortField, SortOrder,
 };
+use crate::core::ftp::FtpEntry;
 use crate::core::operations::calculate_dir_size;
 use crate::core::search::NamePattern;
 use crate::storage::config::SavedTab;
@@ -35,12 +36,28 @@ pub struct ArchiveContext {
     pub inner_dir: String,
 }
 
+/// Active FTP/FTPS/SFTP connection context shown inside a main file pane.
+#[derive(Debug, Clone)]
+pub struct RemoteContext {
+    pub connection_id: u64,
+    pub label: String,
+    pub cwd: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivatedEntry {
     LocalFile(PathBuf),
     ArchiveFile {
         archive_path: PathBuf,
         internal_path: String,
+        name: String,
+    },
+    RemoteDir {
+        connection_id: u64,
+        target: String,
+    },
+    RemoteFile {
+        connection_id: u64,
         name: String,
     },
 }
@@ -71,6 +88,7 @@ struct LoadedDirectory {
 pub struct TabState {
     pub current_dir: PathBuf,
     pub archive_ctx: Option<ArchiveContext>,
+    pub remote_ctx: Option<RemoteContext>,
     pub entries: Vec<FileEntry>,
     pub cursor: usize,
     pub selected: HashSet<String>,
@@ -125,6 +143,7 @@ impl TabState {
             locked_root: dir.clone(),
             current_dir: dir,
             archive_ctx: None,
+            remote_ctx: None,
             entries: Vec::new(),
             cursor: 0,
             selected: HashSet::new(),
@@ -286,6 +305,9 @@ impl TabState {
     }
 
     pub fn title(&self, lang: crate::i18n::Lang) -> String {
+        if let Some(ref remote) = self.remote_ctx {
+            return remote.label.clone();
+        }
         if self.archive_ctx.is_none() && self.search_results.is_some() {
             return crate::i18n::tr(lang, "Search results").to_string();
         }
@@ -297,20 +319,17 @@ impl TabState {
                 .unwrap_or_else(|| "archive".to_string());
             return format!("[{}]", name);
         }
-        let base = self
-            .current_dir
+        self.current_dir
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/".to_string());
-        if self.locked {
-            format!("*{}", base)
-        } else {
-            base
-        }
+            .unwrap_or_else(|| "/".to_string())
     }
 
     pub fn display_path(&self, lang: crate::i18n::Lang) -> String {
+        if let Some(ref remote) = self.remote_ctx {
+            return format!("{} :: {}", remote.label, remote.cwd);
+        }
         if self.archive_ctx.is_none() && self.search_results.is_some() {
             return format!(
                 "{} [{}]",
@@ -329,10 +348,84 @@ impl TabState {
         }
     }
 
+    pub fn set_remote_listing(
+        &mut self,
+        ctx: RemoteContext,
+        remote_entries: Vec<FtpEntry>,
+        dirs_first: bool,
+    ) {
+        self.open_path = None;
+        self.listing_focus = None;
+        self.last_error = None;
+        self.archive_ctx = None;
+        self.search_results = None;
+        self.branch_view = false;
+        self.branch_roots.clear();
+        self.initial_listing = InitialListing::Ready;
+        self.disk_space = None;
+
+        let mut list = Vec::with_capacity(remote_entries.len() + 1);
+        if ctx.cwd != "/" {
+            list.push(FileEntry::parent_entry(PathBuf::from("..")));
+        }
+        let mut items: Vec<FileEntry> = remote_entries
+            .into_iter()
+            .map(|e| {
+                let (stem, extension) = if e.is_dir {
+                    (e.name.clone(), String::new())
+                } else {
+                    split_stem_ext(&e.name)
+                };
+                let is_archive = !e.is_dir && is_supported_archive_path(Path::new(&e.name));
+                FileEntry {
+                    path: PathBuf::from(&e.name),
+                    name: e.name,
+                    stem,
+                    extension,
+                    is_dir: e.is_dir,
+                    is_parent: false,
+                    is_symlink: false,
+                    is_hidden: false,
+                    is_archive,
+                    size: e.size,
+                    calculated_dir_size: None,
+                    modified: None,
+                    permissions_str: if e.is_dir {
+                        "drwxr-xr-x".to_string()
+                    } else {
+                        "-rw-r--r--".to_string()
+                    },
+                }
+            })
+            .collect();
+        sort_entries(&mut items, self.sort_field, self.sort_order, dirs_first);
+        list.extend(items);
+
+        self.remote_ctx = Some(ctx);
+        self.entries = list;
+        self.selected.clear();
+        self.filter_text.clear();
+        self.cursor = 0;
+        self.scroll_to_cursor = true;
+        self.update_listing_state();
+    }
+
+    pub fn exit_remote(&mut self, show_hidden: bool, dirs_first: bool) {
+        if self.remote_ctx.take().is_some() {
+            self.selected.clear();
+            self.filter_text.clear();
+            self.cursor = 0;
+            self.refresh(show_hidden, dirs_first);
+        }
+    }
+
     pub fn refresh(&mut self, show_hidden: bool, dirs_first: bool) {
         self.open_path = None;
         self.listing_focus = None;
         self.last_error = None;
+        if self.remote_ctx.is_some() {
+            return;
+        }
         if self.archive_ctx.is_some() || self.branch_view {
             self.initial_listing = InitialListing::Unloaded;
             return;
@@ -548,6 +641,7 @@ impl TabState {
             self.history_forward.clear();
         }
         self.archive_ctx = None;
+        self.remote_ctx = None;
         self.search_results = None;
         if self.current_dir != dir && !self.branch_roots.is_empty() {
             self.branch_roots.clear();
@@ -646,6 +740,24 @@ impl TabState {
     /// Enter directory, archive, or return file path / archive member to open externally.
     pub fn activate_current(&mut self, show_hidden: bool, dirs_first: bool) -> Option<ActivatedEntry> {
         let entry = self.current_entry()?.clone();
+        if let Some(ref remote) = self.remote_ctx {
+            if entry.is_parent {
+                return Some(ActivatedEntry::RemoteDir {
+                    connection_id: remote.connection_id,
+                    target: "..".to_string(),
+                });
+            }
+            if entry.is_dir {
+                return Some(ActivatedEntry::RemoteDir {
+                    connection_id: remote.connection_id,
+                    target: entry.name,
+                });
+            }
+            return Some(ActivatedEntry::RemoteFile {
+                connection_id: remote.connection_id,
+                name: entry.name,
+            });
+        }
         if entry.is_parent {
             self.go_parent(show_hidden, dirs_first);
             return None;

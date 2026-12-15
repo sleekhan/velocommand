@@ -458,6 +458,10 @@ pub fn apply_theme(ctx: &egui::Context, palette: &ThemePalette) {
     ctx.style_mut(|style| {
         style.spacing.button_padding = egui::vec2(9.0, 4.0);
         style.spacing.interact_size.y = 23.0;
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(14.5),
+        );
     });
 }
 

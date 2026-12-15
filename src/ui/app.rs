@@ -28,7 +28,8 @@ use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
 use crate::ui::icons::{file_icon_kind, mini_icon_btn, paint_icon, toolbar_icon_btn, IconKind};
-use crate::ui::pane::{ActivatedEntry, PaneSide, PaneState, TabState};
+use crate::ui::pane::{ActivatedEntry, PaneSide, PaneState, RemoteContext, TabState};
+use crate::ui::remote::{ActiveRemote, ConnectedRemote};
 use crate::ui::theme::{apply_theme, file_list_palette, interface_palette, ThemePalette, THEME_NAMES};
 use crate::ui::thumbnails::{supports_thumbnail, ThumbnailCache};
 use crate::ui::viewer::FileViewerState;
@@ -119,6 +120,7 @@ pub struct VeloCommandApp {
     archive_edits: Vec<TrackedArchiveEdit>,
     next_archive_edit_id: u64,
     last_archive_edit_poll: Instant,
+    remote_connections: Vec<ActiveRemote>,
 }
 
 impl VeloCommandApp {
@@ -193,6 +195,7 @@ impl VeloCommandApp {
             archive_edits: Vec::new(),
             next_archive_edit_id: 1,
             last_archive_edit_poll: Instant::now(),
+            remote_connections: Vec::new(),
         }
     }
 
@@ -482,11 +485,418 @@ impl VeloCommandApp {
 
     // ---- Core Actions ----
 
+    fn find_remote(&self, id: u64) -> Option<ActiveRemote> {
+        self.remote_connections.iter().find(|r| r.id == id).cloned()
+    }
+
+    fn mount_connected_remote(&mut self, connected: ConnectedRemote) {
+        let side = self.active_side;
+        let id = connected.remote.id;
+        let label = connected.remote.label.clone();
+        let host = connected.remote.host.clone();
+        let port = connected.remote.port;
+        self.remote_connections.push(connected.remote);
+        let df = self.config.dirs_first;
+        self.pane_mut(side).tab_mut().set_remote_listing(
+            RemoteContext {
+                connection_id: id,
+                label,
+                cwd: connected.cwd,
+            },
+            connected.entries,
+            df,
+        );
+        self.status_message = crate::i18n::message(
+            self.lang,
+            "Connected to {0}:{1}",
+            &[&host, &port.to_string()],
+        );
+        self.log_op(self.status_message.clone());
+    }
+
+    fn open_remote_in_pane(&mut self, ctx: &egui::Context, side: PaneSide, id: u64) {
+        let Some(remote) = self.find_remote(id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        let label = remote.label.clone();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                let cwd = guard.cwd();
+                let entries = guard.list_current()?;
+                Ok::<_, String>((cwd, entries))
+            },
+            move |app, result| match result {
+                Ok((cwd, entries)) => {
+                    let df = app.config.dirs_first;
+                    app.pane_mut(side).tab_mut().set_remote_listing(
+                        RemoteContext {
+                            connection_id: id,
+                            label,
+                            cwd,
+                        },
+                        entries,
+                        df,
+                    );
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
+    fn disconnect_remote(&mut self, id: u64) {
+        let removed = self
+            .remote_connections
+            .iter()
+            .position(|r| r.id == id)
+            .map(|idx| self.remote_connections.remove(idx));
+        let sh = self.config.show_hidden;
+        let df = self.config.dirs_first;
+        for tab in self.left.tabs.iter_mut().chain(self.right.tabs.iter_mut()) {
+            if tab
+                .remote_ctx
+                .as_ref()
+                .is_some_and(|r| r.connection_id == id)
+            {
+                tab.exit_remote(sh, df);
+            }
+        }
+        if let Some(r) = removed {
+            self.status_message = format!("Disconnected: {}", r.label);
+            self.log_op(self.status_message.clone());
+        }
+    }
+
+    fn remote_navigate(
+        &mut self,
+        ctx: &egui::Context,
+        side: PaneSide,
+        connection_id: u64,
+        target: String,
+    ) {
+        let Some(remote) = self.find_remote(connection_id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        let label = remote.label.clone();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                guard.change_dir(&target)?;
+                let cwd = guard.cwd();
+                let entries = guard.list_current()?;
+                Ok::<_, String>((cwd, entries))
+            },
+            move |app, result| match result {
+                Ok((cwd, entries)) => {
+                    let df = app.config.dirs_first;
+                    app.pane_mut(side).tab_mut().set_remote_listing(
+                        RemoteContext {
+                            connection_id,
+                            label,
+                            cwd,
+                        },
+                        entries,
+                        df,
+                    );
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
+    fn remote_download_files(
+        &mut self,
+        ctx: &egui::Context,
+        connection_id: u64,
+        names: Vec<String>,
+        dest_dir: PathBuf,
+    ) {
+        let Some(remote) = self.find_remote(connection_id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                let mut downloaded = 0usize;
+                let mut total_bytes = 0u64;
+                for name in names {
+                    let dest = dest_dir.join(&name);
+                    let mut temp = tempfile::NamedTempFile::new_in(&dest_dir)
+                        .map_err(|e| format!("Create temp file: {e}"))?;
+                    let sz = guard.download_to(&name, temp.as_file_mut())?;
+                    temp.persist(&dest)
+                        .map_err(|e| format!("Save {}: {}", dest.display(), e.error))?;
+                    downloaded += 1;
+                    total_bytes += sz;
+                }
+                Ok::<_, String>((downloaded, total_bytes))
+            },
+            |app, result| match result {
+                Ok((n, bytes)) => {
+                    app.status_message = format!("Downloaded {} file(s) ({})", n, format_size(bytes));
+                    app.log_op(app.status_message.clone());
+                    app.refresh_both();
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
+    fn remote_upload_files(
+        &mut self,
+        ctx: &egui::Context,
+        connection_id: u64,
+        sources: Vec<PathBuf>,
+        remote_side: PaneSide,
+    ) {
+        let Some(remote) = self.find_remote(connection_id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        let label = remote.label.clone();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                let mut uploaded = 0usize;
+                for src in sources {
+                    if !src.is_file() {
+                        continue;
+                    }
+                    let name = src
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(|| "Invalid UTF-8 file name.".to_string())?;
+                    guard.upload(&src, name)?;
+                    uploaded += 1;
+                }
+                let cwd = guard.cwd();
+                let entries = guard.list_current()?;
+                Ok::<_, String>((uploaded, cwd, entries))
+            },
+            move |app, result| match result {
+                Ok((n, cwd, entries)) => {
+                    let df = app.config.dirs_first;
+                    app.pane_mut(remote_side).tab_mut().set_remote_listing(
+                        RemoteContext {
+                            connection_id,
+                            label,
+                            cwd,
+                        },
+                        entries,
+                        df,
+                    );
+                    app.status_message = crate::i18n::message(
+                        app.lang,
+                        "Uploaded {0} file(s)",
+                        &[&n.to_string()],
+                    );
+                    app.log_op(app.status_message.clone());
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
+    fn remote_view_file(&mut self, ctx: &egui::Context, connection_id: u64, name: String) {
+        let Some(remote) = self.find_remote(connection_id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        let ctx_clone = ctx.clone();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                let dir = std::env::temp_dir().join("velocommand_remote_view");
+                let _ = fs::create_dir_all(&dir);
+                let out_path = dir.join(&name);
+                let mut f = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                guard.download_to(&name, &mut f)?;
+                Ok::<_, String>(out_path)
+            },
+            move |app, result| match result {
+                Ok(path) => {
+                    app.lister.path = None;
+                    app.lister.load_path(&ctx_clone, &path);
+                    app.lister_open = true;
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
+    fn remote_mkdir(
+        &mut self,
+        ctx: &egui::Context,
+        side: PaneSide,
+        connection_id: u64,
+        name: String,
+    ) {
+        let Some(remote) = self.find_remote(connection_id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        let label = remote.label.clone();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                guard.make_dir(name.trim())?;
+                let cwd = guard.cwd();
+                let entries = guard.list_current()?;
+                Ok::<_, String>((cwd, entries))
+            },
+            move |app, result| match result {
+                Ok((cwd, entries)) => {
+                    let df = app.config.dirs_first;
+                    app.pane_mut(side).tab_mut().set_remote_listing(
+                        RemoteContext {
+                            connection_id,
+                            label,
+                            cwd,
+                        },
+                        entries,
+                        df,
+                    );
+                    app.status_message = "Created 1 folder(s)".to_string();
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
+    fn remote_rename(
+        &mut self,
+        ctx: &egui::Context,
+        side: PaneSide,
+        connection_id: u64,
+        from: String,
+        to: String,
+    ) {
+        let Some(remote) = self.find_remote(connection_id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        let label = remote.label.clone();
+        let to_msg = to.clone();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                guard.rename(&from, to.trim())?;
+                let cwd = guard.cwd();
+                let entries = guard.list_current()?;
+                Ok::<_, String>((cwd, entries))
+            },
+            move |app, result| match result {
+                Ok((cwd, entries)) => {
+                    let df = app.config.dirs_first;
+                    app.pane_mut(side).tab_mut().set_remote_listing(
+                        RemoteContext {
+                            connection_id,
+                            label,
+                            cwd,
+                        },
+                        entries,
+                        df,
+                    );
+                    app.status_message =
+                        crate::i18n::message(app.lang, "Renamed to {0}", &[&to_msg]);
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
+    fn remote_delete(
+        &mut self,
+        ctx: &egui::Context,
+        side: PaneSide,
+        connection_id: u64,
+        items: Vec<(String, bool)>,
+    ) {
+        let Some(remote) = self.find_remote(connection_id) else {
+            return;
+        };
+        let session = remote.session.clone();
+        let label = remote.label.clone();
+        let count = items.len();
+        self.run_work(
+            ctx,
+            "Working…",
+            move |_| {
+                let mut guard = session
+                    .lock()
+                    .map_err(|_| "Remote session lock poisoned.".to_string())?;
+                for (name, is_dir) in items {
+                    if is_dir {
+                        guard.remove_dir(&name)?;
+                    } else {
+                        guard.delete_file(&name)?;
+                    }
+                }
+                let cwd = guard.cwd();
+                let entries = guard.list_current()?;
+                Ok::<_, String>((cwd, entries))
+            },
+            move |app, result| match result {
+                Ok((cwd, entries)) => {
+                    let df = app.config.dirs_first;
+                    app.pane_mut(side).tab_mut().set_remote_listing(
+                        RemoteContext {
+                            connection_id,
+                            label,
+                            cwd,
+                        },
+                        entries,
+                        df,
+                    );
+                    app.status_message = format!("Deleted {count} remote item(s)");
+                }
+                Err(e) => app.status_message = e,
+            },
+        );
+    }
+
     fn action_view_lister(&mut self, ctx: &egui::Context) {
         let Some(entry) = self.active_pane().tab().current_entry().cloned() else {
             return;
         };
         if entry.is_parent {
+            return;
+        }
+        if let Some(remote) = self.active_pane().tab().remote_ctx.clone() {
+            if !entry.is_dir {
+                self.remote_view_file(ctx, remote.connection_id, entry.name);
+            }
             return;
         }
         if let Some(arc) = self.active_pane().tab().archive_ctx.clone() {
@@ -625,6 +1035,31 @@ impl VeloCommandApp {
             }) => {
                 self.open_archive_entry_externally(ctx, archive_path, internal_path, name, false);
             }
+            Some(ActivatedEntry::RemoteDir {
+                connection_id,
+                target,
+            }) => {
+                self.remote_navigate(ctx, side, connection_id, target);
+            }
+            Some(ActivatedEntry::RemoteFile {
+                connection_id,
+                name,
+            }) => {
+                let opp_side = side.opposite();
+                let opp_is_local = match opp_side {
+                    PaneSide::Left => self.left.tab().remote_ctx.is_none(),
+                    PaneSide::Right => self.right.tab().remote_ctx.is_none(),
+                };
+                if opp_is_local {
+                    let dest_dir = match opp_side {
+                        PaneSide::Left => self.left.tab().current_dir.clone(),
+                        PaneSide::Right => self.right.tab().current_dir.clone(),
+                    };
+                    self.remote_download_files(ctx, connection_id, vec![name], dest_dir);
+                } else {
+                    self.remote_view_file(ctx, connection_id, name);
+                }
+            }
             None => {}
         }
         self.config_dirty = true;
@@ -646,7 +1081,48 @@ impl VeloCommandApp {
         self.status_message = crate::i18n::message(self.lang, "Opened in editor: {0}", &[&(entry.name).to_string()]);
     }
 
-    fn action_open_copy_move(&mut self, is_move: bool) {
+    fn action_open_copy_move(&mut self, ctx: &egui::Context, is_move: bool) {
+        // Remote <-> Local direct transfer when either pane is showing an active FTP/SFTP session
+        let active_remote = self.active_pane().tab().remote_ctx.clone();
+        let opp_remote = self.opposite_pane().tab().remote_ctx.clone();
+        if let Some(remote) = active_remote {
+            let names: Vec<String> = self
+                .active_pane()
+                .tab()
+                .target_entries()
+                .into_iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| e.name.clone())
+                .collect();
+            if names.is_empty() {
+                self.status_message = self.t("No files selected.").to_string();
+                return;
+            }
+            if opp_remote.is_some() {
+                self.status_message = "Select a local folder in the opposite pane to download.".to_string();
+                return;
+            }
+            let dest_dir = self.opposite_pane().tab().current_dir.clone();
+            self.remote_download_files(ctx, remote.connection_id, names, dest_dir);
+            return;
+        }
+        if let Some(remote) = opp_remote {
+            let sources: Vec<PathBuf> = self
+                .active_pane()
+                .tab()
+                .target_paths()
+                .into_iter()
+                .filter(|p| p.is_file())
+                .collect();
+            if sources.is_empty() {
+                self.status_message = self.t("Select local files to upload.").to_string();
+                return;
+            }
+            let opp_side = self.active_side.opposite();
+            self.remote_upload_files(ctx, remote.connection_id, sources, opp_side);
+            return;
+        }
+
         let source_archive = self.active_pane().tab().archive_ctx.as_ref().map(|arc| {
             ArchiveLocation {
                 archive_path: arc.archive_path.clone(),
@@ -766,10 +1242,11 @@ impl VeloCommandApp {
             return;
         }
         self.snapshot_active_selection();
-        if archive_path.is_none() && !self.config.confirm_delete && !permanent {
+        let in_remote = self.active_pane().tab().remote_ctx.is_some();
+        if archive_path.is_none() && !in_remote && !self.config.confirm_delete && !permanent {
             self.run_delete(ctx, paths.into_iter().map(|target| target.path).collect(), false);
         } else {
-            let permanent = permanent || archive_path.is_some();
+            let permanent = permanent || archive_path.is_some() || in_remote;
             self.dialog = Some(ActiveDialog::DeleteConfirm {
                 paths,
                 archive_path,
@@ -1584,8 +2061,13 @@ impl VeloCommandApp {
                 self.activate_entry(ctx, side);
             }
             Parent => {
-                self.active_pane_mut().tab_mut().go_parent(sh, df);
-                self.config_dirty = true;
+                let side = self.active_side;
+                if let Some(remote) = self.pane_mut(side).tab().remote_ctx.clone() {
+                    self.remote_navigate(ctx, side, remote.connection_id, "..".to_string());
+                } else {
+                    self.active_pane_mut().tab_mut().go_parent(sh, df);
+                    self.config_dirty = true;
+                }
             }
             ToggleSelection => self
                 .active_pane_mut()
@@ -1594,16 +2076,22 @@ impl VeloCommandApp {
             View => self.action_view_lister(ctx),
             Edit => self.action_edit_external(ctx),
             NewFile => self.action_open_new_file(),
-            Copy => self.action_open_copy_move(false),
+            Copy => self.action_open_copy_move(ctx, false),
             Pack => self.action_open_pack(),
-            Move => self.action_open_copy_move(true),
+            Move => self.action_open_copy_move(ctx, true),
             Rename => self.action_open_rename(),
             NewFolder => self.action_open_mkdir(),
             Find => self.action_open_find_files(),
             Delete => self.action_open_delete(ctx, false),
             DeletePermanently => self.action_open_delete(ctx, true),
             Unpack => self.action_open_unpack(),
-            Refresh => self.refresh_both(),
+            Refresh => {
+                self.refresh_both();
+                let side = self.active_side;
+                if let Some(remote) = self.pane_mut(side).tab().remote_ctx.clone() {
+                    self.open_remote_in_pane(ctx, side, remote.connection_id);
+                }
+            }
             NewTab => {
                 let dir = self.active_pane().tab().current_dir.clone();
                 self.active_pane_mut().new_tab(&dir, sh, df);
@@ -1614,6 +2102,7 @@ impl VeloCommandApp {
                 self.config_dirty = true;
             }
             Swap => self.action_swap_panes(),
+            TargetEqualsSource => self.action_target_equals_source(),
             Hotlist => {
                 let dir = self.active_pane().tab().current_dir.clone();
                 let title = dir
@@ -1717,11 +2206,11 @@ impl VeloCommandApp {
                 }
                 ui.separator();
                 if ui.button(self.shortcut_label(ctx, t("Copy..."), ShortcutAction::Copy)).clicked() {
-                    self.action_open_copy_move(false);
+                    self.action_open_copy_move(ctx, false);
                     ui.close_menu();
                 }
                 if ui.button(self.shortcut_label(ctx, t("Move / Rename..."), ShortcutAction::Move)).clicked() {
-                    self.action_open_copy_move(true);
+                    self.action_open_copy_move(ctx, true);
                     ui.close_menu();
                 }
                 if ui.button(self.shortcut_label(ctx, t("Rename In-Place..."), ShortcutAction::Rename)).clicked() {
@@ -1935,7 +2424,14 @@ impl VeloCommandApp {
                     self.action_swap_panes();
                     ui.close_menu();
                 }
-                if ui.button(self.t("Target = Source")).clicked() {
+                if ui
+                    .button(self.shortcut_label(
+                        ctx,
+                        t("Target = Source"),
+                        ShortcutAction::TargetEqualsSource,
+                    ))
+                    .clicked()
+                {
                     self.action_target_equals_source();
                     ui.close_menu();
                 }
@@ -2124,7 +2620,7 @@ impl VeloCommandApp {
             if toolbar_icon_btn(ui, IconKind::SwapPanes, false, accent, fg, &self.shortcut_label(&ctx, t("Swap Panels (Left <-> Right)"), ShortcutAction::Swap)).clicked() {
                 self.action_swap_panes();
             }
-            if toolbar_icon_btn(ui, IconKind::EqualPanes, false, accent, fg, t("Target = Source")).clicked() {
+            if toolbar_icon_btn(ui, IconKind::EqualPanes, false, accent, fg, &self.shortcut_label(&ctx, t("Target = Source"), ShortcutAction::TargetEqualsSource)).clicked() {
                 self.action_target_equals_source();
             }
             ui.separator();
@@ -2245,25 +2741,64 @@ impl VeloCommandApp {
     }
 
     fn render_drive_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let sh = self.config.show_hidden;
         let df = self.config.dirs_first;
+        let active_remote_id = self
+            .active_pane()
+            .tab()
+            .remote_ctx
+            .as_ref()
+            .map(|r| r.connection_id);
         let current_active_dir = self.active_pane().tab().current_dir.clone();
         let disk = self.active_pane().tab().disk_space.clone();
         let drive_bar_rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(drive_bar_rect, 0.0, self.palette.panel_bg);
 
+        let mut open_remote_id: Option<u64> = None;
+        let mut disconnect_id: Option<u64> = None;
+
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             let vols = self.volumes.clone();
             for v in vols {
-                let is_cur = current_active_dir == v.path;
-                if ui
-                    .selectable_label(is_cur, RichText::new(&v.label).small())
-                    .on_hover_text(v.path.to_string_lossy())
-                    .clicked()
-                {
+                let is_cur = active_remote_id.is_none() && current_active_dir == v.path;
+                let (clicked, _) = drive_chip_button(
+                    ui,
+                    &v.label,
+                    is_cur,
+                    false,
+                    None,
+                    &v.path.to_string_lossy(),
+                    &self.palette,
+                );
+                if clicked {
                     self.active_pane_mut().tab_mut().navigate_to(v.path, sh, df);
                     self.config_dirty = true;
+                }
+            }
+            if !self.remote_connections.is_empty() {
+                ui.separator();
+                let remotes = self.remote_connections.clone();
+                let disconnect_tip = tr(self.lang, "Disconnect");
+                for r in remotes {
+                    let is_cur = active_remote_id == Some(r.id);
+                    let tip = format!("{}@{}:{}", r.user, r.host, r.port);
+                    let (clicked, close) = drive_chip_button(
+                        ui,
+                        &r.label,
+                        is_cur,
+                        true,
+                        Some(disconnect_tip),
+                        &tip,
+                        &self.palette,
+                    );
+                    if close {
+                        disconnect_id = Some(r.id);
+                    } else if clicked {
+                        open_remote_id = Some(r.id);
+                    }
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2276,6 +2811,14 @@ impl VeloCommandApp {
                 }
             });
         });
+        ui.add_space(2.0);
+
+        if let Some(id) = disconnect_id {
+            self.disconnect_remote(id);
+        } else if let Some(id) = open_remote_id {
+            let side = self.active_side;
+            self.open_remote_in_pane(&ctx, side, id);
+        }
     }
 
     fn render_pane(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, side: PaneSide) {
@@ -2347,7 +2890,7 @@ impl VeloCommandApp {
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("X").clicked() {
+                            if drawer_close_button(ui, &pal, t("Close")).clicked() {
                                 self.quick_view = false;
                             }
                         });
@@ -2373,6 +2916,7 @@ impl VeloCommandApp {
         let mut open_history = false;
         let mut view_mode_target: Option<PaneViewMode> = None;
         let mut toggle_branch_flag = false;
+        let mut remote_nav_req: Option<(u64, String)> = None;
 
         egui::Frame::none()
             .fill(pal.panel_bg)
@@ -2387,7 +2931,7 @@ impl VeloCommandApp {
                 let mut add_tab = false;
                 let mut activate_this_side = false;
                 let mut mark_dirty = false;
-                let mut active_tab_rect: Option<egui::Rect> = None;
+                let mut active_tab_rect: Option<(egui::Rect, bool)> = None;
 
                 const TAB_HEIGHT: f32 = 26.0;
                 let strip_top = ui.cursor().top();
@@ -2437,6 +2981,7 @@ impl VeloCommandApp {
                                             &tab.title(lang),
                                             selected,
                                             is_active,
+                                            tab.locked,
                                             show_divider,
                                             close_tip,
                                             max_tab_width,
@@ -2444,7 +2989,7 @@ impl VeloCommandApp {
                                             &pal,
                                         );
                                         if selected {
-                                            active_tab_rect = Some(rect);
+                                            active_tab_rect = Some((rect, tab.locked));
                                             if active_changed {
                                                 ui.scroll_to_rect(rect, None);
                                             }
@@ -2543,9 +3088,13 @@ impl VeloCommandApp {
                                 activate_this_side = true;
                             }
                             if mini_icon_btn(ui, IconKind::ParentUp, hdr_fg, pal.accent, &parent_tip).clicked() {
-                                tab.go_parent(sh, df);
+                                if let Some(ref remote) = tab.remote_ctx {
+                                    remote_nav_req = Some((remote.connection_id, "..".to_string()));
+                                } else {
+                                    tab.go_parent(sh, df);
+                                    mark_dirty = true;
+                                }
                                 activate_this_side = true;
-                                mark_dirty = true;
                             }
                             if mini_icon_btn(ui, IconKind::Root, hdr_fg, pal.accent, t("Root")).clicked() {
                                 tab.navigate_to(PathBuf::from("/"), sh, df);
@@ -2600,10 +3149,17 @@ impl VeloCommandApp {
                                         .desired_width(ui.available_width() - 36.0),
                                 );
                                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                    let p = PathBuf::from(tab.path_edit_buf.trim());
-                                    if p.is_dir() {
-                                        tab.navigate_to(p, sh, df);
-                                        mark_dirty = true;
+                                    let typed = tab.path_edit_buf.trim().to_string();
+                                    if let Some(ref remote) = tab.remote_ctx {
+                                        if !typed.is_empty() {
+                                            remote_nav_req = Some((remote.connection_id, typed));
+                                        }
+                                    } else {
+                                        let p = PathBuf::from(&typed);
+                                        if p.is_dir() {
+                                            tab.navigate_to(p, sh, df);
+                                            mark_dirty = true;
+                                        }
                                     }
                                     tab.path_edit_mode = false;
                                 } else if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -2625,8 +3181,11 @@ impl VeloCommandApp {
                                     activate_this_side = true;
                                 }
                                 if resp.double_clicked() {
-                                    tab.path_edit_buf =
-                                        tab.current_dir.to_string_lossy().into_owned();
+                                    tab.path_edit_buf = if let Some(ref remote) = tab.remote_ctx {
+                                        remote.cwd.clone()
+                                    } else {
+                                        tab.current_dir.to_string_lossy().into_owned()
+                                    };
                                     tab.path_edit_mode = true;
                                 }
                             }
@@ -2635,16 +3194,21 @@ impl VeloCommandApp {
 
                 // Erase the 1px top border seam of the header bar right underneath the active tab.
                 let seam_y = hdr_resp.response.rect.top();
-                if let Some(tr_rect) = active_tab_rect {
+                if let Some((tr_rect, active_locked)) = active_tab_rect {
                     let seam_left = (tr_rect.left() + 1.0).max(strip_left + 1.0);
                     let seam_right = (tr_rect.right() - 1.0).min(strip_left + strip_width - 1.0);
                     if seam_right > seam_left {
+                        let seam_fill = if active_locked {
+                            locked_tab_fill(&pal, true)
+                        } else {
+                            pal.inactive_header_bg
+                        };
                         ui.painter().line_segment(
                             [
                                 egui::pos2(seam_left, seam_y),
                                 egui::pos2(seam_right, seam_y),
                             ],
-                            Stroke::new(2.5_f32, pal.inactive_header_bg),
+                            Stroke::new(2.5_f32, seam_fill),
                         );
                     }
                 }
@@ -3142,11 +3706,14 @@ impl VeloCommandApp {
         if trigger_edit {
             self.action_edit_external(ctx);
         }
+        if let Some((conn_id, target)) = remote_nav_req {
+            self.remote_navigate(ctx, side, conn_id, target);
+        }
         if trigger_copy {
-            self.action_open_copy_move(false);
+            self.action_open_copy_move(ctx, false);
         }
         if trigger_move {
-            self.action_open_copy_move(true);
+            self.action_open_copy_move(ctx, true);
         }
         if trigger_rename {
             self.action_open_rename();
@@ -3808,7 +4375,7 @@ impl VeloCommandApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t("Operation Log")).strong().small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(t("Close")).clicked() {
+                    if drawer_close_button(ui, &self.palette, t("Close")).clicked() {
                         self.show_op_log = false;
                     }
                     if ui.small_button(t("Clear")).clicked() {
@@ -3817,9 +4384,12 @@ impl VeloCommandApp {
                 });
             });
             egui::ScrollArea::vertical()
+                .id_salt("op_log_scroll")
                 .max_height(110.0)
+                .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     if self.op_log.is_empty() {
                         ui.label(
                             RichText::new(t("No operations logged yet."))
@@ -3844,31 +4414,48 @@ impl VeloCommandApp {
 
         // Optional Command Output Drawer
         if self.show_cmd_output {
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t("Command Output")).strong().small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(t("Close")).clicked() {
+                    if drawer_close_button(ui, &self.palette, t("Close")).clicked() {
                         self.show_cmd_output = false;
                     }
                 });
             });
-            egui::ScrollArea::vertical()
-                .max_height(120.0)
+            ui.add_space(2.0);
+            let out_w = (ui.available_width() - 18.0).max(120.0);
+            egui::Frame::none()
+                .fill(self.palette.alt_row_bg)
+                .stroke(Stroke::new(1.0_f32, self.palette.border))
+                .rounding(4.0)
+                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                 .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.cmd_output)
-                                .monospace()
-                                .size(self.config.font_size - 1.0),
-                        )
-                        .selectable(true),
-                    );
+                    ui.set_width(out_w);
+                    egui::ScrollArea::both()
+                        .id_salt("cmd_output_scroll")
+                        .max_height(140.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.cmd_output)
+                                        .monospace()
+                                        .size(self.config.font_size - 1.0),
+                                )
+                                .extend()
+                                .selectable(true),
+                            );
+                        });
                 });
+            ui.add_space(2.0);
             ui.separator();
         }
 
         if self.config.show_command_line {
             // Classic Total Commander Command Line Bar
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 let cwd = self.active_pane().tab().current_dir.to_string_lossy().into_owned();
                 let cwd_chars = cwd.chars().count();
@@ -3899,15 +4486,15 @@ impl VeloCommandApp {
                 }
             });
 
-            ui.add_space(2.0);
+            ui.add_space(5.0);
         }
 
         if self.config.show_function_keys {
             let actions: [(ShortcutAction, &str, fn(&mut Self, &egui::Context)); 6] = [
                 (ShortcutAction::View, "F3 View", Self::action_view_lister),
                 (ShortcutAction::Edit, "F4 Edit", Self::action_edit_external),
-                (ShortcutAction::Copy, "F5 Copy", |app, _| app.action_open_copy_move(false)),
-                (ShortcutAction::Move, "F6 Move", |app, _| app.action_open_copy_move(true)),
+                (ShortcutAction::Copy, "F5 Copy", |app, ctx| app.action_open_copy_move(ctx, false)),
+                (ShortcutAction::Move, "F6 Move", |app, ctx| app.action_open_copy_move(ctx, true)),
                 (ShortcutAction::NewFolder, "F7 MkDir", |app, _| app.action_open_mkdir()),
                 (ShortcutAction::Delete, "F8 Delete", |app, ctx| app.action_open_delete(ctx, false)),
             ];
@@ -4111,7 +4698,17 @@ impl VeloCommandApp {
                         dialog_buttons(ui, |ui| {
                             let ok = confirm_button(ui, true, t("OK"));
                             if ok {
-                                if let Some(arc_path) = archive_path.clone() {
+                                if let Some(remote) = self.active_pane().tab().remote_ctx.clone() {
+                                    let side = self.active_side;
+                                    let old_name = target.to_string_lossy().into_owned();
+                                    self.remote_rename(
+                                        ctx,
+                                        side,
+                                        remote.connection_id,
+                                        old_name,
+                                        new_name.clone(),
+                                    );
+                                } else if let Some(arc_path) = archive_path.clone() {
                                     let old_internal = target.to_string_lossy().into_owned();
                                     let updated = new_name.clone();
                                     self.run_work(
@@ -4158,14 +4755,19 @@ impl VeloCommandApp {
                         dialog_buttons(ui, |ui| {
                             let ok = confirm_button(ui, true, t("Create"));
                             if ok {
-                                match operations::create_directories(base_dir, name) {
-                                    Ok(v) => {
-                                        self.status_message =
-                                            format!("Created {} folder(s)", v.len());
-                                        self.log_op(self.status_message.clone());
-                                        need_refresh = true;
+                                if let Some(remote) = self.active_pane().tab().remote_ctx.clone() {
+                                    let side = self.active_side;
+                                    self.remote_mkdir(ctx, side, remote.connection_id, name.clone());
+                                } else {
+                                    match operations::create_directories(base_dir, name) {
+                                        Ok(v) => {
+                                            self.status_message =
+                                                format!("Created {} folder(s)", v.len());
+                                            self.log_op(self.status_message.clone());
+                                            need_refresh = true;
+                                        }
+                                        Err(e) => self.status_message = e,
                                     }
-                                    Err(e) => self.status_message = e,
                                 }
                                 keep_open = false;
                             }
@@ -4235,7 +4837,22 @@ impl VeloCommandApp {
                                 RichText::new(t("Move to Trash"))
                             };
                             if confirm_button(ui, true, action) {
-                                if let Some(arc_path) = archive_path.clone() {
+                                if let Some(remote) = self.active_pane().tab().remote_ctx.clone() {
+                                    let side = self.active_side;
+                                    let entries = &self.active_pane().tab().entries;
+                                    let items: Vec<(String, bool)> = paths
+                                        .iter()
+                                        .map(|t| {
+                                            let name = t.path.to_string_lossy().into_owned();
+                                            let is_dir = entries
+                                                .iter()
+                                                .find(|e| e.name == name)
+                                                .is_some_and(|e| e.is_dir);
+                                            (name, is_dir)
+                                        })
+                                        .collect();
+                                    self.remote_delete(ctx, side, remote.connection_id, items);
+                                } else if let Some(arc_path) = archive_path.clone() {
                                     let internal_paths: Vec<String> = paths
                                         .iter()
                                         .map(|target| target.path.to_string_lossy().into_owned())
@@ -5922,24 +6539,21 @@ impl VeloCommandApp {
             }
 
             ActiveDialog::RemoteBrowser(browser) => {
-                let tab = match self.active_side {
-                    PaneSide::Left => self.left.tab(),
-                    PaneSide::Right => self.right.tab(),
-                };
                 let title = t("FTP / FTPS / SFTP Connection...");
-                (keep_open, need_refresh) = browser.show(
+                let (open, connected) = browser.show(
                     ctx,
                     &title,
-                    &tab.current_dir,
-                    || tab.target_paths(),
                     crate::ui::remote::RemoteView {
                         profiles: &mut self.config.remote_profiles,
                         config_dirty: &mut self.config_dirty,
                         lang: self.lang,
-                        icons: self.config.show_file_icons,
-                        accent: self.palette.accent,
                     },
                 );
+                keep_open = open;
+                if let Some(conn) = connected {
+                    self.mount_connected_remote(conn);
+                    keep_open = false;
+                }
             }
 
             ActiveDialog::Hotlist {
@@ -6065,11 +6679,33 @@ impl VeloCommandApp {
     }
 }
 
+fn locked_tab_accent(palette: &ThemePalette) -> Color32 {
+    if palette.dark {
+        Color32::from_rgb(245, 180, 56)
+    } else {
+        Color32::from_rgb(217, 119, 6)
+    }
+}
+
+fn locked_tab_fill(palette: &ThemePalette, selected: bool) -> Color32 {
+    let tint = locked_tab_accent(palette);
+    if selected {
+        palette
+            .inactive_header_bg
+            .lerp_to_gamma(tint, if palette.dark { 0.22 } else { 0.18 })
+    } else {
+        palette
+            .panel_bg
+            .lerp_to_gamma(tint, if palette.dark { 0.14 } else { 0.12 })
+    }
+}
+
 fn directory_tab_button(
     ui: &mut egui::Ui,
     title: &str,
     selected: bool,
     pane_active: bool,
+    locked: bool,
     show_divider: bool,
     close_tip: Option<&str>,
     max_width: f32,
@@ -6133,7 +6769,14 @@ fn directory_tab_button(
             se: 0.0,
         };
 
-        let fill = if selected {
+        let fill = if locked {
+            let base = locked_tab_fill(palette, selected);
+            if !selected && tab_hovered {
+                base.lerp_to_gamma(locked_tab_accent(palette), 0.12)
+            } else {
+                base
+            }
+        } else if selected {
             palette.inactive_header_bg
         } else if tab_hovered {
             palette.panel_bg.lerp_to_gamma(palette.inactive_header_bg, 0.55)
@@ -6141,7 +6784,14 @@ fn directory_tab_button(
             palette.panel_bg
         };
 
-        let fg = if selected {
+        let fg = if locked {
+            let tint = locked_tab_accent(palette);
+            if selected {
+                palette.file_fg.lerp_to_gamma(tint, if palette.dark { 0.30 } else { 0.45 })
+            } else {
+                palette.inactive_header_fg.lerp_to_gamma(tint, if palette.dark { 0.42 } else { 0.55 })
+            }
+        } else if selected {
             if pane_active {
                 palette.file_fg
             } else {
@@ -6172,8 +6822,10 @@ fn directory_tab_button(
                 ],
                 Stroke::new(2.0_f32, fill),
             );
-            // Clean 2px top accent indicator
-            let accent_col = if pane_active {
+            // Clean 2px top accent indicator (amber-gold for locked tabs, theme accent otherwise)
+            let accent_col = if locked {
+                locked_tab_accent(palette)
+            } else if pane_active {
                 palette.accent
             } else {
                 palette.accent.lerp_to_gamma(palette.border, 0.55)
@@ -6185,21 +6837,37 @@ fn directory_tab_button(
                 ],
                 Stroke::new(2.0_f32, accent_col),
             );
-        } else if show_divider {
-            // Subtle vertical divider between inactive tabs (Chrome/Safari/VS Code style)
-            let div_col = Color32::from_rgba_unmultiplied(
-                palette.border.r(),
-                palette.border.g(),
-                palette.border.b(),
-                120,
-            );
-            p.line_segment(
-                [
-                    egui::pos2(rect.right() - 0.5, rect.top() + 6.0),
-                    egui::pos2(rect.right() - 0.5, rect.bottom() - 6.0),
-                ],
-                Stroke::new(1.0_f32, div_col),
-            );
+        } else {
+            if locked {
+                // Subtle amber-gold top indicator so locked tabs stand out even when inactive
+                let tint = locked_tab_accent(palette);
+                p.line_segment(
+                    [
+                        egui::pos2(draw_rect.left() + 4.0, draw_rect.top() + 1.0),
+                        egui::pos2(draw_rect.right() - 4.0, draw_rect.top() + 1.0),
+                    ],
+                    Stroke::new(
+                        1.5_f32,
+                        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 175),
+                    ),
+                );
+            }
+            if show_divider {
+                // Subtle vertical divider between inactive tabs (Chrome/Safari/VS Code style)
+                let div_col = Color32::from_rgba_unmultiplied(
+                    palette.border.r(),
+                    palette.border.g(),
+                    palette.border.b(),
+                    120,
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(rect.right() - 0.5, rect.top() + 6.0),
+                        egui::pos2(rect.right() - 0.5, rect.bottom() - 6.0),
+                    ],
+                    Stroke::new(1.0_f32, div_col),
+                );
+            }
         }
 
         // Vertically centered truncated title
@@ -6312,6 +6980,195 @@ fn menu_bar_button(
     state.store(ui.ctx(), bar_id);
 }
 
+fn drive_chip_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    is_remote: bool,
+    close_tip: Option<&str>,
+    tooltip: &str,
+    palette: &ThemePalette,
+) -> (bool, bool) {
+    let font_id = egui::FontId::proportional(11.5);
+    let height = 22.0;
+    let pad_l = if is_remote { 8.0 } else { 8.0 };
+    let dot_space = if is_remote { 11.0 } else { 0.0 };
+    let close_size = 15.0;
+    let close_space = if close_tip.is_some() {
+        close_size + 5.0
+    } else {
+        0.0
+    };
+    let pad_r = if close_tip.is_some() { 5.0 } else { 8.0 };
+
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id, Color32::PLACEHOLDER));
+    let width = pad_l + dot_space + galley.size().x + close_space + pad_r;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+
+    let close_rect = close_tip.map(|_| {
+        egui::Rect::from_center_size(
+            egui::pos2(rect.right() - pad_r - close_size * 0.5, rect.center().y),
+            egui::vec2(close_size, close_size),
+        )
+    });
+
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let close_hovered = close_rect.is_some_and(|cr| hover_pos.is_some_and(|p| cr.contains(p)));
+    let close_clicked = close_rect.is_some_and(|cr| {
+        response.clicked()
+            && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| cr.contains(p)))
+    });
+    let main_clicked = response.clicked() && !close_clicked;
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let rounding = 4.0;
+        let hovered = response.hovered();
+
+        let (bg, border) = if selected {
+            let bg = Color32::from_rgba_unmultiplied(
+                palette.accent.r(),
+                palette.accent.g(),
+                palette.accent.b(),
+                if palette.dark { 42 } else { 30 },
+            );
+            let bd = Color32::from_rgba_unmultiplied(
+                palette.accent.r(),
+                palette.accent.g(),
+                palette.accent.b(),
+                if palette.dark { 150 } else { 130 },
+            );
+            (bg, Some(Stroke::new(1.0_f32, bd)))
+        } else if hovered {
+            let bg = palette
+                .panel_bg
+                .lerp_to_gamma(palette.inactive_header_bg, 0.8);
+            (bg, Some(Stroke::new(1.0_f32, palette.border)))
+        } else if is_remote {
+            let bg = palette
+                .panel_bg
+                .lerp_to_gamma(palette.inactive_header_bg, 0.45);
+            (
+                bg,
+                Some(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        palette.border.r(),
+                        palette.border.g(),
+                        palette.border.b(),
+                        150,
+                    ),
+                )),
+            )
+        } else {
+            (Color32::TRANSPARENT, None)
+        };
+
+        if bg != Color32::TRANSPARENT {
+            p.rect_filled(rect, rounding, bg);
+        }
+        if let Some(stroke) = border {
+            p.rect_stroke(rect.shrink(0.5), rounding, stroke);
+        }
+        if selected {
+            // Subtle crisp 2px bottom indicator
+            p.line_segment(
+                [
+                    egui::pos2(rect.left() + 4.0, rect.bottom() - 1.5),
+                    egui::pos2(rect.right() - 4.0, rect.bottom() - 1.5),
+                ],
+                Stroke::new(1.8_f32, palette.accent),
+            );
+        }
+
+        if is_remote {
+            let dot_col = if palette.dark {
+                Color32::from_rgb(52, 211, 153)
+            } else {
+                Color32::from_rgb(16, 155, 108)
+            };
+            p.circle_filled(egui::pos2(rect.left() + pad_l + 3.0, rect.center().y), 3.0, dot_col);
+        }
+
+        let fg = if !palette.dark {
+            palette.file_fg
+        } else if selected || hovered || is_remote {
+            palette.file_fg
+        } else {
+            palette.file_fg.lerp_to_gamma(palette.muted_fg, 0.25)
+        };
+
+        let text_pos = egui::pos2(
+            rect.left() + pad_l + dot_space,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, fg);
+
+        if let Some(cr) = close_rect {
+            if close_hovered {
+                p.circle_filled(
+                    cr.center(),
+                    7.0,
+                    palette.inactive_header_bg.lerp_to_gamma(palette.file_fg, 0.18),
+                );
+            }
+            let x_col = if close_hovered {
+                palette.file_fg
+            } else {
+                palette.muted_fg
+            };
+            let c = cr.center();
+            let r = 3.0;
+            let xs = Stroke::new(1.3_f32, x_col);
+            p.line_segment([egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)], xs);
+            p.line_segment([egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)], xs);
+        }
+    }
+
+    if let Some(tip) = close_tip.filter(|_| close_hovered) {
+        response.on_hover_text(tip);
+    } else {
+        response.on_hover_text(tooltip);
+    }
+
+    (main_clicked, close_clicked)
+}
+
+fn drawer_close_button(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if response.is_pointer_button_down_on() {
+            p.rect_filled(
+                rect,
+                4.0,
+                palette.inactive_header_bg.lerp_to_gamma(palette.file_fg, 0.24),
+            );
+        } else if response.hovered() {
+            p.rect_filled(
+                rect,
+                4.0,
+                palette.inactive_header_bg.lerp_to_gamma(palette.file_fg, 0.14),
+            );
+        }
+        let fg = if response.hovered() || response.is_pointer_button_down_on() {
+            palette.file_fg
+        } else {
+            palette.muted_fg
+        };
+        let c = rect.center();
+        let r = 4.2;
+        let stroke = Stroke::new(1.5_f32, fg);
+        p.line_segment([egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)], stroke);
+        p.line_segment([egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)], stroke);
+    }
+    response.on_hover_text(tooltip)
+}
+
 fn pane_focus_id(side: PaneSide) -> egui::Id {
     egui::Id::new(("file_pane_focus", side))
 }
@@ -6419,22 +7276,35 @@ fn render_pane_footer(
             &[&dirs, &files, &total_size],
         )
     };
+    let side_margin = 4.0;
+    let inner_width = (content_width - side_margin * 2.0).max(0.0);
     let summary = egui::WidgetText::from(RichText::new(summary).small().color(color)).into_galley(
         ui,
         Some(egui::TextWrapMode::Wrap),
-        content_width,
+        inner_width,
         egui::TextStyle::Small,
     );
     let top_padding = 4.0;
+    let bottom_padding = 2.0;
     let filter_height = ui
         .spacing()
         .interact_size
         .y
         .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
-    let height = top_padding + filter_height + ui.spacing().item_spacing.y + summary.size().y + 2.0;
+    let height = top_padding
+        + filter_height
+        + ui.spacing().item_spacing.y
+        + summary.size().y
+        + bottom_padding
+        + 2.0;
 
     egui::TopBottomPanel::bottom(ui.id().with("pane_footer"))
-        .frame(egui::Frame::none())
+        .frame(egui::Frame::none().inner_margin(egui::Margin {
+            left: side_margin,
+            right: side_margin,
+            top: 0.0,
+            bottom: bottom_padding,
+        }))
         .exact_height(height)
         .show_inside(ui, |ui| {
             ui.add_space(top_padding);

@@ -37,6 +37,9 @@ libc = "0.2"
 tempfile = "3"
 url = "2.5"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+russh = { version = "0.54", default-features = false, features = ["ring"] }
+russh-sftp = "2.1"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6"

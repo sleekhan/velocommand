@@ -119,6 +119,7 @@ actions! {
     NewTab: "New Tab" => [T + COMMAND];
     CloseTab: "Close Tab" => [W + COMMAND];
     Swap: "Swap Panels (Left <-> Right)" => [U + COMMAND];
+    TargetEqualsSource: "Target = Source" => [Equals + COMMAND];
     Hotlist: "Directory Hotlist (Bookmarks)..." => [D + COMMAND];
     MultiRename: "Multi-Rename Tool..." => [M + COMMAND];
     QuickView: "Quick View Panel" => [Q + COMMAND];
@@ -159,7 +160,7 @@ impl ShortcutAction {
     pub(crate) fn primary_caption(self, ctx: &Context, mappings: &ShortcutMappings) -> String {
         self.shortcuts(mappings)
             .find(|shortcut| custom_action(mappings, *shortcut).is_none_or(|action| action == self))
-            .map_or_else(String::new, |shortcut| ctx.format_shortcut(&shortcut))
+            .map_or_else(String::new, |shortcut| format_spaced_shortcut(ctx, &shortcut))
     }
 
     pub(crate) fn menu_key_label(self, mappings: &ShortcutMappings) -> Option<&'static str> {
@@ -173,7 +174,7 @@ impl ShortcutAction {
             .filter(|shortcut| {
                 custom_action(mappings, *shortcut).is_none_or(|action| action == self)
             })
-            .map(|shortcut| ctx.format_shortcut(&shortcut))
+            .map(|shortcut| format_spaced_shortcut(ctx, &shortcut))
             .collect::<Vec<_>>()
             .join(" / ")
     }
@@ -237,8 +238,52 @@ impl ShortcutAction {
     }
 }
 
+fn format_spaced_shortcut(ctx: &Context, shortcut: &KeyboardShortcut) -> String {
+    space_shortcut_caption(&ctx.format_shortcut(shortcut))
+}
+
+fn space_shortcut_caption(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 6);
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '⌃' | '⌥' | '⇧' | '⌘') {
+            out.push(ch);
+            if let Some(&next) = chars.peek() {
+                if next != ' ' {
+                    out.push(' ');
+                }
+            }
+        } else if ch == '+' && !out.is_empty() && chars.peek().is_some() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push('+');
+            if chars.peek() != Some(&' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn custom_action(mappings: &ShortcutMappings, input: KeyboardShortcut) -> Option<ShortcutAction> {
     mappings.iter().find_map(|(&action, binding)| {
         (binding.as_ref().and_then(ShortcutBinding::shortcut) == Some(input)).then_some(action)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spaces_shortcut_modifiers_and_keys() {
+        assert_eq!(space_shortcut_caption("⇧⌘F"), "⇧ ⌘ F");
+        assert_eq!(space_shortcut_caption("⌥F5"), "⌥ F5");
+        assert_eq!(space_shortcut_caption("⌘M"), "⌘ M");
+        assert_eq!(space_shortcut_caption("F3"), "F3");
+        assert_eq!(space_shortcut_caption("Ctrl+Shift+F"), "Ctrl + Shift + F");
+    }
 }

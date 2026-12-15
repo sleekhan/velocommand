@@ -212,7 +212,7 @@ impl SettingsWindow {
             .min_width(720.0)
             .show(ctx, |ui| {
                 let category_width = 184.0;
-                let max_content_height = (ctx.screen_rect().height() - 112.0).max(96.0);
+                let max_content_height = (ctx.screen_rect().height() - 160.0).clamp(160.0, 440.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(category_width, 0.0),
@@ -533,8 +533,9 @@ impl SettingsWindow {
         } else {
             ui.label(t("Click a shortcut to change it."));
         }
-        let name_width = ui.available_width() * 0.43;
-        let key_width = ui.available_width() * 0.35;
+        let row_width = (ui.available_width() - 12.0).max(200.0);
+        let name_width = row_width * 0.43;
+        let key_width = row_width * 0.35;
         for &action in ShortcutAction::ALL {
             ui.push_id(action, |ui| {
                 ui.horizontal(|ui| {
