@@ -18,13 +18,134 @@ use std::path::PathBuf;
 
 type RenamePreviewReply = Result<Vec<RenamePreviewItem>, String>;
 
+pub(super) struct DialogWindow<'open> {
+    window: egui::Window<'open>,
+    has_close: bool,
+}
+
+impl<'open> DialogWindow<'open> {
+    pub(super) fn id(mut self, id: egui::Id) -> Self {
+        self.window = self.window.id(id);
+        self
+    }
+
+    pub(super) fn open(mut self, open: &'open mut bool) -> Self {
+        self.has_close = true;
+        self.window = self.window.open(open);
+        self
+    }
+
+    pub(super) fn collapsible(mut self, collapsible: bool) -> Self {
+        self.window = self.window.collapsible(collapsible);
+        self
+    }
+
+    pub(super) fn resizable(mut self, resizable: impl Into<egui::Vec2b>) -> Self {
+        self.window = self.window.resizable(resizable);
+        self
+    }
+
+    pub(super) fn auto_sized(mut self) -> Self {
+        self.window = self.window.auto_sized();
+        self
+    }
+
+    pub(super) fn default_size(mut self, default_size: impl Into<egui::Vec2>) -> Self {
+        self.window = self.window.default_size(default_size);
+        self
+    }
+
+    pub(super) fn default_width(mut self, default_width: f32) -> Self {
+        self.window = self.window.default_width(default_width);
+        self
+    }
+
+    pub(super) fn min_width(mut self, min_width: f32) -> Self {
+        self.window = self.window.min_width(min_width);
+        self
+    }
+
+    pub(super) fn max_width(mut self, max_width: f32) -> Self {
+        self.window = self.window.max_width(max_width);
+        self
+    }
+
+    pub(super) fn fixed_size(mut self, size: impl Into<egui::Vec2>) -> Self {
+        self.window = self.window.fixed_size(size);
+        self
+    }
+
+    pub(super) fn show<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> Option<egui::InnerResponse<Option<R>>> {
+        let has_close = self.has_close;
+        let inner = self.window.show(ctx, add_contents);
+        if has_close {
+            if let Some(ref resp) = inner {
+                paint_dialog_close_hover(ctx, resp.response.rect, resp.response.layer_id);
+            }
+        }
+        inner
+    }
+}
+
+fn paint_dialog_close_hover(ctx: &egui::Context, window_rect: egui::Rect, layer_id: egui::LayerId) {
+    let style = ctx.style();
+    let frame = egui::Frame::window(&style);
+    let margin = frame.inner_margin;
+    let heading_h = style
+        .text_styles
+        .get(&egui::TextStyle::Heading)
+        .map_or(14.5, |f| f.size);
+    let title_h = heading_h.max(style.spacing.interact_size.y);
+    let close_center = egui::pos2(
+        window_rect.right() - margin.right - title_h * 0.5,
+        window_rect.top() + margin.top + title_h * 0.5,
+    );
+    let hit_rect = egui::Rect::from_center_size(close_center, egui::vec2(title_h, title_h));
+
+    let (hover_pos, primary_down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_down()));
+    if hover_pos.is_some_and(|pos| hit_rect.contains(pos)) {
+        let painter = ctx.layer_painter(layer_id);
+        let pill_rect = egui::Rect::from_center_size(close_center, egui::vec2(20.0, 20.0));
+        let bg = if primary_down {
+            egui::Color32::from_rgb(190, 42, 42)
+        } else {
+            egui::Color32::from_rgb(224, 62, 62)
+        };
+        painter.rect_filled(pill_rect, 4.0, bg);
+        let r = 4.2;
+        let stroke = egui::Stroke::new(1.6_f32, egui::Color32::WHITE);
+        painter.line_segment(
+            [
+                egui::pos2(close_center.x - r, close_center.y - r),
+                egui::pos2(close_center.x + r, close_center.y + r),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(close_center.x + r, close_center.y - r),
+                egui::pos2(close_center.x - r, close_center.y + r),
+            ],
+            stroke,
+        );
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
 pub(super) fn dialog_window<'open>(
     ctx: &egui::Context,
     title: impl Into<String>,
-) -> egui::Window<'open> {
-    egui::Window::new(egui::RichText::new(title.into()).strong())
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.screen_rect().center())
+) -> DialogWindow<'open> {
+    DialogWindow {
+        window: egui::Window::new(egui::RichText::new(title.into()).strong())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center()),
+        has_close: false,
+    }
 }
 
 pub(super) fn dialog_buttons<R>(
@@ -455,5 +576,71 @@ mod tests {
         render("First title", false, vec![]);
         let reopened = render("Renamed title", true, vec![]);
         assert_eq!(reopened.center(), dragged.center());
+    }
+
+    #[test]
+    fn close_button_hover_highlights_the_window_x() {
+        let ctx = Context::default();
+        let palette = crate::ui::theme::palette_by_name("Windows Gray");
+        crate::ui::theme::apply_theme(&ctx, &palette);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut open = true;
+        let run_frame = |open: &mut bool, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    dialog_window(ctx, "Test Dialog")
+                        .open(open)
+                        .collapsible(false)
+                        .resizable(false)
+                        .show(ctx, |ui| {
+                            ui.label("Body");
+                        });
+                },
+            )
+        };
+        let _ = run_frame(&mut open, vec![]);
+        let out = run_frame(&mut open, vec![]);
+        let win_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("Test Dialog")))
+            .unwrap();
+        // Find egui's diagonal close 'X' line segment
+        let x_center = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points: [a, b], .. }
+                    if (a.x - b.x).abs() > 3.0 && (a.y - b.y).abs() > 3.0 =>
+                {
+                    Some(egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5))
+                }
+                _ => None,
+            })
+            .expect("window should render an X close button");
+
+        let hovered = run_frame(&mut open, vec![Event::PointerMoved(x_center)]);
+        let pill = hovered
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == egui::Color32::from_rgb(224, 62, 62) => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("hovering X at {x_center:?} inside {win_rect:?} did not paint red pill")
+            });
+        let dist = (pill.center() - x_center).length();
+        assert!(
+            dist <= 0.5,
+            "hover pill center {:?} too far from X center {:?} (dist={dist:.2})",
+            pill.center(),
+            x_center
+        );
     }
 }
