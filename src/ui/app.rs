@@ -1657,28 +1657,64 @@ impl VeloCommandApp {
         }
     }
 
-    fn action_open_unpack(&mut self) {
-        let archive_path = if let Some(ref arc) = self.active_pane().tab().archive_ctx {
-            arc.archive_path.clone()
+    fn selected_unpack_archive(&mut self) -> Option<PathBuf> {
+        if let Some(ref arc) = self.active_pane().tab().archive_ctx {
+            Some(arc.archive_path.clone())
         } else if let Some(e) = self.active_pane().tab().current_entry() {
             if is_supported_archive_path(&e.path) {
-                e.path.clone()
+                Some(e.path.clone())
             } else {
                 self.status_message = self.t("Select a .zip / .tar / .tar.gz archive to unpack.").to_string();
-                return;
+                None
             }
         } else {
+            None
+        }
+    }
+
+    fn action_open_unpack(&mut self) {
+        let Some(archive_path) = self.selected_unpack_archive() else {
             return;
         };
-        let dest_dir = self
-            .opposite_pane()
-            .tab()
-            .current_dir
-            .to_string_lossy()
-            .into_owned();
+        let current_dir = self.active_pane().tab().current_dir.clone();
+        let opposite_dir = self.opposite_pane().tab().current_dir.clone();
+        let dest_dir = opposite_dir.to_string_lossy().into_owned();
         self.dialog = Some(ActiveDialog::UnpackArchive {
             archive_path,
             dest_dir,
+            current_dir,
+            opposite_dir,
+            create_subfolder: false,
+        });
+    }
+
+    fn action_extract_here(&mut self, ctx: &egui::Context, create_subfolder: bool) {
+        let Some(archive_path) = self.selected_unpack_archive() else {
+            return;
+        };
+        let base_dir = self.active_pane().tab().current_dir.clone();
+        let destination = if create_subfolder {
+            base_dir.join(archive::archive_folder_stem(&archive_path))
+        } else {
+            base_dir
+        };
+        let lang = self.lang;
+        self.run_file_work(ctx, "Extracting archive…", move |progress, cancel| {
+            let mut report = |update| {
+                let _ = progress.send(update);
+            };
+            archive::unpack_archive_with_progress(
+                &archive_path,
+                &destination,
+                CopyMeter::new(Some(&mut report), cancel),
+            )
+            .map(|count| {
+                crate::i18n::message(
+                    lang,
+                    "Extracted {0} items to {1}",
+                    &[&count.to_string(), &destination.display().to_string()],
+                )
+            })
         });
     }
 
@@ -2236,6 +2272,10 @@ impl VeloCommandApp {
                 }
                 if ui.button(self.shortcut_label(ctx, t("Unpack Archive..."), ShortcutAction::Unpack)).clicked() {
                     self.action_open_unpack();
+                    ui.close_menu();
+                }
+                if ui.button(self.t("Extract Here")).clicked() {
+                    self.action_extract_here(ctx, false);
                     ui.close_menu();
                 }
                 ui.separator();
@@ -2910,6 +2950,8 @@ impl VeloCommandApp {
         let mut trigger_delete = false;
         let mut trigger_pack = false;
         let mut trigger_unpack = false;
+        let mut trigger_extract_here = false;
+        let mut trigger_extract_subfolder = false;
         let mut trigger_checksum = false;
         let mut permissions_path = None;
         let mut open_hotlist = false;
@@ -3644,6 +3686,14 @@ impl VeloCommandApp {
                                     trigger_unpack = true;
                                     ui.close_menu();
                                 }
+                                if entry.is_archive && ui.button(t("Extract Here")).clicked() {
+                                    trigger_extract_here = true;
+                                    ui.close_menu();
+                                }
+                                if entry.is_archive && ui.button(t("Extract to Subfolder")).clicked() {
+                                    trigger_extract_subfolder = true;
+                                    ui.close_menu();
+                                }
                                 if ui.button(t("Calculate Checksums")).clicked() {
                                     trigger_checksum = true;
                                     ui.close_menu();
@@ -3726,6 +3776,12 @@ impl VeloCommandApp {
         }
         if trigger_unpack {
             self.action_open_unpack();
+        }
+        if trigger_extract_here {
+            self.action_extract_here(ctx, false);
+        }
+        if trigger_extract_subfolder {
+            self.action_extract_here(ctx, true);
         }
         if trigger_checksum {
             self.action_checksums(ctx);
@@ -5698,7 +5754,11 @@ impl VeloCommandApp {
             ActiveDialog::UnpackArchive {
                 archive_path,
                 dest_dir,
+                current_dir,
+                opposite_dir,
+                create_subfolder,
             } => {
+                let stem = archive::archive_folder_stem(archive_path);
                 dialog_window(ctx, t("Unpack Archive..."))
                     .collapsible(false)
                     .resizable(false)
@@ -5706,10 +5766,27 @@ impl VeloCommandApp {
                         ui.label(format!("{} {}", t("Archive:"), archive_path.display()));
                         ui.label(t("Extract to:"));
                         ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Current Folder")).clicked() {
+                                *dest_dir = current_dir.to_string_lossy().into_owned();
+                            }
+                            if ui.button(t("Opposite Folder")).clicked() {
+                                *dest_dir = opposite_dir.to_string_lossy().into_owned();
+                            }
+                        });
+                        ui.checkbox(
+                            create_subfolder,
+                            crate::i18n::message(lang, "Extract into subfolder \"{0}\"", &[&stem]),
+                        );
                         dialog_buttons(ui, |ui| {
                             if confirm_button(ui, true, t("Extract")) {
                                 let archive_path = archive_path.clone();
-                                let destination = PathBuf::from(dest_dir.trim());
+                                let base = PathBuf::from(dest_dir.trim());
+                                let destination = if *create_subfolder {
+                                    base.join(&stem)
+                                } else {
+                                    base
+                                };
                                 self.run_file_work(ctx, "Extracting archive…", move |progress, cancel| {
                                     let mut report = |update| { let _ = progress.send(update); };
                                     archive::unpack_archive_with_progress(&archive_path, &destination, CopyMeter::new(Some(&mut report), cancel)).map(|count| {
@@ -8633,5 +8710,144 @@ mod tests {
         let restored: AppConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored.left_pane_fraction, config.left_pane_fraction);
         assert!(restored.left_pane_fraction > 0.5);
+    }
+
+    #[test]
+    fn copying_from_inside_an_archive_with_f5_extracts_to_opposite_pane() {
+        let fixture = tempfile::tempdir().unwrap();
+        let src_dir = fixture.path().join("src");
+        let work_dir = fixture.path().join("work");
+        let dest_dir = fixture.path().join("dest");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&work_dir).unwrap();
+        fs::create_dir(&dest_dir).unwrap();
+        fs::write(src_dir.join("hello.txt"), b"copied from inside archive").unwrap();
+
+        let zip_path = work_dir.join("bundle.zip");
+        archive::pack_files(&[src_dir], &zip_path, ArchiveFormat::Zip).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        app.left.tab_mut().navigate_to(work_dir.clone(), false, true);
+        app.right.tab_mut().navigate_to(dest_dir.clone(), false, true);
+        app.active_side = PaneSide::Left;
+
+        // Enter bundle.zip -> enter src/ -> focus hello.txt
+        let wait_listing = |app: &mut VeloCommandApp| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.left.tab().listing_pending() && Instant::now() < deadline {
+                app.left.poll_active(&ctx, false, true);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!app.left.tab().listing_pending());
+        };
+        app.left.tab_mut().focus_by_name("bundle.zip");
+        app.activate_entry(&ctx, PaneSide::Left);
+        wait_listing(&mut app);
+        app.left.tab_mut().focus_by_name("src");
+        app.activate_entry(&ctx, PaneSide::Left);
+        wait_listing(&mut app);
+        app.left.tab_mut().focus_by_name("hello.txt");
+
+        // Trigger F5 Copy inside archive
+        app.action_open_copy_move(&ctx, false);
+        let Some(ActiveDialog::CopyMove {
+            sources,
+            source_archive,
+            dest_dir: dlg_dest,
+            ..
+        }) = &app.dialog
+        else {
+            panic!("CopyMove dialog should open when pressing F5 inside an archive");
+        };
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].path, PathBuf::from("src/hello.txt"));
+        assert!(source_archive.is_some());
+        assert_eq!(Path::new(dlg_dest), dest_dir);
+
+        let render = |app: &mut VeloCommandApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.render_dialogs(ctx),
+            )
+        };
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.foreground_work.is_some() && Instant::now() < deadline {
+            app.poll_work();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.foreground_work.is_none());
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("hello.txt")).unwrap(),
+            "copied from inside archive"
+        );
+    }
+
+    #[test]
+    fn extract_here_and_extract_to_subfolder_unpack_into_current_folder() {
+        let fixture = tempfile::tempdir().unwrap();
+        let src_dir = fixture.path().join("payload");
+        let current_dir = fixture.path().join("current");
+        let opposite_dir = fixture.path().join("opposite");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&current_dir).unwrap();
+        fs::create_dir(&opposite_dir).unwrap();
+        fs::write(src_dir.join("data.txt"), b"tar gz content").unwrap();
+
+        let archive_path = current_dir.join("release.tar.gz");
+        archive::pack_files(&[src_dir], &archive_path, ArchiveFormat::TarGz).unwrap();
+        assert_eq!(archive::archive_folder_stem(&archive_path), "release");
+
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        config.auto_check_updates = false;
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        app.left.tab_mut().navigate_to(current_dir.clone(), false, true);
+        app.right.tab_mut().navigate_to(opposite_dir.clone(), false, true);
+        app.active_side = PaneSide::Left;
+        app.left.tab_mut().focus_by_name("release.tar.gz");
+
+        // Extract directly into current folder
+        app.action_extract_here(&ctx, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.foreground_work.is_some() && Instant::now() < deadline {
+            app.poll_work();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(current_dir.join("payload/data.txt")).unwrap(),
+            "tar gz content"
+        );
+        assert!(!opposite_dir.join("payload/data.txt").exists());
+
+        // Extract into subfolder named after archive stem ("release")
+        app.left.tab_mut().focus_by_name("release.tar.gz");
+        app.action_extract_here(&ctx, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.foreground_work.is_some() && Instant::now() < deadline {
+            app.poll_work();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(current_dir.join("release/payload/data.txt")).unwrap(),
+            "tar gz content"
+        );
     }
 }

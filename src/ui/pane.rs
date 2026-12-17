@@ -570,8 +570,12 @@ impl TabState {
         self.entries.get(idx)
     }
 
-    /// Return selected paths (or the entry under cursor if nothing is explicitly selected).
+    /// Return selected local paths (or the entry under cursor if nothing is explicitly selected).
+    /// Returns empty when browsing a virtual archive or remote session.
     pub fn target_paths(&self) -> Vec<PathBuf> {
+        if self.archive_ctx.is_some() || self.remote_ctx.is_some() {
+            return Vec::new();
+        }
         self.target_entries()
             .into_iter()
             .map(|entry| entry.path.clone())
@@ -596,7 +600,7 @@ impl TabState {
     }
 
     pub(super) fn target_entries(&self) -> Vec<&FileEntry> {
-        if self.archive_ctx.is_some() || self.listing_pending() {
+        if self.listing_pending() {
             return Vec::new();
         }
         if !self.selected.is_empty() {

@@ -392,6 +392,9 @@ pub enum ActiveDialog {
     UnpackArchive {
         archive_path: PathBuf,
         dest_dir: String,
+        current_dir: PathBuf,
+        opposite_dir: PathBuf,
+        create_subfolder: bool,
     },
     Checksums {
         results: Vec<FileChecksums>,

@@ -755,6 +755,26 @@ pub fn is_writable_archive(archive_path: &Path) -> bool {
     )
 }
 
+/// Derive a clean folder name for extracting an archive into a subfolder (strips compound extensions like `.tar.gz`).
+pub fn archive_folder_stem(archive_path: &Path) -> String {
+    let name = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let lower = name.to_ascii_lowercase();
+    for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return name[..name.len() - ext.len()].to_string();
+        }
+    }
+    let stem = split_stem_ext(&name).0;
+    if stem.is_empty() {
+        "archive".to_string()
+    } else {
+        stem
+    }
+}
+
 fn is_safe_relative_path(path: &str) -> bool {
     !path.is_empty()
         && Path::new(path)
