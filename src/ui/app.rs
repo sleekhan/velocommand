@@ -6,8 +6,8 @@ use crate::core::duplicates::{self, DuplicateQuery};
 use crate::core::encode::{self, EncodeFormat};
 use crate::core::file_list::{self, FileListOptions};
 use crate::core::fs_entry::{
-    discover_volumes, display_filename, format_size, is_supported_archive_path, PaneViewMode,
-    SortField, SortOrder, VolumeShortcut,
+    discover_volumes, display_filename, display_path, format_size, is_supported_archive_path,
+    PaneViewMode, SortField, SortOrder, VolumeShortcut,
 };
 use crate::core::fs_meta;
 use crate::core::multi_rename::{self, MultiRenameConfig, RenameCase};
@@ -330,8 +330,8 @@ impl VeloCommandApp {
                         if let Some((path, name)) = progress.current.as_deref()
                             .and_then(|path| path.file_name().map(|name| (path, name)))
                         {
-                            ui.add(egui::Label::new(name.to_string_lossy()).truncate())
-                                .on_hover_text(path.display().to_string());
+                            ui.add(egui::Label::new(display_filename(&name.to_string_lossy()).as_ref()).truncate())
+                                .on_hover_text(display_path(path));
                         }
                         if progress.total_bytes > 0 {
                             let processed = progress.processed_bytes.min(progress.total_bytes);
@@ -1148,9 +1148,13 @@ impl VeloCommandApp {
         let (dest_dir, dest_archive) = match self.opposite_pane().tab().archive_ctx.as_ref() {
             Some(arc) if archive::is_writable_archive(&arc.archive_path) => {
                 let formatted = if arc.inner_dir.is_empty() {
-                    arc.archive_path.to_string_lossy().into_owned()
+                    display_path(&arc.archive_path)
                 } else {
-                    format!("{}/{}", arc.archive_path.display(), arc.inner_dir)
+                    format!(
+                        "{}/{}",
+                        display_path(&arc.archive_path),
+                        display_filename(&arc.inner_dir)
+                    )
                 };
                 let loc = ArchiveLocation {
                     archive_path: arc.archive_path.clone(),
@@ -1159,11 +1163,7 @@ impl VeloCommandApp {
                 (formatted.clone(), Some((loc, formatted)))
             }
             _ => (
-                self.opposite_pane()
-                    .tab()
-                    .current_dir
-                    .to_string_lossy()
-                    .into_owned(),
+                display_path(&self.opposite_pane().tab().current_dir),
                 None,
             ),
         };
@@ -1199,7 +1199,7 @@ impl VeloCommandApp {
         self.dialog = Some(ActiveDialog::RenameInPlace {
             target: entry.path,
             archive_path,
-            new_name: entry.name,
+            new_name: display_filename(&entry.name).into_owned(),
         });
     }
 
@@ -1641,9 +1641,7 @@ impl VeloCommandApp {
             .join(format!("{}.zip", stem));
         self.dialog = Some(ActiveDialog::PackArchive {
             sources,
-            output_path: operations::unique_dest_path(&out)
-                .to_string_lossy()
-                .into_owned(),
+            output_path: display_path(&operations::unique_dest_path(&out)),
             format: ArchiveFormat::Zip,
         });
     }
@@ -1678,7 +1676,7 @@ impl VeloCommandApp {
         };
         let current_dir = self.active_pane().tab().current_dir.clone();
         let opposite_dir = self.opposite_pane().tab().current_dir.clone();
-        let dest_dir = opposite_dir.to_string_lossy().into_owned();
+        let dest_dir = display_path(&opposite_dir);
         self.dialog = Some(ActiveDialog::UnpackArchive {
             archive_path,
             dest_dir,
@@ -2143,11 +2141,11 @@ impl VeloCommandApp {
                 let dir = self.active_pane().tab().current_dir.clone();
                 let title = dir
                     .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
+                    .map(|s| display_filename(&s.to_string_lossy()).into_owned())
                     .unwrap_or_else(|| "/".to_string());
                 self.dialog = Some(ActiveDialog::Hotlist {
                     new_title: title,
-                    new_path: dir.to_string_lossy().into_owned(),
+                    new_path: display_path(&dir),
                 });
             }
             MultiRename => self.action_open_multi_rename(ctx),
@@ -2439,11 +2437,11 @@ impl VeloCommandApp {
                     let dir = self.active_pane().tab().current_dir.clone();
                     let title = dir
                         .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
+                        .map(|s| display_filename(&s.to_string_lossy()).into_owned())
                         .unwrap_or_else(|| "/".to_string());
                     self.dialog = Some(ActiveDialog::Hotlist {
                         new_title: title,
-                        new_path: dir.to_string_lossy().into_owned(),
+                        new_path: display_path(&dir),
                     });
                     ui.close_menu();
                 }
@@ -2451,7 +2449,7 @@ impl VeloCommandApp {
                     let dir = self.active_pane().tab().current_dir.clone();
                     let title = dir
                         .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
+                        .map(|s| display_filename(&s.to_string_lossy()).into_owned())
                         .unwrap_or_else(|| "/".to_string());
                     self.config.hotlist.push(BookmarkEntry { title, path: dir });
                     self.config_dirty = true;
@@ -2722,11 +2720,11 @@ impl VeloCommandApp {
                 let dir = self.active_pane().tab().current_dir.clone();
                 let title = dir
                     .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
+                    .map(|s| display_filename(&s.to_string_lossy()).into_owned())
                     .unwrap_or_else(|| "/".to_string());
                 self.dialog = Some(ActiveDialog::Hotlist {
                     new_title: title,
-                    new_path: dir.to_string_lossy().into_owned(),
+                    new_path: display_path(&dir),
                 });
             }
             if toolbar_icon_btn(ui, IconKind::History, false, accent, fg, &self.shortcut_label(&ctx, t("History..."), ShortcutAction::History)).clicked() {
@@ -2806,11 +2804,11 @@ impl VeloCommandApp {
                 let is_cur = active_remote_id.is_none() && current_active_dir == v.path;
                 let (clicked, _) = drive_chip_button(
                     ui,
-                    &v.label,
+                    &display_filename(&v.label),
                     is_cur,
                     false,
                     None,
-                    &v.path.to_string_lossy(),
+                    &display_path(&v.path),
                     &self.palette,
                 );
                 if clicked {
@@ -2925,8 +2923,12 @@ impl VeloCommandApp {
                         );
                         if let Some(ref p) = self.quick_viewer.path {
                             ui.label(
-                                RichText::new(p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
-                                    .color(pal.muted_fg),
+                                RichText::new(
+                                    p.file_name()
+                                        .map(|s| display_filename(&s.to_string_lossy()).into_owned())
+                                        .unwrap_or_default(),
+                                )
+                                .color(pal.muted_fg),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3224,9 +3226,9 @@ impl VeloCommandApp {
                                 }
                                 if resp.double_clicked() {
                                     tab.path_edit_buf = if let Some(ref remote) = tab.remote_ctx {
-                                        remote.cwd.clone()
+                                        display_filename(&remote.cwd).into_owned()
                                     } else {
-                                        tab.current_dir.to_string_lossy().into_owned()
+                                        display_path(&tab.current_dir)
                                     };
                                     tab.path_edit_mode = true;
                                 }
@@ -3793,11 +3795,11 @@ impl VeloCommandApp {
             let dir = self.active_pane().tab().current_dir.clone();
             let title = dir
                 .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
+                .map(|s| display_filename(&s.to_string_lossy()).into_owned())
                 .unwrap_or_else(|| "/".to_string());
             self.dialog = Some(ActiveDialog::Hotlist {
                 new_title: title,
-                new_path: dir.to_string_lossy().into_owned(),
+                new_path: display_path(&dir),
             });
         }
         if open_history {
@@ -3845,7 +3847,7 @@ impl VeloCommandApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for root in roots {
-                            let label = root.to_string_lossy().into_owned();
+                            let label = display_path(&root);
                             self.render_tree_dir(ui, side, &root, &label, 0);
                         }
                     });
@@ -3902,7 +3904,7 @@ impl VeloCommandApp {
             {
                 toggle = true;
             }
-            let mut text = RichText::new(label).size(font_size);
+            let mut text = RichText::new(display_filename(label).as_ref()).size(font_size);
             text = if is_current {
                 text.strong().color(pal.accent)
             } else {
@@ -3914,7 +3916,7 @@ impl VeloCommandApp {
                         .truncate()
                         .sense(Sense::click()),
                 )
-                .on_hover_text(path.to_string_lossy());
+                .on_hover_text(display_path(path));
             if resp.clicked() {
                 navigate = true;
             }
@@ -4018,7 +4020,7 @@ impl VeloCommandApp {
                             ui.strong(t(item.kind.label()));
                             ui.label(item.display_name());
                             ui.label(
-                                RichText::new(format!("-> {}", item.dest.display()))
+                                RichText::new(format!("-> {}", display_path(&item.dest)))
                                     .small()
                                     .color(pal.muted_fg),
                             );
@@ -4456,7 +4458,7 @@ impl VeloCommandApp {
                     for line in &self.op_log {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(line)
+                                RichText::new(display_filename(line).as_ref())
                                     .monospace()
                                     .small()
                                     .size(self.config.font_size - 1.5),
@@ -4496,7 +4498,7 @@ impl VeloCommandApp {
                             ui.set_min_width(ui.available_width());
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&self.cmd_output)
+                                    RichText::new(display_filename(&self.cmd_output).as_ref())
                                         .monospace()
                                         .size(self.config.font_size - 1.0),
                                 )
@@ -4513,7 +4515,7 @@ impl VeloCommandApp {
             // Classic Total Commander Command Line Bar
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                let cwd = self.active_pane().tab().current_dir.to_string_lossy().into_owned();
+                let cwd = display_path(&self.active_pane().tab().current_dir);
                 let cwd_chars = cwd.chars().count();
                 let prompt = if cwd_chars > 38 {
                     format!("…{}>", cwd.chars().skip(cwd_chars - 35).collect::<String>())
@@ -4585,7 +4587,7 @@ impl VeloCommandApp {
             let visible = tab.visible_indices().len();
             let cursor = if visible == 0 { 0 } else { tab.cursor + 1 };
             ui.label(
-                RichText::new(&self.status_message)
+                RichText::new(display_filename(&self.status_message).as_ref())
                     .small()
                     .color(self.palette.muted_fg),
             );
@@ -4604,7 +4606,7 @@ impl VeloCommandApp {
         }
         self.release_file_pane_focus(ctx);
         let title = match &self.lister.path {
-            Some(p) => format!("{} — {}", self.t("Lister"), p.display()),
+            Some(p) => format!("{} — {}", self.t("Lister"), display_path(p)),
             None => self.t("Lister").to_string(),
         };
         let mut open = self.lister_open;
@@ -4956,8 +4958,9 @@ impl VeloCommandApp {
             } => {
                 let arc_name = archive_path
                     .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| archive_path.display().to_string());
+                    .map(|s| display_filename(&s.to_string_lossy()).into_owned())
+                    .unwrap_or_else(|| display_path(archive_path));
+                let disp_name = display_filename(display_name);
                 dialog_window(ctx, t("Repack Archive"))
                     .collapsible(false)
                     .resizable(false)
@@ -4965,7 +4968,7 @@ impl VeloCommandApp {
                         ui.label(crate::i18n::message(
                             lang,
                             "The file \"{0}\" was modified. Repack it into \"{1}\"?",
-                            &[display_name, &arc_name],
+                            &[disp_name.as_ref(), &arc_name],
                         ));
                         dialog_buttons(ui, |ui| {
                             if confirm_button(ui, true, t("Repack")) {
@@ -5174,7 +5177,7 @@ impl VeloCommandApp {
                                 ui.strong(t("New Name"));
                                 ui.end_row();
                                 for item in preview.iter() {
-                                    ui.label(&item.old_name);
+                                    ui.label(display_filename(&item.old_name).as_ref());
                                     ui.label("→");
                                     let col = if item.conflict {
                                         ui.visuals().error_fg_color
@@ -5183,7 +5186,7 @@ impl VeloCommandApp {
                                     } else {
                                         self.palette.muted_fg
                                     };
-                                    ui.colored_label(col, &item.new_name);
+                                    ui.colored_label(col, display_filename(&item.new_name).as_ref());
                                     ui.end_row();
                                 }
                             });
@@ -5283,7 +5286,7 @@ impl VeloCommandApp {
                     .show(ctx, |ui| {
                         egui::Grid::new("find_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
                             ui.label(t("Search in:"));
-                            let mut root_s = query.root_dir.to_string_lossy().into_owned();
+                            let mut root_s = display_path(&query.root_dir);
                             if ui.add(egui::TextEdit::singleline(&mut root_s).desired_width(480.0)).changed() {
                                 query.root_dir = PathBuf::from(root_s);
                             }
@@ -5337,9 +5340,9 @@ impl VeloCommandApp {
                                         view_path = Some(hit.clone());
                                     }
                                     let location = if let Some(member) = &hit.archive_member {
-                                        format!("{}::/{}", hit.path.display(), member)
+                                        format!("{}::/{}", display_path(&hit.path), display_filename(member))
                                     } else {
-                                        hit.path.display().to_string()
+                                        display_path(&hit.path)
                                     };
                                     ui.label(format!("{} {} ({})", icon, location, format_size(hit.size)));
                                 });
@@ -5479,7 +5482,7 @@ impl VeloCommandApp {
                             ui.colored_label(ui.visuals().error_fg_color, message);
                         }
                         if let Some(buffer) = editor {
-                            ui.label(buffer.path.display().to_string());
+                            ui.label(display_path(&buffer.path));
                             egui::ScrollArea::both().max_height(390.0).show(ui, |ui| {
                                 ui.add(egui::TextEdit::multiline(&mut buffer.text)
                                     .font(egui::TextStyle::Monospace)
@@ -5525,9 +5528,9 @@ impl VeloCommandApp {
                             return;
                         }
                         ui.horizontal(|ui| {
-                            ui.label(format!("{} {}", t("Left:"), result.left_path.display()));
+                            ui.label(format!("{} {}", t("Left:"), display_path(&result.left_path)));
                             ui.separator();
-                            ui.label(format!("{} {}", t("Right:"), result.right_path.display()));
+                            ui.label(format!("{} {}", t("Right:"), display_path(&result.right_path)));
                         });
                         ui.horizontal(|ui| {
                             if result.identical {
@@ -5607,8 +5610,8 @@ impl VeloCommandApp {
                     .default_size([840.0, 540.0])
                     .resizable(true)
                     .show(ctx, |ui| {
-                        ui.label(format!("{} {}", t("Left:"), left_dir.display()));
-                        ui.label(format!("{} {}", t("Right:"), right_dir.display()));
+                        ui.label(format!("{} {}", t("Left:"), display_path(left_dir)));
+                        ui.label(format!("{} {}", t("Right:"), display_path(right_dir)));
                         ui.horizontal(|ui| {
                             ui.checkbox(recursive, t("Subdirs"));
                             ui.checkbox(by_content, t("By content"));
@@ -5630,7 +5633,7 @@ impl VeloCommandApp {
                                     if !*show_equal && e.status == SyncStatus::Equal {
                                         continue;
                                     }
-                                    ui.label(&e.rel_path);
+                                    ui.label(display_filename(&e.rel_path).as_ref());
                                     ui.label(e.left_size.map(format_size).unwrap_or_else(|| "-".into()));
                                     let btn_txt = match e.action {
                                         SyncAction::None => "  =  ",
@@ -5758,20 +5761,20 @@ impl VeloCommandApp {
                 opposite_dir,
                 create_subfolder,
             } => {
-                let stem = archive::archive_folder_stem(archive_path);
+                let stem = display_filename(&archive::archive_folder_stem(archive_path)).into_owned();
                 dialog_window(ctx, t("Unpack Archive..."))
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(format!("{} {}", t("Archive:"), archive_path.display()));
+                        ui.label(format!("{} {}", t("Archive:"), display_path(archive_path)));
                         ui.label(t("Extract to:"));
                         ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
                         ui.horizontal(|ui| {
                             if ui.button(t("Current Folder")).clicked() {
-                                *dest_dir = current_dir.to_string_lossy().into_owned();
+                                *dest_dir = display_path(current_dir);
                             }
                             if ui.button(t("Opposite Folder")).clicked() {
-                                *dest_dir = opposite_dir.to_string_lossy().into_owned();
+                                *dest_dir = display_path(opposite_dir);
                             }
                         });
                         ui.checkbox(
@@ -5822,7 +5825,7 @@ impl VeloCommandApp {
                             for c in results.iter() {
                                 let matched = !needle.is_empty()
                                     && (c.crc32 == needle || c.md5 == needle || c.sha256 == needle);
-                                ui.strong(format!("{} ({})", c.path.display(), format_size(c.size)));
+                                ui.strong(format!("{} ({})", display_path(&c.path), format_size(c.size)));
                                 if matched {
                                     ui.colored_label(self.palette.success_fg(), t("Hash matches"));
                                 }
@@ -5852,7 +5855,7 @@ impl VeloCommandApp {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(format!("{} {}", t("Source:"), source.display()));
+                        ui.label(format!("{} {}", t("Source:"), display_path(source)));
                         ui.label(t("Destination directory:"));
                         ui.add(egui::TextEdit::singleline(dest_dir).desired_width(400.0));
                         ui.horizontal(|ui| {
@@ -5887,7 +5890,7 @@ impl VeloCommandApp {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(format!("{} {}", t("Starting from:"), first_part.display()));
+                        ui.label(format!("{} {}", t("Starting from:"), display_path(first_part)));
                         ui.label(t("Output file:"));
                         ui.add(egui::TextEdit::singleline(dest_file).desired_width(420.0));
                         dialog_buttons(ui, |ui| {
@@ -5927,7 +5930,7 @@ impl VeloCommandApp {
                     .show(ctx, |ui| {
                         egui::Grid::new("dup_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
                             ui.label(t("Search in:"));
-                            let mut root_s = query.root_dir.to_string_lossy().into_owned();
+                            let mut root_s = display_path(&query.root_dir);
                             if ui
                                 .add(egui::TextEdit::singleline(&mut root_s).desired_width(480.0))
                                 .changed()
@@ -5990,7 +5993,7 @@ impl VeloCommandApp {
                                             }
                                         }
                                         ui.label(
-                                            RichText::new(f.to_string_lossy())
+                                            RichText::new(display_path(f))
                                                 .small()
                                                 .monospace(),
                                         );
@@ -6074,7 +6077,7 @@ impl VeloCommandApp {
                             for p in entries.iter() {
                                 if ui
                                     .add(
-                                        egui::Button::new(p.to_string_lossy().into_owned())
+                                        egui::Button::new(display_path(p))
                                             .fill(Color32::TRANSPARENT),
                                     )
                                     .clicked()
@@ -6107,7 +6110,7 @@ impl VeloCommandApp {
                             .spacing([12.0, 5.0])
                             .show(ui, |ui| {
                                 ui.strong(t("Path:"));
-                                ui.label(props.path.to_string_lossy());
+                                ui.label(display_path(&props.path));
                                 ui.end_row();
                                 ui.strong(t("Type:"));
                                 ui.label(if props.is_symlink {
@@ -6120,7 +6123,7 @@ impl VeloCommandApp {
                                 ui.end_row();
                                 if let Some(ref t) = props.link_target {
                                     ui.strong(tr(lang, "Target:"));
-                                    ui.label(t.to_string_lossy());
+                                    ui.label(display_path(t));
                                     ui.end_row();
                                 }
                                 ui.strong(t("Size:"));
@@ -6210,7 +6213,7 @@ impl VeloCommandApp {
                         if let [path] = paths.as_slice() {
                             let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                             ui.strong(display_filename(&name).as_ref())
-                                .on_hover_text(path.to_string_lossy());
+                                .on_hover_text(display_path(path));
                         } else {
                             ui.label(crate::i18n::message(lang, "{0} items selected", &[&paths.len().to_string()]));
                         }
@@ -6314,7 +6317,7 @@ impl VeloCommandApp {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(format!("{} {}", t("Source:"), source.display()));
+                        ui.label(format!("{} {}", t("Source:"), display_path(source)));
                         ui.horizontal(|ui| {
                             ui.radio_value(decoding, false, t("Encode"));
                             ui.radio_value(decoding, true, t("Decode"));
@@ -6471,7 +6474,7 @@ impl VeloCommandApp {
                     .default_size([760.0, 560.0])
                     .resizable(true)
                     .show(ctx, |ui| {
-                        ui.label(RichText::new(dir.display().to_string()).small().color(self.palette.muted_fg));
+                        ui.label(RichText::new(display_path(dir)).small().color(self.palette.muted_fg));
                         ui.horizontal_wrapped(|ui| {
                             refresh_preview |= ui.checkbox(csv, t("Tab separated")).changed();
                             refresh_preview |= ui.checkbox(detail, t("Include details")).changed();
@@ -6531,7 +6534,7 @@ impl VeloCommandApp {
 
             ActiveDialog::Comment { dir, name, text, error } => {
                 let mut open = true;
-                dialog_window(ctx, format!("{} — {}", t("File Comment"), name))
+                dialog_window(ctx, format!("{} — {}", t("File Comment"), display_filename(name)))
                     .id(egui::Id::new("file_comment"))
                     .open(&mut open)
                     .collapsible(false)
@@ -6649,10 +6652,10 @@ impl VeloCommandApp {
                         egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                             for (idx, bm) in self.config.hotlist.iter().enumerate() {
                                 ui.horizontal(|ui| {
-                                    if ui.button(&bm.title).clicked() {
+                                    if ui.button(display_filename(&bm.title).as_ref()).clicked() {
                                         navigate_target = Some(bm.path.clone());
                                     }
-                                    ui.label(RichText::new(bm.path.to_string_lossy()).small().color(self.palette.muted_fg));
+                                    ui.label(RichText::new(display_path(&bm.path)).small().color(self.palette.muted_fg));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui.small_button("×").clicked() {
                                             remove_idx = Some(idx);

@@ -1,4 +1,4 @@
-use crate::core::fs_entry::display_filename;
+use crate::core::fs_entry::{display_filename, display_path};
 use crate::core::archive::ArchiveFormat;
 use crate::core::diff::{ComparisonEditor, FileDiffResult, SyncEntry};
 use crate::core::duplicates::{DuplicateGroup, DuplicateQuery};
@@ -291,7 +291,7 @@ pub(super) fn target_list(
                                 });
                             })
                             .response
-                            .on_hover_text(target.path.display().to_string());
+                            .on_hover_text(display_path(&target.path));
                     }
                 });
         });

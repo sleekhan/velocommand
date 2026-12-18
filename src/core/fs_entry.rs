@@ -150,6 +150,11 @@ pub(crate) fn display_filename(name: &str) -> Cow<'_, str> {
     ComposingNormalizer::new_nfc().normalize(name)
 }
 
+/// Compose decomposed characters in a filesystem path for display.
+pub(crate) fn display_path(path: &Path) -> String {
+    display_filename(&path.to_string_lossy()).into_owned()
+}
+
 pub fn split_stem_ext(name: &str) -> (String, String) {
     if let Some(dot) = name.rfind('.') {
         if dot > 0 && dot + 1 < name.len() {
@@ -452,7 +457,7 @@ pub fn discover_volumes() -> Vec<VolumeShortcut> {
             .filter_map(|e| {
                 let p = e.path();
                 if p.is_dir() {
-                    let name = e.file_name().to_string_lossy().into_owned();
+                    let name = display_filename(&e.file_name().to_string_lossy()).into_owned();
                     Some(VolumeShortcut {
                         label: name,
                         path: p,

@@ -1,5 +1,6 @@
 use crate::core::archive;
 use crate::core::cancel::Cancellation;
+use crate::core::fs_entry::display_filename;
 use crate::core::operations::{self, CopyMeter, OpSummary, OverwritePolicy};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -67,7 +68,7 @@ impl TransferItem {
             .sources
             .first()
             .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| display_filename(&s.to_string_lossy()).into_owned())
             .unwrap_or_else(|| "-".to_string());
         if self.sources.len() > 1 {
             format!("{} (+{} more)", first, self.sources.len() - 1)

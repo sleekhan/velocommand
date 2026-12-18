@@ -1,7 +1,8 @@
 use crate::core::archive;
 use crate::core::fs_entry::{
-    disk_space, is_supported_archive_path, list_directory, list_directory_branch, sort_entries,
-    split_stem_ext, DiskSpace, FileEntry, PaneViewMode, SortField, SortOrder,
+    disk_space, display_filename, display_path, is_supported_archive_path, list_directory,
+    list_directory_branch, sort_entries, split_stem_ext, DiskSpace, FileEntry, PaneViewMode,
+    SortField, SortOrder,
 };
 use crate::core::ftp::FtpEntry;
 use crate::core::operations::calculate_dir_size;
@@ -306,7 +307,7 @@ impl TabState {
 
     pub fn title(&self, lang: crate::i18n::Lang) -> String {
         if let Some(ref remote) = self.remote_ctx {
-            return remote.label.clone();
+            return display_filename(&remote.label).into_owned();
         }
         if self.archive_ctx.is_none() && self.search_results.is_some() {
             return crate::i18n::tr(lang, "Search results").to_string();
@@ -315,36 +316,40 @@ impl TabState {
             let name = arc
                 .archive_path
                 .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
+                .map(|s| display_filename(&s.to_string_lossy()).into_owned())
                 .unwrap_or_else(|| "archive".to_string());
             return format!("[{}]", name);
         }
         self.current_dir
             .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| display_filename(&s.to_string_lossy()).into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/".to_string())
     }
 
     pub fn display_path(&self, lang: crate::i18n::Lang) -> String {
         if let Some(ref remote) = self.remote_ctx {
-            return format!("{} :: {}", remote.label, remote.cwd);
+            return display_filename(&format!("{} :: {}", remote.label, remote.cwd)).into_owned();
         }
         if self.archive_ctx.is_none() && self.search_results.is_some() {
             return format!(
                 "{} [{}]",
-                self.current_dir.display(),
+                display_path(&self.current_dir),
                 crate::i18n::tr(lang, "Search results")
             );
         }
         if let Some(ref arc) = self.archive_ctx {
             if arc.inner_dir.is_empty() {
-                format!("{}::/", arc.archive_path.display())
+                format!("{}::/", display_path(&arc.archive_path))
             } else {
-                format!("{}::/{}", arc.archive_path.display(), arc.inner_dir)
+                format!(
+                    "{}::/{}",
+                    display_path(&arc.archive_path),
+                    display_filename(&arc.inner_dir)
+                )
             }
         } else {
-            self.current_dir.to_string_lossy().into_owned()
+            display_path(&self.current_dir)
         }
     }
 
@@ -1316,5 +1321,31 @@ mod startup_tests {
 
         wait_for_active(&mut pane, &egui::Context::default());
         assert_eq!(pane.tab().current_entry().unwrap().name, "sample.txt");
+    }
+
+    #[test]
+    fn tab_title_and_display_path_compose_decomposed_hangul() {
+        let nfd_folder = "\u{1111}\u{1169}\u{11af}\u{1103}\u{1165}"; // "폴더" in NFD
+        let nfd_archive = "\u{110b}\u{1161}\u{11b8}\u{110e}\u{116e}\u{11a8}.zip"; // "압축.zip" in NFD
+        let nfd_inner = "\u{1102}\u{1162}\u{1107}\u{116e}"; // "내부" in NFD
+
+        let mut tab = TabState::unloaded(
+            PathBuf::from(format!("/tmp/{}", nfd_folder)),
+            SortField::Name,
+            SortOrder::Ascending,
+            false,
+        );
+        assert_eq!(tab.title(crate::i18n::Lang::Ko), "폴더");
+        assert_eq!(tab.display_path(crate::i18n::Lang::Ko), "/tmp/폴더");
+
+        tab.archive_ctx = Some(ArchiveContext {
+            archive_path: PathBuf::from(format!("/tmp/{}/{}", nfd_folder, nfd_archive)),
+            inner_dir: nfd_inner.to_string(),
+        });
+        assert_eq!(tab.title(crate::i18n::Lang::Ko), "[압축.zip]");
+        assert_eq!(
+            tab.display_path(crate::i18n::Lang::Ko),
+            "/tmp/폴더/압축.zip::/내부"
+        );
     }
 }

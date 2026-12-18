@@ -1,4 +1,4 @@
-use crate::core::fs_entry::format_size;
+use crate::core::fs_entry::{display_filename, display_path, format_size};
 use crate::core::operations::calculate_dir_size;
 use crate::core::tools::{decode_text_preview, format_hex_dump, is_image_ext, is_likely_binary};
 use crate::i18n::{tr, Lang};
@@ -80,7 +80,7 @@ impl FileViewerState {
             self.file_size = bytes;
             self.dir_summary = Some(format!(
                 "Directory: {}\n\nFiles: {}\nSubdirectories: {}\nTotal Size: {} ({} bytes)",
-                path.display(),
+                display_path(path),
                 files,
                 dirs,
                 format_size(bytes),
@@ -166,8 +166,8 @@ impl FileViewerState {
     ) {
         let label = PathBuf::from(format!(
             "{}::/{}",
-            archive_path.display(),
-            internal_path.trim_start_matches('/')
+            display_path(archive_path),
+            display_filename(internal_path.trim_start_matches('/'))
         ));
         if self.path.as_ref() == Some(&label) {
             return;
