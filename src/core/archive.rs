@@ -1,5 +1,5 @@
 use crate::core::cancel::{Cancellation, CANCELLED};
-use crate::core::fs_entry::{split_stem_ext, FileEntry};
+use crate::core::fs_entry::{display_filename, split_stem_ext, FileEntry};
 use crate::core::operations::{
     self, CopyMeter, OpSummary, OverwritePolicy,
 };
@@ -457,7 +457,7 @@ pub(crate) fn pack_files_with_progress(
     let name = output_archive
         .file_name()
         .ok_or("Choose an archive file name.")?;
-    let destination = parent.join(name);
+    let destination = parent.join(display_filename(&name.to_string_lossy()).as_ref());
     for source in sources {
         cancel.check().map_err(|e| e.to_string())?;
         let resolved = source
@@ -525,15 +525,33 @@ fn append_tar_sources<W: Write>(
     let mut count = 0;
     for src in sources {
         cancel.check().map_err(|e| e.to_string())?;
-        let name = src.file_name().unwrap_or_else(|| std::ffi::OsStr::new("item"));
+        let raw_name = src.file_name().unwrap_or_else(|| std::ffi::OsStr::new("item"));
+        let root_name = display_filename(&raw_name.to_string_lossy()).into_owned();
         if src.is_dir() {
-            tar.append_dir_all(name, src).map_err(|e| format!("tar dir {}: {e}", src.display()))?;
-            for _ in WalkDir::new(src).into_iter().flatten() {
+            for entry in WalkDir::new(src).into_iter().flatten() {
                 cancel.check().map_err(|e| e.to_string())?;
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(src)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let archive_path = if rel.is_empty() {
+                    root_name.clone()
+                } else {
+                    display_filename(&format!("{}/{}", root_name, rel)).into_owned()
+                };
+                if entry.file_type().is_dir() {
+                    tar.append_dir(&archive_path, path)
+                        .map_err(|e| format!("tar dir {}: {e}", path.display()))?;
+                } else {
+                    tar.append_path_with_name(path, &archive_path)
+                        .map_err(|e| format!("tar file {}: {e}", path.display()))?;
+                }
                 count += 1;
             }
         } else {
-            tar.append_path_with_name(src, name)
+            tar.append_path_with_name(src, &root_name)
                 .map_err(|e| format!("tar file {}: {e}", src.display()))?;
             count += 1;
         }
@@ -561,11 +579,14 @@ fn pack_zip(
             for entry in WalkDir::new(src).into_iter().flatten() {
                 meter.cancel.check().map_err(|e| e.to_string())?;
                 let path = entry.path();
-                let rel = path
-                    .strip_prefix(base_parent)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = display_filename(
+                    &path
+                        .strip_prefix(base_parent)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                )
+                .into_owned();
                 if path.is_dir() {
                     let dir_name = if rel.ends_with('/') {
                         rel
@@ -589,7 +610,7 @@ fn pack_zip(
         } else {
             let name = src
                 .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
+                .map(|s| display_filename(&s.to_string_lossy()).into_owned())
                 .unwrap_or_else(|| "file".to_string());
             let mut f = File::open(src).map_err(|e| format!("open {}: {}", src.display(), e))?;
             let size = f.metadata().map_err(|e| e.to_string())?.len();
@@ -610,7 +631,9 @@ fn pack_zip(
 fn pack_tar_gz(sources: &[PathBuf], output: &Path, cancel: &Cancellation) -> Result<usize, String> {
     let file = File::create(output).map_err(|e| format!("Create tar.gz: {e}"))?;
     let gz = GzEncoder::new(cancel.wrap(file), Compression::default());
-    let (gz, count) = append_tar_sources(sources, tar::Builder::new(gz), cancel)?;
+    let mut tar = tar::Builder::new(gz);
+    tar.follow_symlinks(false);
+    let (gz, count) = append_tar_sources(sources, tar, cancel)?;
     gz.finish().map_err(|e| format!("Finish gz: {e}"))?;
     Ok(count)
 }
@@ -1442,7 +1465,8 @@ pub fn rename_archive_entry(
 ) -> Result<(), String> {
     let kind = detect_archive_kind(archive_path)
         .ok_or_else(|| "Unsupported archive format".to_string())?;
-    let new_name = new_name.trim();
+    let new_name = display_filename(new_name.trim());
+    let new_name = new_name.as_ref();
     if new_name.is_empty()
         || new_name == "."
         || new_name == ".."
@@ -1662,7 +1686,10 @@ pub(crate) fn add_paths_to_archive_with_progress(
             summary.cancelled = true;
             return summary;
         }
-        let Some(base_name) = src.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+        let Some(base_name) = src
+            .file_name()
+            .map(|s| display_filename(&s.to_string_lossy()).into_owned())
+        else {
             continue;
         };
         if src.is_dir() {
@@ -1685,7 +1712,7 @@ pub(crate) fn add_paths_to_archive_with_progress(
                 let desired = if rel.is_empty() {
                     root_internal.clone()
                 } else {
-                    format!("{}/{}", root_internal, rel)
+                    display_filename(&format!("{}/{}", root_internal, rel)).into_owned()
                 };
                 if p.is_dir() {
                     if !occupied.contains(&desired) {
@@ -2199,5 +2226,61 @@ mod tests {
 
         let (_tmp, tmp_file) = extract_entry_to_temp(&arc, "pack/two.txt").unwrap();
         assert_eq!(fs::read_to_string(tmp_file).unwrap(), "second");
+    }
+
+    #[test]
+    fn packing_and_adding_normalize_decomposed_hangul_names_to_nfc() {
+        let dir = tempfile::tempdir().unwrap();
+        let nfd_folder = "\u{1111}\u{1169}\u{11af}\u{1103}\u{1165}"; // "폴더" in NFD
+        let nfd_nested = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt"; // "한글.txt" in NFD
+        let nfd_single = "\u{1103}\u{1161}\u{11ab}\u{1103}\u{1169}\u{11a8}.txt"; // "단독.txt" in NFD
+        let nfd_added = "\u{110e}\u{116e}\u{1100}\u{1161}.txt"; // "추가.txt" in NFD
+
+        let folder_path = dir.path().join(nfd_folder);
+        fs::create_dir_all(&folder_path).unwrap();
+        fs::write(folder_path.join(nfd_nested), b"nested").unwrap();
+        let single_path = dir.path().join(nfd_single);
+        fs::write(&single_path, b"single").unwrap();
+        let added_path = dir.path().join(nfd_added);
+        fs::write(&added_path, b"added").unwrap();
+
+        for (ext, fmt) in [
+            ("nfc.zip", ArchiveFormat::Zip),
+            ("nfc.tar", ArchiveFormat::Tar),
+            ("nfc.tar.gz", ArchiveFormat::TarGz),
+        ] {
+            let arc = dir.path().join(ext);
+            pack_files(&[folder_path.clone(), single_path.clone()], &arc, fmt).unwrap();
+            let add_sum =
+                add_paths_to_archive(&arc, "폴더", &[added_path.clone()], OverwritePolicy::Overwrite);
+            assert!(add_sum.errors.is_empty(), "{ext}: {:?}", add_sum.errors);
+
+            let raw_entries = read_all_archive_entries(&arc).unwrap();
+            let raw_paths: Vec<String> = raw_entries
+                .iter()
+                .map(|e| normalize_internal(&e.internal_path).to_string())
+                .collect();
+
+            assert!(
+                raw_paths.iter().any(|p| p == "폴더/한글.txt"),
+                "{ext} expected NFC '폴더/한글.txt', got {:?}",
+                raw_paths
+            );
+            assert!(
+                raw_paths.iter().any(|p| p == "단독.txt"),
+                "{ext} expected NFC '단독.txt', got {:?}",
+                raw_paths
+            );
+            assert!(
+                raw_paths.iter().any(|p| p == "폴더/추가.txt"),
+                "{ext} expected NFC '폴더/추가.txt', got {:?}",
+                raw_paths
+            );
+            assert!(
+                !raw_paths.iter().any(|p| p.contains('\u{1111}') || p.contains('\u{1112}')),
+                "{ext} should not contain decomposed NFD jamo: {:?}",
+                raw_paths
+            );
+        }
     }
 }
