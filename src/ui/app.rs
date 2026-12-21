@@ -7627,7 +7627,7 @@ impl eframe::App for VeloCommandApp {
             ctx.request_repaint();
         }
         if let Some(paths) = self.file_drag.take() {
-            macos_bridge::begin_file_drag(frame, &paths);
+            macos_bridge::begin_file_drag(frame, &paths, self.config.hide_window_on_drag);
         }
         if !ctx.input(|input| input.pointer.primary_down()) {
             self.thumbnail_marquee = None;

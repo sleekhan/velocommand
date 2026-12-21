@@ -286,13 +286,17 @@ pub fn restore_window_frame(context: &eframe::CreationContext<'_>) {
     }
 }
 
-pub(crate) fn begin_file_drag(frame: &eframe::Frame, paths: &[PathBuf]) {
+pub(crate) fn begin_file_drag(
+    frame: &eframe::Frame,
+    paths: &[PathBuf],
+    hide_window_on_drag: bool,
+) {
     #[cfg(not(target_os = "macos"))]
-    let _ = (frame, paths);
+    let _ = (frame, paths, hide_window_on_drag);
     #[cfg(target_os = "macos")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use std::ffi::{c_char, c_void, CString};
+        use std::ffi::{c_char, c_int, c_void, CString};
         use std::os::unix::ffi::OsStrExt;
 
         extern "C" {
@@ -300,6 +304,7 @@ pub(crate) fn begin_file_drag(frame: &eframe::Frame, paths: &[PathBuf]) {
                 view: *const c_void,
                 paths: *const *const c_char,
                 count: usize,
+                hide_window_on_drag: c_int,
             );
         }
 
@@ -319,7 +324,12 @@ pub(crate) fn begin_file_drag(frame: &eframe::Frame, paths: &[PathBuf]) {
         let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
         // AppKit copies the paths into URLs on the main thread before returning.
         unsafe {
-            velocommand_begin_file_drag(handle.ns_view.as_ptr(), pointers.as_ptr(), pointers.len())
+            velocommand_begin_file_drag(
+                handle.ns_view.as_ptr(),
+                pointers.as_ptr(),
+                pointers.len(),
+                c_int::from(hide_window_on_drag),
+            )
         };
     }
 }

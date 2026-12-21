@@ -91,7 +91,8 @@ impl Category {
             Self::Operations => fields!(
                 confirm_delete,
                 default_overwrite_policy,
-                default_background_transfer
+                default_background_transfer,
+                hide_window_on_drag
             ),
             Self::Editor => fields!(external_editor, quick_view_at_startup),
             Self::Connections => fields!(remote_profiles, update_proxy, auto_check_updates),
@@ -494,6 +495,12 @@ impl SettingsWindow {
                     &mut cfg.default_background_transfer,
                     t("Run copy and move in the background by default"),
                 );
+                if cfg!(target_os = "macos") {
+                    ui.checkbox(
+                        &mut cfg.hide_window_on_drag,
+                        t("Send window behind other apps while dragging files"),
+                    );
+                }
             }
             Category::Editor => {
                 ui.label(t("External editor (F4)"));
