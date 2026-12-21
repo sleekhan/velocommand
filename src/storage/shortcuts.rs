@@ -55,6 +55,82 @@ fn normalized(modifiers: Modifiers) -> Modifiers {
 
 pub(crate) type ShortcutMappings = BTreeMap<ShortcutAction, Option<ShortcutBinding>>;
 
+/// Modifier keys held while dragging files to send the window behind other apps (default: Shift+Command).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DragModifiers {
+    pub shift: bool,
+    pub command: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+impl Default for DragModifiers {
+    fn default() -> Self {
+        Self {
+            shift: true,
+            command: true,
+            alt: false,
+            ctrl: false,
+        }
+    }
+}
+
+impl DragModifiers {
+    pub(crate) fn is_empty(self) -> bool {
+        !(self.shift || self.command || self.alt || self.ctrl)
+    }
+
+    pub(crate) fn matches(self, modifiers: Modifiers) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let m = normalized(modifiers);
+        (!self.shift || m.shift)
+            && (!self.command || m.command)
+            && (!self.alt || m.alt)
+            && (!self.ctrl || m.ctrl)
+    }
+
+    pub(crate) fn macos_mask(self) -> u64 {
+        let mut mask = 0u64;
+        if self.shift {
+            mask |= 1 << 17; // NSEventModifierFlagShift
+        }
+        if self.ctrl {
+            mask |= 1 << 18; // NSEventModifierFlagControl
+        }
+        if self.alt {
+            mask |= 1 << 19; // NSEventModifierFlagOption
+        }
+        if self.command {
+            mask |= 1 << 20; // NSEventModifierFlagCommand
+        }
+        mask
+    }
+
+    pub(crate) fn caption(self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push(if cfg!(target_os = "macos") { "⌃" } else { "Ctrl" });
+        }
+        if self.alt {
+            parts.push(if cfg!(target_os = "macos") { "⌥" } else { "Alt" });
+        }
+        if self.shift {
+            parts.push(if cfg!(target_os = "macos") { "⇧" } else { "Shift" });
+        }
+        if self.command {
+            parts.push(if cfg!(target_os = "macos") { "⌘" } else { "Cmd" });
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("{} + Drag", parts.join(" "))
+        }
+    }
+}
+
 macro_rules! actions {
     ($($action:ident: $label:literal => [$($key:ident $(+ $modifier:ident)*),+];)*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -285,5 +361,29 @@ mod tests {
         assert_eq!(space_shortcut_caption("⌘M"), "⌘ M");
         assert_eq!(space_shortcut_caption("F3"), "F3");
         assert_eq!(space_shortcut_caption("Ctrl+Shift+F"), "Ctrl + Shift + F");
+    }
+
+    #[test]
+    fn drag_modifiers_default_to_shift_command_and_match_properly() {
+        let mods = DragModifiers::default();
+        assert!(mods.shift && mods.command && !mods.alt && !mods.ctrl);
+        assert!(!mods.matches(Modifiers::NONE));
+        assert!(!mods.matches(Modifiers::SHIFT));
+        assert!(!mods.matches(Modifiers::COMMAND));
+        assert!(mods.matches(Modifiers::SHIFT.plus(Modifiers::COMMAND)));
+        assert_eq!(mods.macos_mask(), (1 << 17) | (1 << 20));
+        if cfg!(target_os = "macos") {
+            assert_eq!(mods.caption(), "⇧ ⌘ + Drag");
+        }
+        let empty = DragModifiers {
+            shift: false,
+            command: false,
+            alt: false,
+            ctrl: false,
+        };
+        assert!(empty.is_empty());
+        assert!(!empty.matches(Modifiers::SHIFT.plus(Modifiers::COMMAND)));
+        assert_eq!(empty.macos_mask(), 0);
+        assert_eq!(empty.caption(), "");
     }
 }

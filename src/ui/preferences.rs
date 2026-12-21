@@ -96,7 +96,7 @@ impl Category {
             ),
             Self::Editor => fields!(external_editor, quick_view_at_startup),
             Self::Connections => fields!(remote_profiles, update_proxy, auto_check_updates),
-            Self::Shortcuts => fields!(shortcuts),
+            Self::Shortcuts => fields!(shortcuts, drag_behind_modifiers),
         }
         changed
     }
@@ -496,10 +496,17 @@ impl SettingsWindow {
                     t("Run copy and move in the background by default"),
                 );
                 if cfg!(target_os = "macos") {
-                    ui.checkbox(
-                        &mut cfg.hide_window_on_drag,
-                        t("Send window behind other apps while dragging files"),
-                    );
+                    let caption = cfg.drag_behind_modifiers.caption();
+                    let label = if caption.is_empty() {
+                        t("Send window behind other apps while dragging files").to_string()
+                    } else {
+                        format!(
+                            "{} ({})",
+                            t("Send window behind other apps while dragging files"),
+                            caption
+                        )
+                    };
+                    ui.checkbox(&mut cfg.hide_window_on_drag, label);
                 }
             }
             Category::Editor => {
@@ -574,6 +581,32 @@ impl SettingsWindow {
                         self.shortcut_conflict = None;
                     }
                 });
+            });
+        }
+        if cfg!(target_os = "macos") {
+            ui.separator();
+            ui.horizontal(|ui| {
+                let label = t("Send window behind while dragging");
+                ui.add_sized([name_width, 23.0], egui::Label::new(label).truncate())
+                    .on_hover_text(label);
+                let mods = &mut self.draft.drag_behind_modifiers;
+                ui.horizontal(|ui| {
+                    ui.set_min_width(key_width);
+                    ui.toggle_value(&mut mods.shift, "⇧");
+                    ui.toggle_value(&mut mods.command, "⌘");
+                    ui.toggle_value(&mut mods.alt, "⌥");
+                    ui.toggle_value(&mut mods.ctrl, "⌃");
+                    ui.label("+ Drag");
+                });
+                if ui
+                    .add_enabled(!mods.is_empty(), egui::Button::new(t("Clear")))
+                    .clicked()
+                {
+                    mods.shift = false;
+                    mods.command = false;
+                    mods.alt = false;
+                    mods.ctrl = false;
+                }
             });
         }
     }

@@ -6,7 +6,8 @@ static BOOL mouse_up_seen;
 
 @interface VeloCommandDragSource : NSObject <NSDraggingSource>
 @property(nonatomic, weak) NSView *view;
-@property(nonatomic, assign) BOOL hideWindowOnDrag;
+@property(nonatomic, assign) NSEventModifierFlags hideModifierMask;
+@property(nonatomic, assign) BOOL hideTriggeredOnStart;
 @property(nonatomic, assign) BOOL windowHidden;
 @property(nonatomic, assign) CGFloat savedAlpha;
 @property(nonatomic, assign) NSPoint startScreenPoint;
@@ -26,10 +27,15 @@ static BOOL mouse_up_seen;
 
 - (void)draggingSession:(NSDraggingSession *)session
            movedToPoint:(NSPoint)screenPoint {
-    if (!self.hideWindowOnDrag || self.windowHidden) return;
+    if (self.hideModifierMask == 0 || self.windowHidden) return;
     NSWindow *window = self.view.window;
     if (!window) return;
     if ((window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+
+    NSEventModifierFlags activeFlags = NSEvent.modifierFlags;
+    BOOL modifierHeld = self.hideTriggeredOnStart
+        || ((activeFlags & self.hideModifierMask) == self.hideModifierMask);
+    if (!modifierHeld) return;
 
     CGFloat dx = screenPoint.x - self.startScreenPoint.x;
     CGFloat dy = screenPoint.y - self.startScreenPoint.y;
@@ -50,7 +56,8 @@ static BOOL mouse_up_seen;
     CGFloat savedAlpha = self.savedAlpha > 0.0 ? self.savedAlpha : 1.0;
     self.view = nil;
     self.windowHidden = NO;
-    self.hideWindowOnDrag = NO;
+    self.hideModifierMask = 0;
+    self.hideTriggeredOnStart = NO;
 
     NSWindow *window = view.window;
     if (wasHidden && window) {
@@ -97,7 +104,7 @@ void velocommand_begin_file_drag(
     const void *view_ptr,
     const char *const *paths,
     size_t count,
-    int hide_window_on_drag
+    uint64_t hide_modifier_mask
 ) {
     NSView *view = (__bridge NSView *)view_ptr;
     NSEvent *event = mouse_down;
@@ -117,9 +124,12 @@ void velocommand_begin_file_drag(
         [items addObject:item];
     }
 
+    NSEventModifierFlags mask = (NSEventModifierFlags)hide_modifier_mask;
+    NSEventModifierFlags startFlags = event.modifierFlags | NSEvent.modifierFlags;
     mouse_down = nil;
     drag_source.view = view;
-    drag_source.hideWindowOnDrag = hide_window_on_drag != 0;
+    drag_source.hideModifierMask = mask;
+    drag_source.hideTriggeredOnStart = (mask != 0) && ((startFlags & mask) == mask);
     drag_source.windowHidden = NO;
     drag_source.savedAlpha = view.window.alphaValue > 0.0 ? view.window.alphaValue : 1.0;
     NSDraggingSession *session = [view beginDraggingSessionWithItems:items event:event source:drag_source];
@@ -128,6 +138,7 @@ void velocommand_begin_file_drag(
         session.animatesToStartingPositionsOnCancelOrFail = YES;
     } else {
         drag_source.view = nil;
-        drag_source.hideWindowOnDrag = NO;
+        drag_source.hideModifierMask = 0;
+        drag_source.hideTriggeredOnStart = NO;
     }
 }

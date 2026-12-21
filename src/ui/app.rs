@@ -4162,7 +4162,9 @@ impl VeloCommandApp {
                         );
                         let (_, rect) = ui.allocate_space(egui::vec2(thumb, thumb));
                         if resp.drag_started_by(primary) {
-                            if can_drag_file && !modifiers.shift {
+                            let drag_behind_held = self.config.hide_window_on_drag
+                                && self.config.drag_behind_modifiers.matches(modifiers);
+                            if can_drag_file && (!modifiers.shift || drag_behind_held) {
                                 dragged_row = Some(n);
                             } else {
                                 start_marquee = true;
@@ -7627,7 +7629,12 @@ impl eframe::App for VeloCommandApp {
             ctx.request_repaint();
         }
         if let Some(paths) = self.file_drag.take() {
-            macos_bridge::begin_file_drag(frame, &paths, self.config.hide_window_on_drag);
+            let hide_mask = if self.config.hide_window_on_drag {
+                self.config.drag_behind_modifiers.macos_mask()
+            } else {
+                0
+            };
+            macos_bridge::begin_file_drag(frame, &paths, hide_mask);
         }
         if !ctx.input(|input| input.pointer.primary_down()) {
             self.thumbnail_marquee = None;

@@ -1,7 +1,7 @@
 use crate::core::fs_entry::{PaneViewMode, SortField, SortOrder};
 use crate::core::multi_rename::MultiRenameConfig;
 use crate::core::operations::OverwritePolicy;
-use crate::storage::shortcuts::ShortcutMappings;
+use crate::storage::shortcuts::{DragModifiers, ShortcutMappings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -109,6 +109,7 @@ pub struct AppConfig {
     pub default_overwrite_policy: OverwritePolicy,
     pub default_background_transfer: bool,
     pub hide_window_on_drag: bool,
+    pub(crate) drag_behind_modifiers: DragModifiers,
     pub show_command_line: bool,
     pub show_function_keys: bool,
     pub quick_view_at_startup: bool,
@@ -218,6 +219,7 @@ impl Default for AppConfig {
             default_overwrite_policy: OverwritePolicy::default(),
             default_background_transfer: false,
             hide_window_on_drag: true,
+            drag_behind_modifiers: DragModifiers::default(),
             show_command_line: true,
             show_function_keys: true,
             quick_view_at_startup: false,
