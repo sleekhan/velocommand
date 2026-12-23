@@ -8,12 +8,16 @@ use crate::core::ftp::FtpEntry;
 use crate::core::operations::calculate_dir_size;
 use crate::core::search::NamePattern;
 use crate::storage::config::SavedTab;
+use notify::{RecursiveMode, Watcher};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaneSide {
@@ -73,6 +77,7 @@ struct FileFilter {
 enum InitialListing {
     Unloaded,
     Loading(Receiver<LoadedDirectory>),
+    Refreshing(Receiver<LoadedDirectory>),
     Ready,
 }
 
@@ -199,20 +204,29 @@ impl TabState {
         if !matches!(self.initial_listing, InitialListing::Unloaded) {
             return;
         }
+        self.load_listing(ctx, show_hidden, dirs_first, false);
+    }
+
+    fn load_listing(
+        &mut self,
+        ctx: &egui::Context,
+        show_hidden: bool,
+        dirs_first: bool,
+        refreshing: bool,
+    ) {
         let path = self.current_dir.clone();
         let open_path = self.open_path.clone();
         let archive = self.archive_ctx.clone();
         let branch_roots = self.branch_roots.clone();
         let (field, order, branch) = (self.sort_field, self.sort_order, self.branch_view);
-        self.initial_listing =
-            InitialListing::Loading(super::startup::background(ctx, "directory", move || {
-                if let Some(archive) = archive {
-                    let entries =
-                        archive::list_archive_entries(&archive.archive_path, &archive.inner_dir)
-                            .map(|mut entries| {
-                                sort_entries(&mut entries, field, order, dirs_first);
-                                entries
-                            });
+        let worker = super::startup::background(ctx, "directory", move || {
+            if let Some(archive) = archive {
+                let entries =
+                    archive::list_archive_entries(&archive.archive_path, &archive.inner_dir)
+                        .map(|mut entries| {
+                            sort_entries(&mut entries, field, order, dirs_first);
+                            entries
+                        });
                     return LoadedDirectory {
                         path,
                         entries,
@@ -234,7 +248,7 @@ impl TabState {
                         }
                     })
                     .unwrap_or(path);
-                let path = if path.is_dir() {
+                let path = if refreshing || path.is_dir() {
                     path
                 } else {
                     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
@@ -259,16 +273,26 @@ impl TabState {
                     field,
                     order,
                 }
-            }));
+        });
+        self.initial_listing = if refreshing {
+            InitialListing::Refreshing(worker)
+        } else {
+            InitialListing::Loading(worker)
+        };
     }
 
     pub fn listing_pending(&self) -> bool {
-        !matches!(self.initial_listing, InitialListing::Ready)
+        matches!(
+            self.initial_listing,
+            InitialListing::Unloaded | InitialListing::Loading(_)
+        )
     }
 
     pub fn poll_listing(&mut self, dirs_first: bool) {
-        let InitialListing::Loading(worker) = &self.initial_listing else {
-            return;
+        let (worker, refreshing) = match &self.initial_listing {
+            InitialListing::Loading(worker) => (worker, false),
+            InitialListing::Refreshing(worker) => (worker, true),
+            _ => return,
         };
         let mut loaded = match worker.try_recv() {
             Ok(loaded) => loaded,
@@ -278,6 +302,11 @@ impl TabState {
                 self.last_error = Some("Directory loading stopped unexpectedly.".into());
                 return;
             }
+        };
+        let cursor_name = if refreshing {
+            self.current_entry().map(|entry| entry.name.clone())
+        } else {
+            None
         };
         self.initial_listing = InitialListing::Ready;
         if self.current_dir != loaded.path {
@@ -302,6 +331,10 @@ impl TabState {
         self.update_listing_state();
         if let Some(name) = self.listing_focus.take() {
             self.focus_by_name(&name);
+        } else if let Some(name) = cursor_name {
+            let scroll = self.scroll_to_cursor;
+            self.focus_by_name(&name);
+            self.scroll_to_cursor = scroll;
         }
     }
 
@@ -1099,9 +1132,78 @@ impl TabState {
 }
 
 #[derive(Debug)]
+enum WatchRegistration {
+    Opening(Receiver<Option<notify::RecommendedWatcher>>),
+    Watching { _watcher: notify::RecommendedWatcher },
+    Polling { next: Instant },
+}
+
+#[derive(Debug)]
+struct DirectoryWatch {
+    tab: usize,
+    path: PathBuf,
+    mode: RecursiveMode,
+    changed: Arc<AtomicBool>,
+    registration: WatchRegistration,
+}
+
+impl DirectoryWatch {
+    fn new(ctx: &egui::Context, tab: usize, path: PathBuf, mode: RecursiveMode) -> Self {
+        let changed = Arc::new(AtomicBool::new(true));
+        let on_change = changed.clone();
+        let repaint = ctx.clone();
+        let watch_path = path.clone();
+        let worker = super::startup::background(ctx, "folder watch", move || {
+            notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                if result.is_err()
+                    || result.is_ok_and(|event| !event.kind.is_access() || event.need_rescan())
+                {
+                    on_change.store(true, Ordering::Relaxed);
+                    repaint.request_repaint();
+                }
+            })
+            .and_then(|mut watcher| {
+                watcher.watch(&watch_path, mode)?;
+                Ok(watcher)
+            })
+            .ok()
+        });
+        Self {
+            tab,
+            path,
+            mode,
+            changed,
+            registration: WatchRegistration::Opening(worker),
+        }
+    }
+
+    fn take_change(&mut self, ctx: &egui::Context) -> bool {
+        if let WatchRegistration::Opening(worker) = &self.registration {
+            self.registration = match worker.try_recv() {
+                Ok(Some(watcher)) => WatchRegistration::Watching { _watcher: watcher },
+                Err(TryRecvError::Empty) => return false,
+                _ => WatchRegistration::Polling { next: Instant::now() },
+            };
+        }
+        if let WatchRegistration::Polling { next } = &mut self.registration {
+            // Some filesystems cannot register native watches. Keep their listings current too.
+            let now = Instant::now();
+            let due = now >= *next;
+            if due {
+                *next = now + Duration::from_secs(2);
+            }
+            ctx.request_repaint_after(next.saturating_duration_since(now));
+            return due;
+        }
+        self.changed.swap(false, Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
 pub struct PaneState {
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
+    watch: Option<DirectoryWatch>,
 }
 
 impl PaneState {
@@ -1131,6 +1233,7 @@ impl PaneState {
         Self {
             active_tab: active.min(tabs.len() - 1),
             tabs,
+            watch: None,
         }
     }
 
@@ -1139,6 +1242,37 @@ impl PaneState {
         tab.start_listing(ctx, show_hidden, dirs_first);
         tab.poll_listing(dirs_first);
         tab.poll_dir_sizes();
+
+        let index = self.active_tab;
+        let tab = &mut self.tabs[index];
+        if tab.remote_ctx.is_some()
+            || tab.archive_ctx.is_some()
+            || tab.search_results.is_some()
+            || tab.open_path.is_some()
+        {
+            self.watch = None;
+            return;
+        }
+        if !matches!(tab.initial_listing, InitialListing::Ready) {
+            return;
+        }
+        let mode = if tab.branch_view {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        if self.watch.as_ref().is_none_or(|watch| {
+            watch.tab != index || watch.path != tab.current_dir || watch.mode != mode
+        }) {
+            self.watch = Some(DirectoryWatch::new(ctx, index, tab.current_dir.clone(), mode));
+        }
+        if self
+            .watch
+            .as_mut()
+            .is_some_and(|watch| watch.take_change(ctx))
+        {
+            tab.load_listing(ctx, show_hidden, dirs_first, true);
+        }
     }
 
     pub fn tab(&self) -> &TabState {
@@ -1208,6 +1342,9 @@ impl PaneState {
     pub fn close_tab(&mut self, index: usize) -> bool {
         if self.tabs.len() <= 1 || self.tabs.get(index).is_none_or(|tab| tab.locked) {
             return false;
+        }
+        if index == self.active_tab {
+            self.watch = None;
         }
         self.tabs.remove(index);
         if index < self.active_tab {
@@ -1303,6 +1440,51 @@ mod startup_tests {
             pane.poll_active(ctx, false, true);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn native_folder_changes_refresh_entries_and_keep_the_cursor_on_its_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().join("b.txt");
+        fs::write(&file, b"b").unwrap();
+        let mut pane = PaneState::from_saved(&[], 0);
+        pane.tab_mut().navigate_to(fixture.path().into(), false, true);
+        let ctx = egui::Context::default();
+        let wait = |pane: &mut PaneState, condition: &dyn Fn(&TabState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                pane.poll_active(&ctx, false, true);
+                let watching = pane.watch.as_ref().is_some_and(|watch| {
+                    matches!(watch.registration, WatchRegistration::Watching { .. })
+                });
+                if watching && matches!(pane.tab().initial_listing, InitialListing::Ready)
+                    && condition(pane.tab())
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "folder changes did not reach the listing");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(&mut pane, &|_| true);
+        pane.tab_mut().focus_by_name("b.txt");
+        pane.tab_mut().selected.insert("b.txt".into());
+
+        let new_file = fixture.path().join("a.txt");
+        fs::write(&new_file, b"a").unwrap();
+        wait(&mut pane, &|tab| tab.entries.iter().any(|entry| entry.path == new_file));
+        assert_eq!(pane.tab().current_entry().unwrap().path, file);
+        assert!(pane.tab().selected.contains("b.txt"));
+
+        fs::write(&file, b"longer").unwrap();
+        wait(&mut pane, &|tab| tab.current_entry().is_some_and(|entry| entry.size == 6));
+        let renamed = fixture.path().join("c.txt");
+        fs::rename(&new_file, &renamed).unwrap();
+        wait(&mut pane, &|tab| tab.entries.iter().any(|entry| entry.path == renamed)
+            && tab.entries.iter().all(|entry| entry.path != new_file));
+        fs::remove_file(&file).unwrap();
+        wait(&mut pane, &|tab| !tab.selected.contains("b.txt"));
+        assert!(pane.tab().entries.iter().all(|entry| entry.path != file));
     }
 
     #[test]

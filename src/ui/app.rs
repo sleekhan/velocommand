@@ -1895,8 +1895,66 @@ impl VeloCommandApp {
 
     // ---- Keyboard Shortcuts ----
 
+    #[cfg(target_os = "macos")]
+    fn copy_files_to_clipboard(&mut self) {
+        let paths = self.active_pane().tab().target_paths();
+        self.status_message = if paths.is_empty() {
+            self.t("No files selected.").into()
+        } else if macos_bridge::copy_files(&paths) {
+            crate::i18n::message(
+                self.lang,
+                "Copied {0} items to the clipboard.",
+                &[&paths.len().to_string()],
+            )
+        } else {
+            self.t("Could not copy files to the clipboard.").into()
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    fn paste_files_from_clipboard(&mut self, ctx: &egui::Context) {
+        let tab = self.active_pane().tab();
+        if tab.archive_ctx.is_some() || tab.remote_ctx.is_some() || tab.listing_pending() {
+            return;
+        }
+        let sources = macos_bridge::read_files();
+        if sources.is_empty() {
+            self.status_message = self.t("The clipboard contains no files.").into();
+            return;
+        }
+        let destination = tab.current_dir.clone();
+        let lang = self.lang;
+        self.run_file_work(ctx, "Copying files…", move |progress, cancel| {
+            if !destination.is_dir() {
+                return Err(tr(lang, "Destination folder is unavailable.").into());
+            }
+            let mut report = |value| {
+                let _ = progress.send(value);
+            };
+            let summary = operations::copy_paths_with_progress(
+                &sources,
+                &destination,
+                OverwritePolicy::AutoRename,
+                CopyMeter::new(Some(&mut report), cancel),
+            );
+            if summary.cancelled {
+                return Err(CANCELLED.into());
+            }
+            if let Some(error) = summary.errors.into_iter().next() {
+                return Err(error);
+            }
+            Ok(crate::i18n::message(
+                lang,
+                "Pasted {0} items.",
+                &[&sources.len().to_string()],
+            ))
+        });
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use ShortcutAction::*;
+        #[cfg(target_os = "macos")]
+        let paste_files = macos_bridge::take_file_paste_request();
         if ctx.input(|input| {
             input.pointer.any_pressed()
                 || !input.focused
@@ -1953,6 +2011,25 @@ impl VeloCommandApp {
         }
         if self.dialog.is_some() {
             return;
+        }
+
+        #[cfg(target_os = "macos")]
+        if pane_has_focus && !self.lister_open {
+            if paste_files {
+                self.paste_files_from_clipboard(ctx);
+                return;
+            }
+            let copy_files = ctx.input_mut(|input| {
+                let count = input.events.len();
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Copy));
+                input.events.len() != count
+            });
+            if copy_files {
+                self.copy_files_to_clipboard();
+                return;
+            }
         }
 
         let tab = self.active_pane().tab();
@@ -2226,6 +2303,20 @@ impl VeloCommandApp {
         let df = self.config.dirs_first;
         egui::menu::bar(ui, |ui| {
             menu_bar_button(ui, t("Files"), files, |ui| {
+                #[cfg(target_os = "macos")]
+                {
+                    let tab = self.active_pane().tab();
+                    let local = tab.archive_ctx.is_none() && tab.remote_ctx.is_none() && !tab.listing_pending();
+                    if ui.add_enabled(local, egui::Button::new(t("Copy Files")).shortcut_text("⌘C")).clicked() {
+                        self.copy_files_to_clipboard();
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(local, egui::Button::new(t("Paste Files")).shortcut_text("⌘V")).clicked() {
+                        self.paste_files_from_clipboard(ctx);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                }
                 if ui.button(self.shortcut_label(ctx, t("View (Lister)"), ShortcutAction::View)).clicked() {
                     self.action_view_lister(ctx);
                     ui.close_menu();
@@ -2644,12 +2735,23 @@ impl VeloCommandApp {
     }
 
     fn render_toolbar(&mut self, ui: &mut egui::Ui) {
+        let pending_cmd = egui::ScrollArea::horizontal()
+            .id_salt("main_toolbar")
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.render_toolbar_row(ui))
+            .inner;
+        if let Some(cmd) = pending_cmd {
+            self.run_user_command(ui.ctx(), &cmd);
+        }
+    }
+
+    fn render_toolbar_row(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let ctx = ui.ctx().clone();
         let lang = self.lang;
         let t = |key| tr(lang, key);
         let mut pending_cmd: Option<String> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
             let fg = self.palette.inactive_header_fg;
             let accent = self.palette.accent;
             if toolbar_icon_btn(ui, IconKind::Refresh, false, accent, fg, &self.shortcut_label(&ctx, t("Refresh"), ShortcutAction::Refresh)).clicked() {
@@ -2773,9 +2875,7 @@ impl VeloCommandApp {
                 }
             });
         });
-        if let Some(cmd) = pending_cmd {
-            self.run_user_command(ui.ctx(), &cmd);
-        }
+        pending_cmd
     }
 
     fn render_drive_bar(&mut self, ui: &mut egui::Ui) {
@@ -2790,9 +2890,6 @@ impl VeloCommandApp {
             .map(|r| r.connection_id);
         let current_active_dir = self.active_pane().tab().current_dir.clone();
         let disk = self.active_pane().tab().disk_space.clone();
-        let drive_bar_rect = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(drive_bar_rect, 0.0, self.palette.panel_bg);
-
         let mut open_remote_id: Option<u64> = None;
         let mut disconnect_id: Option<u64> = None;
 
@@ -2965,6 +3062,7 @@ impl VeloCommandApp {
         egui::Frame::none()
             .fill(pal.panel_bg)
             .stroke(Stroke::new(1.0_f32, pal.border))
+            .rounding(9.0)
             .inner_margin(4.0)
             .show(ui, |ui| {
                 let content_width = ui.available_width();
@@ -3503,7 +3601,7 @@ impl VeloCommandApp {
                 if thumbnails {
                     self.render_thumbnail_grid(ctx, ui, side, &list_colors);
                 } else {
-                let row_h = if brief { font_size + 4.0 } else { (font_size + 7.0).max(20.0) };
+                let row_h = if brief { font_size + 4.0 } else { (font_size + 6.0).max(20.0) };
                 let list_h = ui.available_height().max(0.0);
 
                 let vis = self.pane_mut(side).tab().visible_indices();
@@ -3565,11 +3663,8 @@ impl VeloCommandApp {
                                 list_colors.panel_bg
                             };
                             let painter = ui.painter();
-                            painter.rect_filled(rect, 0.0, bg);
-                            if is_selected || (is_cursor && is_active) {
-                                let marker =
-                                    egui::Rect::from_min_size(rect.min, egui::vec2(2.0, row_h));
-                                painter.rect_filled(marker, 0.0, list_colors.accent);
+                            if bg != list_colors.panel_bg {
+                                painter.rect_filled(rect.shrink2(egui::vec2(2.0, 0.0)), 5.0, bg);
                             }
 
                             let [mut name_rect, ext_rect, size_rect, date_rect, attr_rect] =
@@ -3621,7 +3716,7 @@ impl VeloCommandApp {
                                     ui,
                                     cell.shrink2(egui::vec2(5.0, 0.0)),
                                     text,
-                                    egui::FontId::monospace((font_size - 1.0).max(9.0)),
+                                    egui::FontId::proportional((font_size - 1.0).max(9.0)),
                                     list_colors.muted_fg,
                                     align,
                                 );
@@ -7022,7 +7117,7 @@ fn menu_bar_button(
         Some(key) if !key.is_empty() => format!("{title}({key})"),
         _ => title.to_owned(),
     };
-    let mut button = egui::Button::new(display_title);
+    let mut button = egui::Button::new(display_title).wrap_mode(egui::TextWrapMode::Extend);
     if keyboard_target.map_or(was_open, |target| target && !was_open) {
         let visuals = &ui.visuals().widgets.open;
         button = button.fill(visuals.weak_bg_fill).stroke(visuals.bg_stroke);
@@ -7552,13 +7647,21 @@ impl eframe::App for VeloCommandApp {
         self.handle_shortcuts(ctx);
 
         // Top panel: Menu bar + Toolbar + Drive bar
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            self.render_menu_bar(ctx, ui);
-            ui.separator();
-            self.render_toolbar(ui);
-            ui.separator();
-            self.render_drive_bar(ui);
-        });
+        egui::TopBottomPanel::top("top_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(self.palette.inactive_header_bg)
+                    .inner_margin(egui::Margin::symmetric(9.0, 4.0)),
+            )
+            .show(ctx, |ui| {
+                self.render_menu_bar(ctx, ui);
+                self.render_toolbar(ui);
+                ui.add_space(3.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("volume_toolbar")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.render_drive_bar(ui));
+            });
 
         // Bottom panel: Command line + F3..F8 Function Key Bar + Status
         egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
@@ -7659,6 +7762,41 @@ impl eframe::App for VeloCommandApp {
 mod tests {
     use super::*;
     use crate::ui::theme::palette_by_name;
+
+    #[test]
+    fn toolbar_keeps_its_actions_on_one_row() {
+        let ctx = egui::Context::default();
+        let config = AppConfig {
+            auto_check_updates: false,
+            ..Default::default()
+        };
+        let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+        for width in [840.0, 480.0] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let top = ui.next_widget_position().y;
+                        app.render_toolbar(ui);
+                        assert!(ui.next_widget_position().y - top < 44.0);
+                    });
+                },
+            );
+            if width == 840.0 {
+                assert!(output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text)
+                        if text.galley.job.text == "⋯"
+                            && clipped.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())))
+                }));
+            }
+        }
+    }
 
     #[test]
     fn directory_tabs_contain_their_close_buttons_and_keep_the_selected_tab() {

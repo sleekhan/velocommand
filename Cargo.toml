@@ -40,6 +40,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 russh = { version = "0.54", default-features = false, features = ["ring"] }
 russh-sftp = "2.1"
 tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
+notify = "8.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6"

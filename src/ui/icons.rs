@@ -54,7 +54,7 @@ pub fn toolbar_icon_btn(
     fg: Color32,
     tooltip: &str,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(31.0, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
     });
@@ -67,7 +67,7 @@ pub fn toolbar_icon_btn(
         } else if response.hovered() || response.is_pointer_button_down_on() {
             style.bg_fill
         } else {
-            visuals.widgets.inactive.bg_fill.linear_multiply(0.55)
+            Color32::TRANSPARENT
         };
         painter.rect_filled(rect, 8.0, fill);
         if active || response.hovered() || response.has_focus() {
@@ -171,8 +171,8 @@ pub fn paint_icon(p: &Painter, r: Rect, kind: IconKind, fg: Color32, accent: Col
 
     match kind {
         IconKind::Folder => {
-            let fill = Color32::from_rgba_unmultiplied(245, 180, 48, 225);
-            let stroke = Stroke::new(1.15_f32, Color32::from_rgb(217, 145, 22));
+            let fill = Color32::from_rgb(77, 170, 209);
+            let stroke = Stroke::new(1.0_f32, Color32::from_rgb(36, 122, 163));
             let pts = vec![
                 pos2(l + w * 0.08, t + h * 0.22),
                 pos2(l + w * 0.42, t + h * 0.22),
@@ -198,7 +198,7 @@ pub fn paint_icon(p: &Painter, r: Rect, kind: IconKind, fg: Color32, accent: Col
                     pos2(l + w * 0.52, t + h * 0.35),
                     pos2(l + w * 0.08, t + h * 0.35),
                 ],
-                Color32::from_rgba_unmultiplied(251, 198, 72, 240),
+                Color32::from_rgb(127, 201, 231),
                 Stroke::NONE,
             ));
             let mut outline = pts;

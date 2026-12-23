@@ -41,8 +41,12 @@ pub fn drain_pending_open_paths() -> Vec<PathBuf> {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
-    use std::ffi::{CStr, CString};
+    use std::ffi::{c_void, CStr, CString, OsStr};
     use std::os::raw::{c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PASTE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
     extern "C" {
         fn velocommand_install_macos_open_handler();
@@ -52,6 +56,12 @@ mod imp {
         fn velocommand_trash_file(utf8_path: *const c_char) -> c_int;
         fn velocommand_detect_macos_lang(buf: *mut c_char, buf_len: c_int);
         fn velocommand_copy_text(utf8_text: *const c_char);
+        fn velocommand_install_paste_monitor();
+        fn velocommand_copy_files(paths: *const *const c_char, count: usize) -> bool;
+        fn velocommand_read_files(
+            context: *mut c_void,
+            append: extern "C" fn(*mut c_void, *const c_char),
+        );
     }
 
     #[no_mangle]
@@ -69,7 +79,48 @@ mod imp {
         unsafe {
             velocommand_install_macos_open_handler();
             velocommand_install_drag_monitor();
+            velocommand_install_paste_monitor();
         }
+    }
+
+    #[no_mangle]
+    extern "C" fn velocommand_on_macos_paste() {
+        PASTE_REQUESTED.store(true, Ordering::Relaxed);
+        if let Ok(guard) = repaint_slot().lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub fn take_file_paste_request() -> bool {
+        PASTE_REQUESTED.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn copy_files(paths: &[PathBuf]) -> bool {
+        let Ok(paths) = paths
+            .iter()
+            .map(|path| CString::new(path.as_os_str().as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return false;
+        };
+        let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
+        // The UI thread owns the pasteboard operation, and AppKit copies the URLs.
+        unsafe { velocommand_copy_files(pointers.as_ptr(), pointers.len()) }
+    }
+
+    pub fn read_files() -> Vec<PathBuf> {
+        extern "C" fn append(context: *mut c_void, path: *const c_char) {
+            // Both pointers are valid for this synchronous callback.
+            let paths = unsafe { &mut *context.cast::<Vec<PathBuf>>() };
+            let path = unsafe { CStr::from_ptr(path) };
+            paths.push(PathBuf::from(OsStr::from_bytes(path.to_bytes())));
+        }
+
+        let mut paths = Vec::new();
+        unsafe { velocommand_read_files((&mut paths as *mut Vec<PathBuf>).cast(), append) };
+        paths
     }
 
     pub fn attach_delegate_open_methods() {
@@ -207,6 +258,9 @@ pub fn detect_system_lang() -> Option<String> {
 pub fn copy_text(text: &str) {
     imp::copy_text(text);
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use imp::{copy_files, read_files, take_file_paste_request};
 
 pub fn open_with_default_app(path: &Path) {
     imp::open_with_default_app(path);
