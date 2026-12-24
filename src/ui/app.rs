@@ -27,7 +27,9 @@ use crate::ui::dialogs::{
 use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
 use crate::ui::preferences::SettingsWindow;
-use crate::ui::icons::{file_icon_kind, mini_icon_btn, paint_icon, toolbar_icon_btn, IconKind};
+use crate::ui::icons::{
+    file_icon_kind, mini_icon_btn, paint_icon, pane_view_icon_btn, toolbar_icon_btn, IconKind,
+};
 use crate::ui::pane::{ActivatedEntry, PaneSide, PaneState, RemoteContext, TabState};
 use crate::ui::remote::{ActiveRemote, ConnectedRemote};
 use crate::ui::theme::{apply_theme, file_list_palette, interface_palette, ThemePalette, THEME_NAMES};
@@ -3451,27 +3453,38 @@ impl VeloCommandApp {
                                 open_history = true;
                             }
                             ui.separator();
-                            let is_thumbs = tab.view_mode == PaneViewMode::Thumbnails;
-                            if ui
-                                .selectable_label(is_thumbs, "▦")
-                                .on_hover_text(&thumbnails_tip)
-                                .clicked()
+                            if pane_view_icon_btn(
+                                ui,
+                                IconKind::ViewThumbs,
+                                tab.view_mode == PaneViewMode::Thumbnails,
+                                pal.accent,
+                                hdr_fg,
+                                &thumbnails_tip,
+                            ).clicked()
                             {
                                 view_mode_target = Some(PaneViewMode::Thumbnails);
                                 activate_this_side = true;
                             }
-                            if ui
-                                .selectable_label(tab.view_mode == PaneViewMode::List, "☰")
-                                .on_hover_text(&detailedlist_tip)
-                                .clicked()
+                            if pane_view_icon_btn(
+                                ui,
+                                IconKind::ViewFull,
+                                tab.view_mode == PaneViewMode::List,
+                                pal.accent,
+                                hdr_fg,
+                                &detailedlist_tip,
+                            ).clicked()
                             {
                                 view_mode_target = Some(PaneViewMode::List);
                                 activate_this_side = true;
                             }
-                            if ui
-                                .selectable_label(tab.branch_view, "⑂")
-                                .on_hover_text(&branch_tip)
-                                .clicked()
+                            if pane_view_icon_btn(
+                                ui,
+                                IconKind::BranchView,
+                                tab.branch_view,
+                                pal.accent,
+                                hdr_fg,
+                                &branch_tip,
+                            ).clicked()
                             {
                                 toggle_branch_flag = true;
                                 activate_this_side = true;

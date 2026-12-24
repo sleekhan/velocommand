@@ -54,7 +54,30 @@ pub fn toolbar_icon_btn(
     fg: Color32,
     tooltip: &str,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    icon_button(ui, kind, active, accent, fg, tooltip, vec2(28.0, 28.0))
+}
+
+pub(super) fn pane_view_icon_btn(
+    ui: &mut Ui,
+    kind: IconKind,
+    active: bool,
+    accent: Color32,
+    fg: Color32,
+    tooltip: &str,
+) -> Response {
+    icon_button(ui, kind, active, accent, fg, tooltip, vec2(24.0, 23.0))
+}
+
+fn icon_button(
+    ui: &mut Ui,
+    kind: IconKind,
+    active: bool,
+    accent: Color32,
+    fg: Color32,
+    tooltip: &str,
+    size: egui::Vec2,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
     });
@@ -591,24 +614,10 @@ pub fn paint_icon(p: &Painter, r: Rect, kind: IconKind, fg: Color32, accent: Col
             }
         }
         IconKind::ViewThumbs => {
-            let s1 = Rect::from_min_max(
-                pos2(l + w * 0.12, t + h * 0.12),
-                pos2(l + w * 0.45, t + h * 0.45),
-            );
-            let s2 = Rect::from_min_max(
-                pos2(l + w * 0.55, t + h * 0.12),
-                pos2(l + w * 0.88, t + h * 0.45),
-            );
-            let s3 = Rect::from_min_max(
-                pos2(l + w * 0.12, t + h * 0.55),
-                pos2(l + w * 0.45, t + h * 0.88),
-            );
-            let s4 = Rect::from_min_max(
-                pos2(l + w * 0.55, t + h * 0.55),
-                pos2(l + w * 0.88, t + h * 0.88),
-            );
-            for sq in [s1, s2, s3, s4] {
-                p.rect_stroke(sq, 1.2, s_thin);
+            let tile_size = vec2(w * 0.36, h * 0.36);
+            for (x, y) in [(0.24, 0.24), (0.76, 0.24), (0.24, 0.76), (0.76, 0.76)] {
+                let center = pos2(l + w * x, t + h * y);
+                p.rect_filled(Rect::from_center_size(center, tile_size), 1.25, fg);
             }
         }
         IconKind::BranchView => {
