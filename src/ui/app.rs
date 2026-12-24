@@ -16,7 +16,7 @@ use crate::core::search::{self, SearchQuery};
 use crate::core::tools;
 use crate::core::transfer::{run_transfer_with_progress, ArchiveLocation, TransferKind, TransferQueue, TransferState};
 use crate::i18n::{tr, Lang};
-use crate::platform::macos_bridge;
+use crate::platform::macos_bridge::{self, FileDragOutcome};
 use crate::storage::config::{
     load_config, save_config, AppConfig, BookmarkEntry, RenamePreset, UserCommand,
 };
@@ -68,6 +68,16 @@ struct ArrowSelection {
     shift: bool,
 }
 
+struct FileDrag {
+    side: PaneSide,
+    paths: Vec<PathBuf>,
+}
+
+struct PaneDrop {
+    paths: Vec<PathBuf>,
+    destination: PathBuf,
+}
+
 struct TrackedArchiveEdit {
     id: u64,
     archive_path: PathBuf,
@@ -113,7 +123,8 @@ pub struct VeloCommandApp {
     show_transfers: bool,
     tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
     tree_expanded: HashSet<(PaneSide, PathBuf)>,
-    file_drag: Option<Vec<PathBuf>>,
+    file_drag: Option<FileDrag>,
+    pending_pane_drop: Option<PaneDrop>,
     thumbnail_marquee: Option<ThumbnailMarquee>,
     arrow_selection: Option<ArrowSelection>,
     menu_to_toggle: Option<ShortcutAction>,
@@ -189,6 +200,7 @@ impl VeloCommandApp {
             tree_cache: HashMap::new(),
             tree_expanded,
             file_drag: None,
+            pending_pane_drop: None,
             thumbnail_marquee: None,
             arrow_selection: None,
             menu_to_toggle: None,
@@ -1647,12 +1659,104 @@ impl VeloCommandApp {
     }
 
     fn queue_file_drag(&mut self, ctx: &egui::Context, side: PaneSide, row: usize) {
+        if self.foreground_work.is_some() || self.dialog.is_some() {
+            return;
+        }
         let paths = self.pane_mut(side).tab().drag_paths(row);
         if !paths.is_empty() {
             self.focus_file_pane(ctx, side);
             self.pane_mut(side).tab_mut().cursor = row;
-            self.file_drag = Some(paths);
+            self.file_drag = Some(FileDrag { side, paths });
         }
+    }
+
+    fn begin_file_drag(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        panes: [egui::Rect; 2],
+        FileDrag { side, paths }: FileDrag,
+    ) {
+        let (pane, rect) = match side.opposite() {
+            PaneSide::Left => (&self.left, panes[0]),
+            PaneSide::Right => (&self.right, panes[1]),
+        };
+        let destination = pane
+            .tab()
+            .local_drop_dir()
+            .filter(|_| !self.quick_view && rect.is_positive());
+        let destination_pixels = destination.map(|_| {
+            let scale = f64::from(ctx.pixels_per_point());
+            [rect.left(), rect.top(), rect.width(), rect.height()]
+                .map(|value| f64::from(value) * scale)
+        });
+        let hide_mask = if self.config.hide_window_on_drag {
+            self.config.drag_behind_modifiers.macos_mask()
+        } else {
+            0
+        };
+        if macos_bridge::begin_file_drag(frame, &paths, hide_mask, destination_pixels) {
+            self.pending_pane_drop = destination.map(|dir| PaneDrop {
+                paths,
+                destination: dir.to_path_buf(),
+            });
+        }
+    }
+
+    fn finish_file_drag(&mut self, ctx: &egui::Context, outcome: FileDragOutcome) {
+        let Some(PaneDrop { paths, destination }) = self.pending_pane_drop.take() else {
+            return;
+        };
+        let (kind, label) = match outcome {
+            FileDragOutcome::CopiedToPane => (TransferKind::Copy, "Copying files…"),
+            FileDragOutcome::MovedToPane => (TransferKind::Move, "Moving files…"),
+            FileDragOutcome::Cancelled => return,
+        };
+        let unavailable = self.t("Destination folder is unavailable.");
+        self.run_cancellable_work(
+            ctx,
+            label,
+            move |progress, cancel| {
+                if !destination.is_dir() {
+                    return operations::OpSummary {
+                        errors: vec![unavailable.to_owned()],
+                        ..Default::default()
+                    };
+                }
+                let mut report = |update| {
+                    let _ = progress.send(update);
+                };
+                run_transfer_with_progress(
+                    kind,
+                    &paths,
+                    None,
+                    &destination,
+                    None,
+                    OverwritePolicy::AutoRename,
+                    CopyMeter::new(Some(&mut report), cancel),
+                )
+            },
+            move |app, summary| app.apply_transfer_summary(kind, summary),
+        );
+    }
+
+    fn apply_transfer_summary(&mut self, kind: TransferKind, summary: operations::OpSummary) {
+        self.status_message = if summary.cancelled {
+            self.t(CANCELLED).into()
+        } else if let Some(error) = summary.errors.first() {
+            format!("Completed with errors: {error}")
+        } else {
+            format!(
+                "{} complete: {} files, {} dirs ({}), {} skipped",
+                self.t(kind.label()),
+                summary.files_processed,
+                summary.dirs_processed,
+                format_size(summary.bytes_processed),
+                summary.skipped
+            )
+        };
+        self.log_op(self.status_message.clone());
+        self.refresh_both();
     }
 
     fn selected_unpack_archive(&mut self) -> Option<PathBuf> {
@@ -3610,6 +3714,7 @@ impl VeloCommandApp {
                 let scroll_flag = std::mem::take(&mut tab.scroll_to_cursor);
                 let cursor = tab.cursor;
                 let is_archive_listing = tab.archive_ctx.is_some();
+                let local_listing = !is_archive_listing && tab.remote_ctx.is_none();
 
                 let mut clicked_row = None;
                 let mut dragged_row = None;
@@ -3647,7 +3752,7 @@ impl VeloCommandApp {
                             let resp = ui.interact(
                                 rect,
                                 ui.id().with(("file_row", &entry.path)),
-                                file_row_sense(!entry.is_parent && !is_archive_listing),
+                                file_row_sense(!entry.is_parent && local_listing),
                             );
                             let bg = if is_cursor && is_active {
                                 list_colors.cursor_active_bg
@@ -4249,7 +4354,8 @@ impl VeloCommandApp {
                         );
                         let can_drag_file = cfg!(target_os = "macos")
                             && !entry.is_parent
-                            && tab.archive_ctx.is_none();
+                            && tab.archive_ctx.is_none()
+                            && tab.remote_ctx.is_none();
                         let resp = ui.interact(
                             cell,
                             ui.id().with(("thumbnail_item", &entry.path)),
@@ -4259,7 +4365,7 @@ impl VeloCommandApp {
                         if resp.drag_started_by(primary) {
                             let drag_behind_held = self.config.hide_window_on_drag
                                 && self.config.drag_behind_modifiers.matches(modifiers);
-                            if can_drag_file && (!modifiers.shift || drag_behind_held) {
+                            if can_drag_file && (!modifiers.shift || is_selected || drag_behind_held) {
                                 dragged_row = Some(n);
                             } else {
                                 start_marquee = true;
@@ -4815,24 +4921,7 @@ impl VeloCommandApp {
                                             policy,
                                             CopyMeter::new(Some(&mut cb), cancel),
                                         )
-                                    }, move |app, sum| {
-                                        app.status_message = if sum.cancelled {
-                                            app.t(CANCELLED).into()
-                                        } else if let Some(error) = sum.errors.first() {
-                                            format!("Completed with errors: {error}")
-                                        } else {
-                                            format!(
-                                                "{} complete: {} files, {} dirs ({}), {} skipped",
-                                                app.t(kind.label()),
-                                                sum.files_processed,
-                                                sum.dirs_processed,
-                                                format_size(sum.bytes_processed),
-                                                sum.skipped
-                                            )
-                                        };
-                                        app.log_op(app.status_message.clone());
-                                        app.refresh_both();
-                                    });
+                                    }, move |app, sum| app.apply_transfer_summary(kind, sum));
                                 }
                                 keep_open = false;
                             }
@@ -7577,6 +7666,9 @@ fn scroll_to_visible_row(
 impl eframe::App for VeloCommandApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_work();
+        if let Some(outcome) = macos_bridge::take_file_drag_outcome() {
+            self.finish_file_drag(ctx, outcome);
+        }
         self.poll_archive_edits(ctx);
         if !self.delegate_attached {
             macos_bridge::attach_delegate_open_methods();
@@ -7678,7 +7770,7 @@ impl eframe::App for VeloCommandApp {
         }
 
         // Central panel: dual panes and their resize handle.
-        egui::CentralPanel::default()
+        let panes = egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(self.palette.panel_bg)
@@ -7698,7 +7790,9 @@ impl eframe::App for VeloCommandApp {
                     pane.set_clip_rect(ui.clip_rect().intersect(rect));
                     self.render_pane(ctx, &mut pane, side);
                 }
-            });
+                [left, right]
+            })
+            .inner;
 
         self.render_lister_window(ctx);
         self.render_transfer_window(ctx);
@@ -7731,13 +7825,8 @@ impl eframe::App for VeloCommandApp {
             startup::trace("first UI frame prepared", started);
             ctx.request_repaint();
         }
-        if let Some(paths) = self.file_drag.take() {
-            let hide_mask = if self.config.hide_window_on_drag {
-                self.config.drag_behind_modifiers.macos_mask()
-            } else {
-                0
-            };
-            macos_bridge::begin_file_drag(frame, &paths, hide_mask);
+        if let Some(drag) = self.file_drag.take() {
+            self.begin_file_drag(ctx, frame, panes, drag);
         }
         if !ctx.input(|input| input.pointer.primary_down()) {
             self.thumbnail_marquee = None;
@@ -8042,15 +8131,18 @@ mod tests {
         for name in ["first.txt", "second.txt", "third.txt"] {
             fs::write(fixture.path().join(name), b"sample").unwrap();
         }
-        for (mode, name, expected) in [
+        let shift = egui::Modifiers::SHIFT;
+        for (mode, name, modifiers, expected) in [
             (
                 PaneViewMode::List,
                 "first.txt",
+                egui::Modifiers::NONE,
                 vec!["first.txt", "second.txt"],
             ),
-            (PaneViewMode::Brief, "third.txt", vec!["third.txt"]),
-            (PaneViewMode::Thumbnails, "third.txt", vec!["third.txt"]),
-            (PaneViewMode::List, "..", Vec::new()),
+            (PaneViewMode::Brief, "third.txt", egui::Modifiers::NONE, vec!["third.txt"]),
+            (PaneViewMode::Thumbnails, "third.txt", egui::Modifiers::NONE, vec!["third.txt"]),
+            (PaneViewMode::Thumbnails, "first.txt", shift, vec!["first.txt", "second.txt"]),
+            (PaneViewMode::List, "..", egui::Modifiers::NONE, Vec::new()),
         ] {
             let ctx = egui::Context::default();
             let mut config = AppConfig::default();
@@ -8065,6 +8157,7 @@ mod tests {
                 ctx.run(
                     egui::RawInput {
                         events,
+                        modifiers,
                         ..Default::default()
                     },
                     |ctx| {
@@ -8093,7 +8186,7 @@ mod tests {
                         pos: origin,
                         button: egui::PointerButton::Primary,
                         pressed: true,
-                        modifiers: egui::Modifiers::NONE,
+                        modifiers,
                     },
                 ],
             );
@@ -8103,13 +8196,68 @@ mod tests {
                 vec![egui::Event::PointerMoved(origin + egui::vec2(25.0, 0.0))],
             );
             assert_eq!(
-                app.file_drag.take().unwrap_or_default(),
+                app.file_drag.take().map_or_else(Vec::new, |drag| {
+                    assert_eq!(drag.side, PaneSide::Left);
+                    drag.paths
+                }),
                 expected
                     .into_iter()
                     .map(|name| fixture.path().join(name))
                     .collect::<Vec<_>>(),
                 "{mode:?} {name}"
             );
+        }
+    }
+
+    #[test]
+    fn pane_drop_copies_moves_or_cancels_files_and_folders() {
+        for outcome in [
+            FileDragOutcome::Cancelled,
+            FileDragOutcome::CopiedToPane,
+            FileDragOutcome::MovedToPane,
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let left = fixture.path().join("left");
+            let right = fixture.path().join("right");
+            let folder = left.join("folder");
+            fs::create_dir_all(&folder).unwrap();
+            fs::create_dir(&right).unwrap();
+            let file = left.join("sample.txt");
+            fs::write(&file, b"source").unwrap();
+            fs::write(folder.join("nested.txt"), b"nested").unwrap();
+            let existing = right.join("sample.txt");
+            fs::write(&existing, b"existing").unwrap();
+            let renamed = operations::unique_dest_path(&existing);
+
+            let ctx = egui::Context::default();
+            let config = AppConfig {
+                auto_check_updates: false,
+                ..Default::default()
+            };
+            let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
+            app.left.tab_mut().navigate_to(left, false, true);
+            app.right.tab_mut().navigate_to(right.clone(), false, true);
+            app.pending_pane_drop = Some(PaneDrop {
+                paths: vec![file.clone(), folder.clone()],
+                destination: right.clone(),
+            });
+            app.finish_file_drag(&ctx, outcome);
+            assert!(app.pending_pane_drop.is_none());
+            if outcome == FileDragOutcome::Cancelled {
+                assert!(app.foreground_work.is_none());
+                assert!(!renamed.exists() && !right.join("folder").exists());
+            } else {
+                let work = app.foreground_work.take().expect("drop should start a transfer");
+                work.result.recv_timeout(Duration::from_secs(5)).unwrap()(&mut app);
+                assert_eq!(fs::read(&renamed).unwrap(), b"source");
+                assert_eq!(fs::read(right.join("folder/nested.txt")).unwrap(), b"nested");
+                assert!(app.right.tab().entries.iter().any(|entry| entry.path == renamed));
+            }
+            assert_eq!(fs::read(existing).unwrap(), b"existing");
+            let source_survives = outcome != FileDragOutcome::MovedToPane;
+            assert_eq!(file.exists(), source_survives);
+            assert_eq!(folder.exists(), source_survives);
+            assert_eq!(app.left.tab().entries.iter().any(|entry| entry.path == file), source_survives);
         }
     }
 

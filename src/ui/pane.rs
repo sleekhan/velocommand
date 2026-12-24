@@ -621,7 +621,7 @@ impl TabState {
     }
 
     pub(super) fn drag_paths(&self, row: usize) -> Vec<PathBuf> {
-        if self.archive_ctx.is_some() || self.listing_pending() {
+        if self.archive_ctx.is_some() || self.remote_ctx.is_some() || self.listing_pending() {
             return Vec::new();
         }
         let visible = self.visible_indices();
@@ -635,6 +635,14 @@ impl TabState {
         } else {
             vec![entry.path.clone()]
         }
+    }
+
+    pub(super) fn local_drop_dir(&self) -> Option<&Path> {
+        (self.archive_ctx.is_none()
+            && self.remote_ctx.is_none()
+            && self.search_results.is_none()
+            && !self.listing_pending())
+        .then_some(self.current_dir.as_path())
     }
 
     pub(super) fn target_entries(&self) -> Vec<&FileEntry> {

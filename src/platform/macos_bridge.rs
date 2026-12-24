@@ -340,13 +340,52 @@ pub fn restore_window_frame(context: &eframe::CreationContext<'_>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileDragOutcome {
+    Cancelled,
+    CopiedToPane,
+    MovedToPane,
+}
+
+#[cfg(target_os = "macos")]
+static FILE_DRAG_OUTCOME: Mutex<Option<FileDragOutcome>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+extern "C" fn velocommand_on_file_drag_ended(outcome: std::ffi::c_int) {
+    let outcome = match outcome {
+        1 => FileDragOutcome::CopiedToPane,
+        2 => FileDragOutcome::MovedToPane,
+        _ => FileDragOutcome::Cancelled,
+    };
+    if let Ok(mut pending) = FILE_DRAG_OUTCOME.lock() {
+        *pending = Some(outcome);
+    }
+    if let Ok(guard) = repaint_slot().lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub(crate) fn take_file_drag_outcome() -> Option<FileDragOutcome> {
+    #[cfg(target_os = "macos")]
+    return FILE_DRAG_OUTCOME.lock().ok()?.take();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 pub(crate) fn begin_file_drag(
     frame: &eframe::Frame,
     paths: &[PathBuf],
     hide_modifier_mask: u64,
-) {
+    destination_pixels: Option<[f64; 4]>,
+) -> bool {
     #[cfg(not(target_os = "macos"))]
-    let _ = (frame, paths, hide_modifier_mask);
+    {
+        let _ = (frame, paths, hide_modifier_mask, destination_pixels);
+        false
+    }
     #[cfg(target_os = "macos")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -359,21 +398,22 @@ pub(crate) fn begin_file_drag(
                 paths: *const *const c_char,
                 count: usize,
                 hide_modifier_mask: u64,
-            );
+                destination_rect: *const f64,
+            ) -> bool;
         }
 
         let Ok(handle) = frame.window_handle() else {
-            return;
+            return false;
         };
         let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
+            return false;
         };
         let Ok(paths) = paths
             .iter()
             .map(|path| CString::new(path.as_os_str().as_bytes()))
             .collect::<Result<Vec<_>, _>>()
         else {
-            return;
+            return false;
         };
         let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
         // AppKit copies the paths into URLs on the main thread before returning.
@@ -383,7 +423,8 @@ pub(crate) fn begin_file_drag(
                 pointers.as_ptr(),
                 pointers.len(),
                 hide_modifier_mask,
+                destination_pixels.as_ref().map_or(std::ptr::null(), |rect| rect.as_ptr()),
             )
-        };
+        }
     }
 }
