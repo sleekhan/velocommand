@@ -16,7 +16,7 @@ use crate::core::search::{self, SearchQuery};
 use crate::core::tools;
 use crate::core::transfer::{run_transfer_with_progress, ArchiveLocation, TransferKind, TransferQueue, TransferState};
 use crate::i18n::{tr, Lang};
-use crate::platform::macos_bridge::{self, FileDragOutcome};
+use crate::platform::macos_bridge;
 use crate::storage::config::{
     load_config, save_config, AppConfig, BookmarkEntry, RenamePreset, UserCommand,
 };
@@ -71,11 +71,7 @@ struct ArrowSelection {
 struct FileDrag {
     side: PaneSide,
     paths: Vec<PathBuf>,
-}
-
-struct PaneDrop {
-    paths: Vec<PathBuf>,
-    destination: PathBuf,
+    external_armed: bool,
 }
 
 struct TrackedArchiveEdit {
@@ -124,7 +120,6 @@ pub struct VeloCommandApp {
     tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
     tree_expanded: HashSet<(PaneSide, PathBuf)>,
     file_drag: Option<FileDrag>,
-    pending_pane_drop: Option<PaneDrop>,
     thumbnail_marquee: Option<ThumbnailMarquee>,
     arrow_selection: Option<ArrowSelection>,
     menu_to_toggle: Option<ShortcutAction>,
@@ -200,7 +195,6 @@ impl VeloCommandApp {
             tree_cache: HashMap::new(),
             tree_expanded,
             file_drag: None,
-            pending_pane_drop: None,
             thumbnail_marquee: None,
             arrow_selection: None,
             menu_to_toggle: None,
@@ -1658,6 +1652,33 @@ impl VeloCommandApp {
         });
     }
 
+    fn render_file_panes(&mut self, ctx: &egui::Context) -> ([egui::Rect; 2], egui::LayerId) {
+        // Central panel: dual panes and their resize handle.
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(self.palette.panel_bg)
+                    .inner_margin(4.0),
+            )
+            .show(ctx, |ui| {
+                let ([left, right], released) =
+                    split_panes(ui, &mut self.config.left_pane_fraction, &self.palette);
+                self.config_dirty |= released;
+                for (side, rect) in [(PaneSide::Left, left), (PaneSide::Right, right)] {
+                    let mut pane = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(side)
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    pane.set_clip_rect(ui.clip_rect().intersect(rect));
+                    self.render_pane(ctx, &mut pane, side);
+                }
+                ([left, right], ui.layer_id())
+            })
+            .inner
+    }
+
     fn queue_file_drag(&mut self, ctx: &egui::Context, side: PaneSide, row: usize) {
         if self.foreground_work.is_some() || self.dialog.is_some() {
             return;
@@ -1666,51 +1687,111 @@ impl VeloCommandApp {
         if !paths.is_empty() {
             self.focus_file_pane(ctx, side);
             self.pane_mut(side).tab_mut().cursor = row;
-            self.file_drag = Some(FileDrag { side, paths });
+            self.file_drag = Some(FileDrag {
+                side,
+                paths,
+                external_armed: false,
+            });
         }
     }
 
-    fn begin_file_drag(
+    fn update_file_drag(
         &mut self,
         ctx: &egui::Context,
-        frame: &eframe::Frame,
         panes: [egui::Rect; 2],
-        FileDrag { side, paths }: FileDrag,
+        layer: egui::LayerId,
     ) {
-        let (pane, rect) = match side.opposite() {
+        let Some(drag) = self.file_drag.as_ref() else {
+            return;
+        };
+        let (pane, rect) = match drag.side.opposite() {
             PaneSide::Left => (&self.left, panes[0]),
             PaneSide::Right => (&self.right, panes[1]),
         };
-        let destination = pane
-            .tab()
-            .local_drop_dir()
-            .filter(|_| !self.quick_view && rect.is_positive());
-        let destination_pixels = destination.map(|_| {
-            let scale = f64::from(ctx.pixels_per_point());
-            [rect.left(), rect.top(), rect.width(), rect.height()]
-                .map(|value| f64::from(value) * scale)
+        let (release, held, focused, hover, shift) = ctx.input(|input| {
+            let release = input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                } => Some((*pos, modifiers.shift)),
+                _ => None,
+            });
+            (
+                release,
+                input.pointer.primary_down(),
+                input.focused,
+                input.pointer.hover_pos(),
+                input.modifiers.shift,
+            )
         });
+        if !focused || self.dialog.is_some() || self.foreground_work.is_some() {
+            self.cancel_file_drag();
+            return;
+        }
+
+        // Pane drops use the same coordinates and pointer release as the file rows.
+        let destination = pane.tab().local_drop_dir().filter(|_| !self.quick_view);
+        let hits_pane = |pos| rect.contains(pos) && ctx.layer_id_at(pos) == Some(layer);
+        if let Some((pos, move_files)) = release {
+            let target = destination.filter(|_| hits_pane(pos)).map(Path::to_path_buf);
+            let Some(drag) = self.file_drag.take() else {
+                return;
+            };
+            macos_bridge::disarm_file_drag();
+            if let Some(target) = target {
+                let kind = if move_files { TransferKind::Move } else { TransferKind::Copy };
+                self.transfer_dropped_files(ctx, drag.paths, target, kind);
+            }
+        } else if !held {
+            self.cancel_file_drag();
+        } else if destination.is_some() && hover.is_some_and(hits_pane) {
+            ctx.layer_painter(layer).rect_stroke(
+                rect.shrink(2.0),
+                8.0,
+                Stroke::new(2.0_f32, self.palette.accent),
+            );
+            ctx.set_cursor_icon(if shift { egui::CursorIcon::Move } else { egui::CursorIcon::Copy });
+        } else {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+
+    fn arm_external_file_drag(&mut self, frame: &eframe::Frame) {
+        let Some(drag) = self.file_drag.as_mut().filter(|drag| !drag.external_armed) else {
+            return;
+        };
         let hide_mask = if self.config.hide_window_on_drag {
             self.config.drag_behind_modifiers.macos_mask()
         } else {
             0
         };
-        if macos_bridge::begin_file_drag(frame, &paths, hide_mask, destination_pixels) {
-            self.pending_pane_drop = destination.map(|dir| PaneDrop {
-                paths,
-                destination: dir.to_path_buf(),
-            });
+        let opposite = match drag.side.opposite() {
+            PaneSide::Left => &self.left,
+            PaneSide::Right => &self.right,
+        };
+        let reserve_shift = !self.quick_view && opposite.tab().local_drop_dir().is_some();
+        macos_bridge::arm_file_drag(frame, &drag.paths, hide_mask, reserve_shift);
+        drag.external_armed = true;
+    }
+
+    fn cancel_file_drag(&mut self) {
+        if self.file_drag.take().is_some() {
+            macos_bridge::disarm_file_drag();
         }
     }
 
-    fn finish_file_drag(&mut self, ctx: &egui::Context, outcome: FileDragOutcome) {
-        let Some(PaneDrop { paths, destination }) = self.pending_pane_drop.take() else {
-            return;
-        };
-        let (kind, label) = match outcome {
-            FileDragOutcome::CopiedToPane => (TransferKind::Copy, "Copying files…"),
-            FileDragOutcome::MovedToPane => (TransferKind::Move, "Moving files…"),
-            FileDragOutcome::Cancelled => return,
+    fn transfer_dropped_files(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        kind: TransferKind,
+    ) {
+        let label = match kind {
+            TransferKind::Copy => "Copying files…",
+            TransferKind::Move => "Moving files…",
         };
         let unavailable = self.t("Destination folder is unavailable.");
         self.run_cancellable_work(
@@ -2059,6 +2140,13 @@ impl VeloCommandApp {
         use ShortcutAction::*;
         #[cfg(target_os = "macos")]
         let paste_files = macos_bridge::take_file_paste_request();
+        if self.file_drag.is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.cancel_file_drag();
+            ctx.stop_dragging();
+            return;
+        }
         if ctx.input(|input| {
             input.pointer.any_pressed()
                 || !input.focused
@@ -7666,8 +7754,8 @@ fn scroll_to_visible_row(
 impl eframe::App for VeloCommandApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_work();
-        if let Some(outcome) = macos_bridge::take_file_drag_outcome() {
-            self.finish_file_drag(ctx, outcome);
+        if macos_bridge::take_external_drag_start() {
+            self.cancel_file_drag();
         }
         self.poll_archive_edits(ctx);
         if !self.delegate_attached {
@@ -7769,30 +7857,7 @@ impl eframe::App for VeloCommandApp {
             }
         }
 
-        // Central panel: dual panes and their resize handle.
-        let panes = egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(self.palette.panel_bg)
-                    .inner_margin(4.0),
-            )
-            .show(ctx, |ui| {
-                let ([left, right], released) =
-                    split_panes(ui, &mut self.config.left_pane_fraction, &self.palette);
-                self.config_dirty |= released;
-                for (side, rect) in [(PaneSide::Left, left), (PaneSide::Right, right)] {
-                    let mut pane = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt(side)
-                            .max_rect(rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    pane.set_clip_rect(ui.clip_rect().intersect(rect));
-                    self.render_pane(ctx, &mut pane, side);
-                }
-                [left, right]
-            })
-            .inner;
+        let (panes, pane_layer) = self.render_file_panes(ctx);
 
         self.render_lister_window(ctx);
         self.render_transfer_window(ctx);
@@ -7825,9 +7890,8 @@ impl eframe::App for VeloCommandApp {
             startup::trace("first UI frame prepared", started);
             ctx.request_repaint();
         }
-        if let Some(drag) = self.file_drag.take() {
-            self.begin_file_drag(ctx, frame, panes, drag);
-        }
+        self.update_file_drag(ctx, panes, pane_layer);
+        self.arm_external_file_drag(frame);
         if !ctx.input(|input| input.pointer.primary_down()) {
             self.thumbnail_marquee = None;
         }
@@ -8209,55 +8273,141 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn pane_drop_copies_moves_or_cancels_files_and_folders() {
-        for outcome in [
-            FileDragOutcome::Cancelled,
-            FileDragOutcome::CopiedToPane,
-            FileDragOutcome::MovedToPane,
+    fn file_row_drags_transfer_between_the_displayed_panes_on_release() {
+        for (side, kind, escape) in [
+            (PaneSide::Left, Some(TransferKind::Copy), false),
+            (PaneSide::Right, Some(TransferKind::Move), false),
+            (PaneSide::Left, None, false),
+            (PaneSide::Left, None, true),
         ] {
             let fixture = tempfile::tempdir().unwrap();
             let left = fixture.path().join("left");
             let right = fixture.path().join("right");
-            let folder = left.join("folder");
+            let (source, destination) = match side {
+                PaneSide::Left => (&left, &right),
+                PaneSide::Right => (&right, &left),
+            };
+            let folder = source.join("Payload");
             fs::create_dir_all(&folder).unwrap();
-            fs::create_dir(&right).unwrap();
-            let file = left.join("sample.txt");
+            fs::create_dir(destination).unwrap();
+            let file = source.join("example.zip");
             fs::write(&file, b"source").unwrap();
             fs::write(folder.join("nested.txt"), b"nested").unwrap();
-            let existing = right.join("sample.txt");
+            let existing = destination.join("example.zip");
             fs::write(&existing, b"existing").unwrap();
             let renamed = operations::unique_dest_path(&existing);
 
             let ctx = egui::Context::default();
             let config = AppConfig {
                 auto_check_updates: false,
+                column_ext: true,
+                left_pane_fraction: 0.4,
                 ..Default::default()
             };
             let mut app = VeloCommandApp::with_config(&ctx, config, Vec::new());
-            app.left.tab_mut().navigate_to(left, false, true);
+            app.left.tab_mut().navigate_to(left.clone(), false, true);
             app.right.tab_mut().navigate_to(right.clone(), false, true);
-            app.pending_pane_drop = Some(PaneDrop {
-                paths: vec![file.clone(), folder.clone()],
-                destination: right.clone(),
-            });
-            app.finish_file_drag(&ctx, outcome);
-            assert!(app.pending_pane_drop.is_none());
-            if outcome == FileDragOutcome::Cancelled {
-                assert!(app.foreground_work.is_none());
-                assert!(!renamed.exists() && !right.join("folder").exists());
+            app.pane_mut(side)
+                .tab_mut()
+                .select_names(&["Payload".into(), "example.zip".into()]);
+
+            let render = |app: &mut VeloCommandApp, modifiers, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(950.0, 600.0),
+                        )),
+                        modifiers,
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.handle_shortcuts(ctx);
+                        egui::TopBottomPanel::top("test_toolbar")
+                            .exact_height(70.0)
+                            .show(ctx, |_| {});
+                        let (panes, layer) = app.render_file_panes(ctx);
+                        app.update_file_drag(ctx, panes, layer);
+                    },
+                )
+            };
+            let neutral = egui::Modifiers::NONE;
+            render(&mut app, neutral, vec![]);
+            let output = render(&mut app, neutral, vec![]);
+            let origin = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "example" => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .find(|pos| match side {
+                    PaneSide::Left => pos.x < 380.0,
+                    PaneSide::Right => pos.x > 380.0,
+                })
+                .expect("source pane should show the selected archive");
+            let button = |pos, pressed, modifiers| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            render(&mut app, neutral, vec![
+                egui::Event::PointerMoved(origin),
+                button(origin, true, neutral),
+            ]);
+
+            let opposite = egui::pos2(if side == PaneSide::Left { 700.0 } else { 150.0 }, 450.0);
+            let target = if kind.is_some() || escape {
+                opposite
             } else {
+                egui::pos2(origin.x, 450.0)
+            };
+            let dragging = render(&mut app, neutral, vec![egui::Event::PointerMoved(target)]);
+            assert!(app.file_drag.is_some());
+            assert!(app.foreground_work.is_none());
+            if kind.is_some() || escape {
+                assert_eq!(dragging.platform_output.cursor_icon, egui::CursorIcon::Copy);
+            }
+            if escape {
+                render(&mut app, neutral, vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: neutral,
+                }]);
+            }
+            let release_modifiers = if kind == Some(TransferKind::Move) {
+                egui::Modifiers::SHIFT
+            } else {
+                neutral
+            };
+            render(&mut app, release_modifiers, vec![button(target, false, release_modifiers)]);
+            assert!(app.file_drag.is_none());
+
+            if kind.is_some() {
                 let work = app.foreground_work.take().expect("drop should start a transfer");
                 work.result.recv_timeout(Duration::from_secs(5)).unwrap()(&mut app);
-                assert_eq!(fs::read(&renamed).unwrap(), b"source");
-                assert_eq!(fs::read(right.join("folder/nested.txt")).unwrap(), b"nested");
-                assert!(app.right.tab().entries.iter().any(|entry| entry.path == renamed));
+                assert_eq!(fs::read(renamed).unwrap(), b"source");
+                assert_eq!(fs::read(destination.join("Payload/nested.txt")).unwrap(), b"nested");
+            } else {
+                assert!(app.foreground_work.is_none());
+                assert!(!renamed.exists() && !destination.join("Payload").exists());
             }
             assert_eq!(fs::read(existing).unwrap(), b"existing");
-            let source_survives = outcome != FileDragOutcome::MovedToPane;
+            let source_survives = kind != Some(TransferKind::Move);
             assert_eq!(file.exists(), source_survives);
             assert_eq!(folder.exists(), source_survives);
-            assert_eq!(app.left.tab().entries.iter().any(|entry| entry.path == file), source_survives);
+            assert_eq!(
+                app.pane_mut(side).tab().entries.iter().any(|entry| entry.path == file),
+                source_survives
+            );
         }
     }
 
