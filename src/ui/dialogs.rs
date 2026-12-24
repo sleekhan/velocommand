@@ -156,6 +156,54 @@ pub(super) fn dialog_buttons<R>(
     ui.horizontal(add_buttons).inner
 }
 
+/// Renders a `TextEdit` and focuses it on the first frame it appears.
+pub(super) fn focused_text_edit(
+    ui: &mut egui::Ui,
+    text_edit: egui::TextEdit<'_>,
+) -> egui::Response {
+    let id = ui.next_auto_id();
+    let first_frame = ui.ctx().read_response(id).is_none();
+    let output = text_edit.id(id).show(ui);
+    if first_frame {
+        output.response.request_focus();
+    }
+    output.response
+}
+
+/// Renders a `TextEdit`, focuses it on the first frame it appears, and selects `select_chars`
+/// leading characters (e.g. full text or filename stem).
+pub(super) fn focused_text_edit_selected(
+    ui: &mut egui::Ui,
+    text_edit: egui::TextEdit<'_>,
+    select_chars: usize,
+) -> egui::Response {
+    let id = ui.next_auto_id();
+    let first_frame = ui.ctx().read_response(id).is_none();
+    let mut output = text_edit.id(id).show(ui);
+    if first_frame {
+        output.response.request_focus();
+        if select_chars > 0 {
+            output.state.cursor.set_char_range(Some(
+                egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(select_chars),
+                ),
+            ));
+            output.state.store(ui.ctx(), output.response.id);
+        }
+    }
+    output.response
+}
+
+pub(super) fn stem_char_len(text: &str) -> usize {
+    if let Some(dot) = text.rfind('.') {
+        if dot > 0 && dot + 1 < text.len() {
+            return text[..dot].chars().count();
+        }
+    }
+    text.chars().count()
+}
+
 pub(super) fn confirm_button(
     ui: &mut egui::Ui,
     enabled: bool,
@@ -466,8 +514,85 @@ pub enum ActiveDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirm_button, dialog_window};
+    use super::{
+        confirm_button, dialog_window, focused_text_edit, focused_text_edit_selected,
+        stem_char_len,
+    };
     use egui::{pos2, vec2, Context, Event, Id, Key, Modifiers, PointerButton, Rect};
+
+    #[test]
+    fn focused_text_edit_focuses_on_open_and_accepts_typing_and_enter() {
+        let ctx = Context::default();
+        let mut name = String::new();
+        let render = |name: &mut String, events| {
+            let mut has_focus = false;
+            let mut confirmed = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    dialog_window(ctx, "New Folder").show(ctx, |ui| {
+                        let resp = focused_text_edit(ui, egui::TextEdit::singleline(name));
+                        has_focus = resp.has_focus();
+                        confirmed = confirm_button(ui, true, "Create");
+                    });
+                },
+            );
+            (has_focus, confirmed)
+        };
+
+        // First frame requests focus for the next frame.
+        render(&mut name, vec![]);
+        // Second frame has focus and receives typed text immediately.
+        let (has_focus, confirmed) = render(&mut name, vec![Event::Text("docs".into())]);
+        assert!(has_focus);
+        assert_eq!(name, "docs");
+        assert!(!confirmed);
+
+        // Pressing Enter confirms the dialog.
+        let (_, confirmed) = render(
+            &mut name,
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(confirmed);
+    }
+
+    #[test]
+    fn focused_text_edit_selected_replaces_filename_stem_on_type() {
+        assert_eq!(stem_char_len("report.pdf"), 6);
+        assert_eq!(stem_char_len(".gitignore"), 10);
+        assert_eq!(stem_char_len("README"), 6);
+        assert_eq!(stem_char_len("문서.txt"), 2);
+
+        let ctx = Context::default();
+        let mut name = String::from("report.pdf");
+        let render = |name: &mut String, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    dialog_window(ctx, "Rename").show(ctx, |ui| {
+                        let len = stem_char_len(name);
+                        focused_text_edit_selected(ui, egui::TextEdit::singleline(name), len);
+                    });
+                },
+            );
+        };
+
+        render(&mut name, vec![]);
+        render(&mut name, vec![Event::Text("summary".into())]);
+        assert_eq!(name, "summary.pdf");
+    }
 
     #[test]
     fn enter_confirms_an_open_dialog_and_respects_other_controls() {

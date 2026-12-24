@@ -22,7 +22,8 @@ use crate::storage::config::{
 };
 use crate::storage::shortcuts::ShortcutAction;
 use crate::ui::dialogs::{
-    confirm_button, dialog_buttons, dialog_window, target_list, ActiveDialog, FileTarget,
+    confirm_button, dialog_buttons, dialog_window, focused_text_edit, focused_text_edit_selected,
+    stem_char_len, target_list, ActiveDialog, FileTarget,
 };
 use crate::ui::fonts::load_fonts;
 use crate::ui::startup;
@@ -3491,9 +3492,12 @@ impl VeloCommandApp {
                             }
 
                             if tab.path_edit_mode {
-                                let resp = ui.add(
+                                let path_len = tab.path_edit_buf.chars().count();
+                                let resp = focused_text_edit_selected(
+                                    ui,
                                     egui::TextEdit::singleline(&mut tab.path_edit_buf)
                                         .desired_width(ui.available_width() - 36.0),
+                                    path_len,
                                 );
                                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                     let typed = tab.path_edit_buf.trim().to_string();
@@ -3860,17 +3864,63 @@ impl VeloCommandApp {
                             } else if is_cursor {
                                 list_colors.cursor_inactive_bg
                             } else if is_selected {
+                                let tint = if list_colors.dark { 0.18 } else { 0.14 };
                                 list_colors
-                                    .cursor_active_bg
-                                    .lerp_to_gamma(list_colors.panel_bg, 0.45)
+                                    .panel_bg
+                                    .lerp_to_gamma(list_colors.selected_fg, tint)
                             } else if vis_pos % 2 == 1 {
                                 list_colors.alt_row_bg
                             } else {
                                 list_colors.panel_bg
                             };
                             let painter = ui.painter();
+                            let row_rect = rect.shrink2(egui::vec2(2.0, 0.5));
                             if bg != list_colors.panel_bg {
-                                painter.rect_filled(rect.shrink2(egui::vec2(2.0, 0.0)), 5.0, bg);
+                                painter.rect_filled(row_rect, 5.0, bg);
+                            }
+                            if is_cursor && is_active {
+                                let bar_color = if is_selected {
+                                    list_colors.selected_fg
+                                } else {
+                                    list_colors.accent
+                                };
+                                painter.rect_stroke(
+                                    row_rect.shrink(0.5),
+                                    5.0,
+                                    Stroke::new(1.5_f32, list_colors.accent),
+                                );
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(row_rect.left() + 1.0, row_rect.top() + 2.0),
+                                    egui::pos2(row_rect.left() + 4.0, row_rect.bottom() - 2.0),
+                                );
+                                painter.rect_filled(bar, 1.5, bar_color);
+                            } else if is_cursor {
+                                painter.rect_stroke(
+                                    row_rect.shrink(0.5),
+                                    5.0,
+                                    Stroke::new(1.0_f32, list_colors.border),
+                                );
+                                if is_selected {
+                                    let bar = egui::Rect::from_min_max(
+                                        egui::pos2(row_rect.left() + 1.0, row_rect.top() + 2.0),
+                                        egui::pos2(row_rect.left() + 4.0, row_rect.bottom() - 2.0),
+                                    );
+                                    painter.rect_filled(bar, 1.5, list_colors.selected_fg);
+                                }
+                            } else if is_selected {
+                                painter.rect_stroke(
+                                    row_rect.shrink(0.5),
+                                    5.0,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        list_colors.selected_fg.gamma_multiply(0.45),
+                                    ),
+                                );
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(row_rect.left() + 1.0, row_rect.top() + 2.0),
+                                    egui::pos2(row_rect.left() + 4.0, row_rect.bottom() - 2.0),
+                                );
+                                painter.rect_filled(bar, 1.5, list_colors.selected_fg);
                             }
 
                             let [mut name_rect, ext_rect, size_rect, date_rect, attr_rect] =
@@ -3917,13 +3967,22 @@ impl VeloCommandApp {
                                 fg,
                                 egui::Align::Min,
                             );
+                            let detail_fg = if is_selected {
+                                list_colors.selected_fg
+                            } else if is_cursor && is_active {
+                                list_colors
+                                    .file_fg
+                                    .lerp_to_gamma(list_colors.muted_fg, 0.35)
+                            } else {
+                                list_colors.muted_fg
+                            };
                             let detail = |cell: egui::Rect, text: String, align| {
                                 paint_file_cell(
                                     ui,
                                     cell.shrink2(egui::vec2(5.0, 0.0)),
                                     text,
                                     egui::FontId::proportional((font_size - 1.0).max(9.0)),
-                                    list_colors.muted_fg,
+                                    detail_fg,
                                     align,
                                 );
                             };
@@ -4496,9 +4555,10 @@ impl VeloCommandApp {
                                 list_colors.cursor_inactive_bg
                             }
                         } else if is_selected {
+                            let tint = if list_colors.dark { 0.22 } else { 0.16 };
                             list_colors
-                                .cursor_active_bg
-                                .lerp_to_gamma(list_colors.panel_bg, 0.35)
+                                .panel_bg
+                                .lerp_to_gamma(list_colors.selected_fg, tint)
                         } else if is_hovered {
                             list_colors.alt_row_bg
                         } else {
@@ -4515,6 +4575,12 @@ impl VeloCommandApp {
                                 cell.shrink(1.0),
                                 6.0,
                                 Stroke::new(2.0_f32, border),
+                            );
+                        } else if is_selected {
+                            painter.rect_stroke(
+                                cell.shrink(1.0),
+                                6.0,
+                                Stroke::new(1.5_f32, list_colors.selected_fg),
                             );
                         } else if is_hovered {
                             painter.rect_stroke(
@@ -4571,6 +4637,30 @@ impl VeloCommandApp {
                                 kind,
                                 list_colors.file_fg,
                                 list_colors.accent,
+                            );
+                        }
+                        if is_selected {
+                            let badge_center = egui::pos2(rect.right() - 10.0, rect.top() + 10.0);
+                            let check_fg = if list_colors.dark {
+                                list_colors.panel_bg
+                            } else {
+                                Color32::WHITE
+                            };
+                            painter.circle_filled(badge_center, 7.5, list_colors.selected_fg);
+                            let stroke = Stroke::new(1.8_f32, check_fg);
+                            painter.line_segment(
+                                [
+                                    egui::pos2(badge_center.x - 3.2, badge_center.y + 0.2),
+                                    egui::pos2(badge_center.x - 0.8, badge_center.y + 2.8),
+                                ],
+                                stroke,
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(badge_center.x - 0.8, badge_center.y + 2.8),
+                                    egui::pos2(badge_center.x + 3.6, badge_center.y - 2.6),
+                                ],
+                                stroke,
                             );
                         }
                         let name = display_filename(&entry.name);
@@ -4960,7 +5050,10 @@ impl VeloCommandApp {
                         ui.horizontal(|ui| {
                             let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(19.0), Sense::hover());
                             paint_icon(ui.painter(), icon, IconKind::Folder, self.palette.dir_fg, self.palette.accent);
-                            ui.add(egui::TextEdit::singleline(dest_dir).desired_width(394.0));
+                            focused_text_edit(
+                                ui,
+                                egui::TextEdit::singleline(dest_dir).desired_width(394.0),
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.label(t("If target exists:"));
@@ -5039,7 +5132,16 @@ impl VeloCommandApp {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(t("New name:"));
-                        ui.add(egui::TextEdit::singleline(new_name).desired_width(360.0));
+                        let select_len = if archive_path.is_none() && target.is_dir() {
+                            new_name.chars().count()
+                        } else {
+                            stem_char_len(new_name)
+                        };
+                        focused_text_edit_selected(
+                            ui,
+                            egui::TextEdit::singleline(new_name).desired_width(360.0),
+                            select_len,
+                        );
                         dialog_buttons(ui, |ui| {
                             let ok = confirm_button(ui, true, t("OK"));
                             if ok {
@@ -5096,7 +5198,10 @@ impl VeloCommandApp {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(t("Folder name (supports nested a/b/c or multiple a|b):"));
-                        ui.add(egui::TextEdit::singleline(name).desired_width(380.0));
+                        focused_text_edit(
+                            ui,
+                            egui::TextEdit::singleline(name).desired_width(380.0),
+                        );
                         dialog_buttons(ui, |ui| {
                             let ok = confirm_button(ui, true, t("Create"));
                             if ok {
@@ -5129,7 +5234,12 @@ impl VeloCommandApp {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(t("File name:"));
-                        ui.add(egui::TextEdit::singleline(name).desired_width(360.0));
+                        let select_len = stem_char_len(name);
+                        focused_text_edit_selected(
+                            ui,
+                            egui::TextEdit::singleline(name).desired_width(360.0),
+                            select_len,
+                        );
                         dialog_buttons(ui, |ui| {
                             let ok = confirm_button(ui, true, t("Create & Edit"));
                             if ok {
@@ -5314,7 +5424,12 @@ impl VeloCommandApp {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(t("Wildcard pattern (e.g. *.rs;*.toml):"));
-                        ui.add(egui::TextEdit::singleline(pattern).desired_width(300.0));
+                        let pattern_len = pattern.chars().count();
+                        focused_text_edit_selected(
+                            ui,
+                            egui::TextEdit::singleline(pattern).desired_width(300.0),
+                            pattern_len,
+                        );
                         dialog_buttons(ui, |ui| {
                             let ok = confirm_button(ui, true, t("OK"));
                             if ok {
@@ -5353,7 +5468,12 @@ impl VeloCommandApp {
                         let mut changed = false;
                         egui::Grid::new("mr_grid").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
                             ui.label(t("Rename mask:"));
-                            changed |= ui.add(egui::TextEdit::singleline(&mut config.name_mask).desired_width(220.0)).changed();
+                            changed |= focused_text_edit(
+                                ui,
+                                egui::TextEdit::singleline(&mut config.name_mask)
+                                    .desired_width(220.0),
+                            )
+                            .changed();
                             ui.label(t("Extension:"));
                             changed |= ui.add(egui::TextEdit::singleline(&mut config.ext_mask).desired_width(120.0)).changed();
                             ui.end_row();
@@ -5580,7 +5700,13 @@ impl VeloCommandApp {
                             ui.end_row();
 
                             ui.label(t("Search for (wildcards):"));
-                            ui.add(egui::TextEdit::singleline(&mut query.name_pattern).desired_width(480.0));
+                            let pat_len = query.name_pattern.chars().count();
+                            focused_text_edit_selected(
+                                ui,
+                                egui::TextEdit::singleline(&mut query.name_pattern)
+                                    .desired_width(480.0),
+                                pat_len,
+                            );
                             ui.end_row();
 
                             ui.label(t("Find text inside files:"));
@@ -5742,7 +5868,12 @@ impl VeloCommandApp {
                 let mut open = true;
                 let mut connect = false;
                 dialog_window(ctx, self.t("Connect to SMB Server")).open(&mut open).show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(address).desired_width(330.0).hint_text("smb://server/share"));
+                    focused_text_edit(
+                        ui,
+                        egui::TextEdit::singleline(address)
+                            .desired_width(330.0)
+                            .hint_text("smb://server/share"),
+                    );
                     connect = dialog_buttons(ui, |ui| confirm_button(ui, true, t("Connect")));
                 });
                 if connect {
@@ -6003,7 +6134,10 @@ impl VeloCommandApp {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(crate::i18n::message(lang, "Pack {0} items into an archive:", &[&(sources.len()).to_string()]));
-                        ui.add(egui::TextEdit::singleline(output_path).desired_width(440.0));
+                        focused_text_edit(
+                            ui,
+                            egui::TextEdit::singleline(output_path).desired_width(440.0),
+                        );
                         ui.horizontal(|ui| {
                             for (option, label) in [
                                 (ArchiveFormat::Zip, "ZIP (.zip)"),
@@ -6055,7 +6189,10 @@ impl VeloCommandApp {
                     .show(ctx, |ui| {
                         ui.label(format!("{} {}", t("Archive:"), display_path(archive_path)));
                         ui.label(t("Extract to:"));
-                        ui.add(egui::TextEdit::singleline(dest_dir).desired_width(440.0));
+                        focused_text_edit(
+                            ui,
+                            egui::TextEdit::singleline(dest_dir).desired_width(440.0),
+                        );
                         ui.horizontal(|ui| {
                             if ui.button(t("Current Folder")).clicked() {
                                 *dest_dir = display_path(current_dir);
@@ -6104,7 +6241,10 @@ impl VeloCommandApp {
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(t("Verify hash:"));
-                            ui.add(egui::TextEdit::singleline(verify_input).desired_width(460.0));
+                            focused_text_edit(
+                                ui,
+                                egui::TextEdit::singleline(verify_input).desired_width(460.0),
+                            );
                         });
                         let needle = verify_input.trim().to_ascii_lowercase();
                         ui.separator();
@@ -6144,7 +6284,10 @@ impl VeloCommandApp {
                     .show(ctx, |ui| {
                         ui.label(format!("{} {}", t("Source:"), display_path(source)));
                         ui.label(t("Destination directory:"));
-                        ui.add(egui::TextEdit::singleline(dest_dir).desired_width(400.0));
+                        focused_text_edit(
+                            ui,
+                            egui::TextEdit::singleline(dest_dir).desired_width(400.0),
+                        );
                         ui.horizontal(|ui| {
                             ui.label(t("Chunk size (MB):"));
                             ui.add(egui::TextEdit::singleline(chunk_mb).desired_width(80.0));
@@ -6179,7 +6322,10 @@ impl VeloCommandApp {
                     .show(ctx, |ui| {
                         ui.label(format!("{} {}", t("Starting from:"), display_path(first_part)));
                         ui.label(t("Output file:"));
-                        ui.add(egui::TextEdit::singleline(dest_file).desired_width(420.0));
+                        focused_text_edit(
+                            ui,
+                            egui::TextEdit::singleline(dest_file).desired_width(420.0),
+                        );
                         dialog_buttons(ui, |ui| {
                             if confirm_button(ui, true, t("Combine")) {
                                 let first_part = first_part.clone();
@@ -6227,7 +6373,8 @@ impl VeloCommandApp {
                             ui.end_row();
 
                             ui.label(t("Name mask:"));
-                            ui.add(
+                            focused_text_edit(
+                                ui,
                                 egui::TextEdit::singleline(&mut query.name_pattern)
                                     .desired_width(480.0)
                                     .hint_text(t("e.g. *.jpg;*.png")),
@@ -6506,9 +6653,13 @@ impl VeloCommandApp {
                         }
                         ui.horizontal(|ui| {
                             ui.label(t("Octal mode:"));
-                            if ui
-                                .add(egui::TextEdit::singleline(mode_text).desired_width(70.0))
-                                .changed()
+                            let mode_len = mode_text.chars().count();
+                            if focused_text_edit_selected(
+                                ui,
+                                egui::TextEdit::singleline(mode_text).desired_width(70.0),
+                                mode_len,
+                            )
+                            .changed()
                             {
                                 if let Some(m) = fs_meta::parse_octal(mode_text) {
                                     *mode = m;
@@ -6614,7 +6765,10 @@ impl VeloCommandApp {
                             ui.radio_value(format, EncodeFormat::Base64, t("MIME Base64"));
                         });
                         ui.label(t("Destination file:"));
-                        ui.add(egui::TextEdit::singleline(dest).desired_width(440.0));
+                        focused_text_edit(
+                            ui,
+                            egui::TextEdit::singleline(dest).desired_width(440.0),
+                        );
                         if let Some(ref e) = error {
                             ui.colored_label(ui.visuals().error_fg_color, e);
                         }
@@ -6702,7 +6856,8 @@ impl VeloCommandApp {
                         });
                         ui.label(t("Add user command:"));
                         ui.horizontal(|ui| {
-                            ui.add(
+                            focused_text_edit(
+                                ui,
                                 egui::TextEdit::singleline(new_title)
                                     .desired_width(150.0)
                                     .hint_text(t("Title")),
@@ -6828,7 +6983,12 @@ impl VeloCommandApp {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(t("Description (stored in descript.ion):"));
-                        ui.add(egui::TextEdit::multiline(text).desired_width(420.0).desired_rows(4));
+                        focused_text_edit(
+                            ui,
+                            egui::TextEdit::multiline(text)
+                                .desired_width(420.0)
+                                .desired_rows(4),
+                        );
                         if let Some(message) = error {
                             ui.label(RichText::new(message.as_str()).color(ui.visuals().error_fg_color));
                         }
@@ -6871,7 +7031,10 @@ impl VeloCommandApp {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label(t("Selection file (one file name per line):"));
-                    ui.add(egui::TextEdit::singleline(path).desired_width(460.0));
+                    focused_text_edit(
+                        ui,
+                        egui::TextEdit::singleline(path).desired_width(460.0),
+                    );
                     dialog_buttons(ui, |ui| {
                         if confirm_button(ui, true, if *save { t("Save") } else { t("Load") }) {
                             let p = PathBuf::from(path.trim());
@@ -6953,7 +7116,12 @@ impl VeloCommandApp {
                         });
                         ui.label(t("Add bookmark:"));
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(new_title).desired_width(120.0).hint_text(t("Title")));
+                            focused_text_edit(
+                                ui,
+                                egui::TextEdit::singleline(new_title)
+                                    .desired_width(120.0)
+                                    .hint_text(t("Title")),
+                            );
                             ui.add(egui::TextEdit::singleline(new_path).desired_width(280.0).hint_text(t("Path")));
                         });
                         dialog_buttons(ui, |ui| {

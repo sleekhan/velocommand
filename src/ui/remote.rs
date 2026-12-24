@@ -369,7 +369,8 @@ impl RemoteBrowser {
 
                 ui.label(label("Host"));
                 ui.horizontal(|ui| {
-                    let h = ui.add(
+                    let h = crate::ui::dialogs::focused_text_edit(
+                        ui,
                         egui::TextEdit::singleline(&mut self.host)
                             .desired_width(205.0)
                             .hint_text("example.com"),
