@@ -130,6 +130,10 @@ pub struct VeloCommandApp {
     next_archive_edit_id: u64,
     last_archive_edit_poll: Instant,
     remote_connections: Vec<ActiveRemote>,
+    webdev_static: Option<crate::core::webdev::StaticServer>,
+    webdev_command: Option<crate::core::webdev::CommandSession>,
+    webdev_log: Vec<String>,
+    webdev_detected_url: Option<String>,
 }
 
 impl VeloCommandApp {
@@ -205,6 +209,10 @@ impl VeloCommandApp {
             next_archive_edit_id: 1,
             last_archive_edit_poll: Instant::now(),
             remote_connections: Vec::new(),
+            webdev_static: None,
+            webdev_command: None,
+            webdev_log: Vec::new(),
+            webdev_detected_url: None,
         }
     }
 
@@ -1446,6 +1454,38 @@ impl VeloCommandApp {
         self.dialog = Some(ActiveDialog::RemoteBrowser(Default::default()));
     }
 
+    fn action_open_velodrop(&mut self) {
+        let files = self.active_pane().tab().target_paths();
+        if files.is_empty() {
+            self.status_message =
+                self.t("Select local files to send with VeloDrop.").to_string();
+            return;
+        }
+        let cli_path = self.config.velodrop_cli_path.clone();
+        let last_target = self.config.velodrop_last_target.clone();
+        self.dialog = Some(ActiveDialog::VeloDrop(Box::new(
+            crate::ui::velodrop::VeloDropDialog::new(files, &cli_path, &last_target),
+        )));
+    }
+
+    fn action_open_webdev(&mut self) {
+        let tab = self.active_pane().tab();
+        if tab.archive_ctx.is_some() || tab.remote_ctx.is_some() {
+            self.status_message = self
+                .t("Web Development is not available inside archives or remote connections.")
+                .to_string();
+            return;
+        }
+        let dir = tab.current_dir.clone();
+        self.dialog = Some(ActiveDialog::WebDev(Box::new(
+            crate::ui::webdev::WebDevDialog::new(
+                dir,
+                self.config.webdev_port,
+                self.config.webdev_open_browser,
+            ),
+        )));
+    }
+
     fn action_copy_filenames(&mut self, full_paths: bool) {
         let tab = self.active_pane().tab();
         let mut chosen: Vec<&crate::core::fs_entry::FileEntry> = if tab.selected.is_empty() {
@@ -2457,6 +2497,8 @@ impl VeloCommandApp {
             }
             Transfers => self.show_transfers = !self.show_transfers,
             Ftp => self.action_open_ftp(),
+            VeloDropSend => self.action_open_velodrop(),
+            WebDev => self.action_open_webdev(),
             QuickFilter => {
                 self.focus_filter = Some(self.active_side);
             }
@@ -2710,6 +2752,14 @@ impl VeloCommandApp {
                 }
                 if cfg!(target_os = "macos") && ui.button(self.t("Connect to SMB Server")).clicked() {
                     self.dialog = Some(ActiveDialog::NetworkShare { address: "smb://".to_string() });
+                    ui.close_menu();
+                }
+                if ui.button(self.shortcut_label(ctx, t("Send with VeloDrop..."), ShortcutAction::VeloDropSend)).clicked() {
+                    self.action_open_velodrop();
+                    ui.close_menu();
+                }
+                if ui.button(self.shortcut_label(ctx, t("Web Development..."), ShortcutAction::WebDev)).clicked() {
+                    self.action_open_webdev();
                     ui.close_menu();
                 }
                 if ui.button(self.t("Synchronize Dirs...")).clicked() {
@@ -3243,6 +3293,7 @@ impl VeloCommandApp {
         let mut trigger_rename = false;
         let mut trigger_delete = false;
         let mut trigger_pack = false;
+        let mut trigger_velodrop = false;
         let mut trigger_unpack = false;
         let mut trigger_extract_here = false;
         let mut trigger_extract_subfolder = false;
@@ -4061,6 +4112,12 @@ impl VeloCommandApp {
                                     ui.close_menu();
                                 }
                                 if !entry.is_parent && !is_archive_listing
+                                    && ui.button(t("Send with VeloDrop...")).clicked()
+                                {
+                                    trigger_velodrop = true;
+                                    ui.close_menu();
+                                }
+                                if !entry.is_parent && !is_archive_listing
                                     && ui.button(t("Change Permissions...")).clicked()
                                 {
                                     permissions_path = Some(entry.path.clone());
@@ -4147,6 +4204,9 @@ impl VeloCommandApp {
         }
         if trigger_checksum {
             self.action_checksums(ctx);
+        }
+        if trigger_velodrop {
+            self.action_open_velodrop();
         }
         if let Some(path) = permissions_path {
             self.open_permissions(ctx, vec![path]);
@@ -7083,6 +7143,42 @@ impl VeloCommandApp {
                 if let Some(conn) = connected {
                     self.mount_connected_remote(conn);
                     keep_open = false;
+                }
+            }
+
+            ActiveDialog::VeloDrop(dlg) => {
+                keep_open = dlg.show(ctx, lang);
+                let target = dlg.effective_target();
+                if !target.is_empty() && target != self.config.velodrop_last_target {
+                    self.config.velodrop_last_target = target;
+                    self.config_dirty = true;
+                }
+            }
+
+            ActiveDialog::WebDev(dlg) => {
+                let result = dlg.show(
+                    ctx,
+                    lang,
+                    crate::ui::webdev::WebDevView {
+                        static_server: &mut self.webdev_static,
+                        command: &mut self.webdev_command,
+                        log: &mut self.webdev_log,
+                        detected_url: &mut self.webdev_detected_url,
+                    },
+                );
+                keep_open = result.open;
+                if let Some(status) = result.status {
+                    self.status_message = status.clone();
+                    self.log_op(status);
+                }
+                let port = dlg.port_text.trim().parse::<u16>().unwrap_or(0);
+                if port != self.config.webdev_port {
+                    self.config.webdev_port = port;
+                    self.config_dirty = true;
+                }
+                if dlg.auto_open_browser != self.config.webdev_open_browser {
+                    self.config.webdev_open_browser = dlg.auto_open_browser;
+                    self.config_dirty = true;
                 }
             }
 

@@ -95,7 +95,14 @@ impl Category {
                 hide_window_on_drag
             ),
             Self::Editor => fields!(external_editor, quick_view_at_startup),
-            Self::Connections => fields!(remote_profiles, update_proxy, auto_check_updates),
+            Self::Connections => fields!(
+                remote_profiles,
+                update_proxy,
+                auto_check_updates,
+                velodrop_cli_path,
+                webdev_port,
+                webdev_open_browser
+            ),
             Self::Shortcuts => fields!(shortcuts, drag_behind_modifiers),
         }
         changed
@@ -653,6 +660,38 @@ impl SettingsWindow {
                 );
             }
         }
+        ui.separator();
+
+        ui.strong(t("VeloDrop"));
+        ui.horizontal(|ui| {
+            ui.label(t("velodrop CLI path"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.draft.velodrop_cli_path)
+                    .desired_width(320.0)
+                    .hint_text(t("Auto-detected if empty")),
+            );
+        });
+        ui.label(
+            RichText::new(
+                t("Used to send files to nearby devices and control the VeloDrop daemon."),
+            )
+            .small()
+            .weak(),
+        );
+        ui.separator();
+
+        ui.strong(t("Web Development"));
+        ui.horizontal(|ui| {
+            ui.label(t("Static preview port"));
+            ui.add(
+                egui::DragValue::new(&mut self.draft.webdev_port).range(0..=u16::MAX),
+            );
+            ui.label(RichText::new(t("0 = auto")).small().weak());
+        });
+        ui.checkbox(
+            &mut self.draft.webdev_open_browser,
+            t("Open browser when a dev server URL is detected"),
+        );
         ui.separator();
 
         let profiles = &mut self.draft.remote_profiles;

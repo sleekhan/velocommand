@@ -126,6 +126,15 @@ pub struct AppConfig {
     pub rename_presets: Vec<RenamePreset>,
     pub show_file_icons: bool,
     pub remote_profiles: Vec<RemoteProfile>,
+    /// Explicit path/name of the VeloDrop CLI; empty means auto-detect
+    /// (PATH, then the copy bundled in VeloDrop.app).
+    pub velodrop_cli_path: String,
+    /// Last VeloDrop recipient (device name or ip:port) used in the send dialog.
+    pub velodrop_last_target: String,
+    /// Static webdev preview port; 0 picks a free port.
+    pub webdev_port: u16,
+    /// Open the browser automatically when a dev server prints its URL.
+    pub webdev_open_browser: bool,
     pub update_proxy: UpdateProxy,
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
@@ -250,6 +259,10 @@ impl Default for AppConfig {
             rename_presets: Vec::new(),
             show_file_icons: true,
             remote_profiles: Vec::new(),
+            velodrop_cli_path: String::new(),
+            velodrop_last_target: String::new(),
+            webdev_port: 0,
+            webdev_open_browser: true,
             update_proxy: UpdateProxy::default(),
             auto_check_updates: true,
             skipped_update_version: None,

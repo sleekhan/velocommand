@@ -507,6 +507,8 @@ pub enum ActiveDialog {
         error: Option<String>,
     },
     RemoteBrowser(RemoteBrowser),
+    VeloDrop(Box<crate::ui::velodrop::VeloDropDialog>),
+    WebDev(Box<crate::ui::webdev::WebDevDialog>),
     Preferences(Box<crate::ui::preferences::SettingsWindow>),
     About,
     Updates,

@@ -15,3 +15,5 @@ pub mod search;
 pub mod sftp;
 pub mod tools;
 pub mod transfer;
+pub mod velodrop;
+pub mod webdev;

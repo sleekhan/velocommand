@@ -193,6 +193,10 @@ mod imp {
             .arg(dir)
             .spawn();
     }
+
+    pub fn open_url(url: &str) {
+        let _ = Command::new("open").arg(url).spawn();
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -233,6 +237,10 @@ mod imp {
     }
 
     pub fn open_terminal_at(_dir: &Path) {}
+
+    pub fn open_url(url: &str) {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 pub fn install_open_handler() {
@@ -272,6 +280,10 @@ pub fn open_in_editor(path: &Path, editor: &str) {
 
 pub fn open_terminal_at(dir: &Path) {
     imp::open_terminal_at(dir);
+}
+
+pub fn open_url(url: &str) {
+    imp::open_url(url);
 }
 
 pub fn quick_look(paths: Vec<PathBuf>) -> Result<(), String> {

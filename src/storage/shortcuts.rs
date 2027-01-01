@@ -218,6 +218,8 @@ actions! {
     Transfers: "Background Transfers" => [J + COMMAND + SHIFT];
     Ftp: "Remote connections" => [F2 + ALT];
     QuickFilter: "Quick Filter" => [S + COMMAND];
+    VeloDropSend: "Send with VeloDrop..." => [V + COMMAND + SHIFT];
+    WebDev: "Web Development..." => [W + COMMAND + SHIFT];
 }
 
 impl ShortcutAction {

@@ -10,6 +10,8 @@ pub mod viewer;
 
 mod preferences;
 mod remote;
+pub mod velodrop;
+pub mod webdev;
 mod updates;
 
 pub mod startup;
